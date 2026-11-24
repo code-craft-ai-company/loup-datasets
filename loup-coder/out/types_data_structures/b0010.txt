@@ -1,0 +1,1515 @@
+@@@ROW a8d97f41-363a-5750-a691-076e0d3c61c0
+@@@LOUP_TOPIC handling partial reads with an enum result in a systems loop
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle the outcomes of a non-blocking socket read in an imperative Loup loop, where a read can return data, "would block", or "peer closed", and the loop must keep a running byte count until the peer closes?
+@@@EXPLANATION
+Model the read result as an enum, `ReadResult { Data(bytes), WouldBlock, Closed }`, and drive the connection with an imperative `while` loop that `match`es each result: append on `Data`, back off on `WouldBlock`, stop on `Closed`. Because the `match` is exhaustive, the loop cannot forget the closed case and spin forever, which is the classic bug with integer return codes. The simulated socket here is a class whose `read` is a `modifier`, called in `safe`, returning a scripted sequence so the output is deterministic.
+@@@CODE
+@mode(host.scripted)
+
+enum ReadResult {
+    Data(bytes: string),
+    WouldBlock,
+    Closed,
+}
+
+class FakeSocket {
+    var script: list[ReadResult];
+
+    new(script: list[ReadResult]) {
+        this.script = script;
+    }
+
+    pub modifier func read(): ReadResult {
+        if (this.script.length() == 0) {
+            return ReadResult.Closed;
+        }
+        return this.script.remove(0);
+    }
+}
+
+let sock = FakeSocket([
+    ReadResult.Data(bytes = "HTTP/1.1 200"),
+    ReadResult.WouldBlock,
+    ReadResult.Data(bytes = " OK\r\n"),
+    ReadResult.WouldBlock,
+    ReadResult.Closed,
+]);
+var received = "";
+var waits = 0;
+var open = true;
+safe {
+    while (open) {
+        match sock.read() {
+            Data(b) => {
+                received = received + b;
+            },
+            WouldBlock => {
+                waits = waits + 1;
+            },
+            Closed => {
+                open = false;
+            },
+        }
+    }
+}
+
+println(i"received {$ received.length() $} bytes after {$ waits $} waits: {$ received.trim() $}");
+@@@END
+@@@ROW ac8351f0-a517-5728-9176-2a337d34b19c
+@@@LOUP_TOPIC handling enum outcomes without repeated matching in hot paths
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer noticed our pricing engine `match`es the same `Discount` enum three times per order line (once to validate, once to compute, once to label). How do you handle it in one pass without losing the exhaustiveness check?
+@@@EXPLANATION
+Do all per-variant work in a single `match` that returns everything you need as a tuple or small struct: here `apply` returns the discounted amount and a label in one arm per variant. Each order line then matches the enum exactly once, and the exhaustiveness check still covers every variant because there is still one complete `match`. Validation that depends on the variant (a percentage over 100) lives in the same arm and is returned as an `Err`, so the hot path makes one decision per line.
+@@@CODE
+@mode(host.scripted)
+
+enum Discount {
+    NoDiscount,
+    Percent(pct: int),
+    Fixed(cents: int),
+    BuyXGetY(x: int, y: int),
+}
+
+struct Line {
+    cents: int;
+    qty: int;
+    discount: Discount;
+}
+
+## One match per line: validation, amount and label together.
+func apply(l: Line): Result[(int, string), string] {
+    let gross = l.cents * l.qty;
+    return match l.discount {
+        NoDiscount => Ok((gross, "")),
+        Percent(p) => if (p > 100) {
+            Err(i"invalid {$ p $}% discount")
+        } else {
+            Ok((gross - gross * p / 100, i"-{$ p $}%"))
+        },
+        Fixed(c) => Ok((if (c > gross) { 0 } else { gross - c }, i"-{$ c $}c")),
+        BuyXGetY(x, y) => {
+            let free = (l.qty / (x + y)) * y;
+            Ok(((l.qty - free) * l.cents, i"{$ x $}+{$ y $} free"))
+        },
+    };
+}
+
+let order = [Line(cents = 500, qty = 3, discount = Discount.BuyXGetY(x = 2, y = 1)),
+             Line(cents = 1999, qty = 1, discount = Discount.Percent(pct = 15)),
+             Line(cents = 300, qty = 2, discount = Discount.Percent(pct = 120)),
+             Line(cents = 4500, qty = 1, discount = Discount.NoDiscount)];
+var total = 0;
+for (l in order) {
+    match apply(l) {
+        Ok((cents, label)) => {
+            total = total + cents;
+            println(i"{$ cents $} {$ label $}");
+        },
+        Err(e) => println(i"rejected line: {$ e $}"),
+    }
+}
+
+println(i"total {$ total $} cents");
+@@@END
+@@@ROW 01a6454e-d424-52f9-b597-965ef6886d6a
+@@@LOUP_TOPIC pitfall: literal matches without a catch-all during deserialization
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI's config deserializer turns a `level = <word>` line into a `LogLevel` enum with `match word { "debug" => ..., "info" => ... }`, and users with a typo get a crash instead of an error. What are the common pitfalls when serializing and deserializing enums like this, and how do I avoid them?
+@@@EXPLANATION
+Pitfall 1: a `match` on strings (or ints) is not checked for exhaustiveness, because the compiler cannot know every possible string; without a `_` arm, unexpected input throws `MatchError` at run time (§1-9.4 requires exhaustiveness only for enums and unions), which is the crash users saw. Fix: end every literal `match` with a catch-all that returns an error value. Pitfall 2: making that catch-all return a default enum value (`_ => LogLevel.Info`), which hides typos; return `Err` instead. Pitfall 3: serializing with one table and deserializing with another, so they drift; keep `toText` as an exhaustive `match` over the enum and test that every variant round-trips. The program shows the crash being caught and the fixed version.
+@@@CODE
+@mode(host.scripted)
+
+enum LogLevel {
+    Debug;
+    Info;
+    Warn;
+}
+
+## PITFALL: no `_` arm -> MatchError on unexpected text.
+func parseUnsafe(word: string): LogLevel {
+    return match word { "debug" => LogLevel.Debug, "info" => LogLevel.Info, "warn" => LogLevel.Warn, };
+}
+
+## FIX: a catch-all that reports instead of defaulting.
+func parseLevel(word: string): Result[LogLevel, string] {
+    return match word {
+        "debug" => Ok(LogLevel.Debug),
+        "info" => Ok(LogLevel.Info),
+        "warn" => Ok(LogLevel.Warn),
+        other => Err(i"unknown log level '{$ other $}' (use debug, info or warn)"),
+    };
+}
+
+## Exhaustive over the enum, so serialization can't miss a variant.
+func toText(l: LogLevel): string {
+    return match l { Debug => "debug", Info => "info", Warn => "warn", };
+}
+
+try {
+    println(parseUnsafe("inof"));
+} catch (MatchError) {
+    println("pitfall: crashed with MatchError (no arm for 'inof')");
+}
+println(repr(parseLevel("inof")));
+for (l in [LogLevel.Debug, LogLevel.Info, LogLevel.Warn]) {
+    println(i"{$ l $} round-trips: {$ parseLevel(toText(l)) == Ok(l) $}");
+}
+@@@END
+@@@ROW 09d174b6-f456-5e45-aac8-8d59aa65ecb8
+@@@LOUP_TOPIC pitfall: wildcard arms hiding new enum variants
+@@@CHECK run
+@@@INSTRUCTION
+We "optimized" an alert router by collapsing rare cases into a `_ => route to email` arm. Then a new `Severity.Critical` variant went to email instead of paging anyone. What are the pitfalls of wildcard arms on enums in production code, and what should we do instead?
+@@@EXPLANATION
+Pitfall 1: a `_` arm makes a `match` exhaustive forever, so the compiler can no longer tell you that a newly added variant needs a decision; the new `Critical` silently fell into the email bucket. Fix: list every variant explicitly in routing code, even if several arms share a body; there are no or-patterns in Loup, so write one arm per variant. Pitfall 2: assuming the wildcard is faster; a `match` with explicit arms is just as cheap. Pitfall 3: guards on the last arm (`Low if (...)`) also leave gaps; keep an unguarded arm per variant. The program shows both routers on the same alerts.
+@@@CODE
+@mode(host.scripted)
+
+enum Severity {
+    Info;
+    Low;
+    High;
+    Critical;
+}
+
+## PITFALL: the wildcard swallowed Critical when it was added.
+func routeOld(s: Severity): string {
+    return match s {
+        High => "pager",
+        _ => "email",
+    };
+}
+
+## FIX: one arm per variant; adding a variant breaks the build until routed.
+func route(s: Severity): string {
+    return match s {
+        Info => "log only",
+        Low => "email",
+        High => "pager",
+        Critical => "pager + phone call",
+    };
+}
+
+for (s in [Severity.Info, Severity.High, Severity.Critical]) {
+    println(i"{$ s $}: old router -> {$ routeOld(s) $}, fixed router -> {$ route(s) $}");
+}
+@@@END
+@@@ROW 4391e2e4-75d6-5234-bfe6-033976bd5a71
+@@@LOUP_TOPIC pitfall: expecting or-patterns and mis-ordered guards in enum matches
+@@@CHECK run
+@@@INSTRUCTION
+I ported a parallel packet classifier and two things broke: `match p { Tcp(_) | Udp(_) => ... }` doesn't parse, and after rewriting it, large UDP packets were classified as small. What are the common pitfalls with Loup's `match` here, and what's the scalable way to write the classifier?
+@@@EXPLANATION
+Pitfall 1: or-patterns. Loup allows exactly one pattern per arm (§1-9.4), so `Tcp(_) | Udp(_) =>` is a parse error ("expected FatArrow, found Pipe"); write one arm per variant, or compute a shared value in a helper. Pitfall 2: guard order. Arms are tried top to bottom, so an unguarded `Udp(len)` arm placed before `Udp(len) if (len > 1200)` catches every UDP packet; put specific guarded arms first. Pitfall 3, for the parallel part: sharing a counter between threads; instead each thread classifies its own slice and returns counts, which are merged after `join()`. The classifier below applies all three fixes.
+@@@CODE
+@mode(host.scripted)
+
+enum Packet {
+    Tcp(len: int),
+    Udp(len: int),
+    Icmp,
+}
+
+# PITFALL 1 (does not parse): Tcp(_) | Udp(_) => "transport",
+# PITFALL 2: `Udp(len) => "small udp"` placed before the guarded arm catches everything.
+func classify(p: Packet): string {
+    return match p {
+        Tcp(len) if (len > 1200) => "large",
+        Tcp(_) => "small",
+        Udp(len) if (len > 1200) => "large",
+        Udp(_) => "small",
+        Icmp => "control",
+    };
+}
+
+func countSlice(ps: list[Packet]): dict[string, int] {
+    var out: dict[string, int] = {};
+    for (p in ps) {
+        let k = classify(p);
+        out[k] = (out.get(k) ?? 0) + 1;
+    }
+    return out;
+}
+
+let traffic = [
+    Packet.Tcp(len = 1500),
+    Packet.Udp(len = 1400),
+    Packet.Udp(len = 80),
+    Packet.Icmp,
+    Packet.Tcp(len = 40),
+    Packet.Udp(len = 1300),
+];
+let h1 = Thread.spawnWith(func() => countSlice(traffic[0:3]));
+let h2 = Thread.spawnWith(func() => countSlice(traffic[3:]));
+var total: dict[string, int] = {};
+for (part in [h1.join(), h2.join()]) {
+    for ((k, n) in part.entries()) {
+        total[k] = (total.get(k) ?? 0) + n;
+    }
+}
+
+println(total);
+@@@END
+@@@ROW 7847dae3-b136-5449-a1fe-999d34a74a4c
+@@@LOUP_TOPIC pitfalls of two-enum decision tables and nested matches
+@@@CHECK run
+@@@INSTRUCTION
+My CLI's job orchestrator decides the next action from a pair of enums, the job state and an incoming signal. What's a robust way to write that decision table in Loup, and what pitfalls should I avoid?
+@@@EXPLANATION
+Write the table as nested `match` expressions, one value at a time: the outer match on the state, the inner one on the signal, so each arm reads as one row of the table (§1-9.4). Pitfall 1: a catch-all `_` at the outer level hides new states; keep the outer match exhaustive so adding `Paused` forces a decision, and use `_` only inside a state where "everything else is ignored" is the real rule. Pitfall 2: debugging by adding prints to one arm only; print the decision for every input pair instead, as the program does. Returning `(next state, action)` keeps the table a pure function that is easy to test.
+@@@CODE
+@mode(host.scripted)
+
+enum JobState {
+    Idle;
+    Running;
+    Paused;
+}
+
+enum Signal {
+    Start;
+    Stop;
+    Pause;
+}
+
+## Nested matches, one value at a time.
+func next(state: JobState, signal: Signal): (JobState, string) {
+    return match state {
+        Idle => match signal {
+            Start => (JobState.Running, "spawn worker"),
+            _ => (state, "ignored"),
+        },
+        Running => match signal {
+            Stop => (JobState.Idle, "terminate worker"),
+            Pause => (JobState.Paused, "send SIGSTOP"),
+            Start => (state, "already running"),
+        },
+        Paused => match signal {
+            Start => (JobState.Running, "send SIGCONT"),
+            Stop => (JobState.Idle, "terminate worker"),
+            Pause => (state, "already paused"),
+        },
+    };
+}
+
+var s = JobState.Idle;
+for (sig in [Signal.Stop, Signal.Start, Signal.Pause, Signal.Start, Signal.Stop]) {
+    let (ns, action) = next(s, sig);
+    println(i"{$ s $} + {$ sig $} -> {$ ns $} ({$ action $})");
+    s = ns;
+}
+@@@END
+@@@ROW 81106586-9416-5b66-8f26-713a8ca511ee
+@@@LOUP_TOPIC pitfall: reading enum payload fields without narrowing
+@@@CHECK run
+@@@INSTRUCTION
+In our geometry library, a helper does `shape.radius` on a `Shape` enum and the build fails with `E_ENUM_PAYLOAD_UNNARROWED`. What are the pitfalls around accessing enum payloads directly, why is this error a safety feature, and how should the helper be written?
+@@@EXPLANATION
+Pitfall 1: treating a variant's payload like a struct field on the whole enum. `shape.radius` is only meaningful when `shape` is a `Circle`; reading it from a `Rect` would read data that isn't there, so Loup requires the value to be narrowed first (`E_ENUM_PAYLOAD_UNNARROWED`, §1-9.1). Fix: test with `is` (then `shape.radius` is allowed inside the branch) or use `match`. Pitfall 2: narrowing on a call result, `if (make() is Shape.Circle) { make().radius }`; only stable subjects (a `let`, a parameter, a field path) stay narrowed, so bind the value first. Pitfall 3: assigning to the variable after the test ends the narrowing. The program shows the safe forms.
+@@@CODE
+@mode(host.scripted)
+
+enum Shape {
+    Circle(radius: float),
+    Rect(w: float, h: float),
+}
+
+# PITFALL: func radiusOf(s: Shape): float { return s.radius; }
+#   -> E_ENUM_PAYLOAD_UNNARROWED: ... may hold Shape.Circle, Shape.Rect
+
+## FIX 1: narrow with `is`, then read the field.
+func radiusOr(s: Shape, fallback: float): float {
+    if (s is Shape.Circle) {
+        return s.radius;
+    }
+    return fallback;
+}
+
+## FIX 2: match, which also handles every variant.
+func boundingWidth(s: Shape): float {
+    return match s {
+        Circle(r) => 2.0 * r,
+        Rect(w, _) => w,
+    };
+}
+
+func makeShape(i: int): Shape {
+    return if (i % 2 == 0) { Shape.Circle(radius = 1.5) } else { Shape.Rect(w = 4.0, h = 2.0) };
+}
+
+for (i in 0..3) {
+    let s = makeShape(i);           # bind first: a call result is not a stable subject
+    println(i"{$ s $}: radius {$ radiusOr(s, -1.0) $}, width {$ boundingWidth(s) $}");
+}
+@@@END
+@@@ROW 9a0881bb-0965-519b-8b52-c4d5c58f8d77
+@@@LOUP_TOPIC pitfall: enum values as dict keys and shared tallies in async fan-out
+@@@CHECK run
+@@@INSTRUCTION
+An async log-analysis job fans out over log shards and tallies how many lines each `Level` enum value has. Our first version had every worker write into one shared tally and built the keys by hand at each call site. What are the pitfalls in this fan-out, and how should the tallies be keyed and merged?
+@@@EXPLANATION
+Pitfall 1: building tally keys ad hoc at each call site, where two spellings of the same level split one count in two. Fix: produce the key from the enum in one exhaustive function (`keyOf`), so each level has exactly one key and a new level must be given one. Pitfall 2: a shared tally written by several workers; plain shared mutation across threads is not allowed, so each worker returns its own counts and the async job merges them as it awaits them. Pitfall 3: calling `Thread.spawn` inside the async function; an async task may not do that (§2-1.8.3), so the shards go to `spawnBlocking` (§2-1.9.3), which runs each tally on the blocking pool and hands back a `Task`; `await` alone would not spread the work across cores.
+@@@CODE
+@mode(host.scripted)
+
+enum Level {
+    Info;
+    Warn;
+    Error;
+}
+
+func keyOf(l: Level): string {
+    return match l {
+        Info => "info",
+        Warn => "warn",
+        Error => "error",
+    };
+}
+
+func parse(line: string): Level {
+    if (line.startsWith("E")) {
+        return Level.Error;
+    }
+    if (line.startsWith("W")) {
+        return Level.Warn;
+    }
+    return Level.Info;
+}
+
+func tally(lines: list[string]): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (l in lines) {
+        let k = keyOf(parse(l));
+        counts[k] = (counts.get(k) ?? 0) + 1;
+    }
+    return counts;
+}
+
+async func analyze(shards: list[list[string]]): Task[dict[string, int]] {
+    var pending: list[Task[dict[string, int]]] = [];
+    for (s in shards) {
+        pending.push(spawnBlocking(func() => tally(s)));
+    }
+    var total: dict[string, int] = {};
+    for (t in pending) {
+        let part = await t;
+        for ((k, n) in part.entries()) {
+            total[k] = (total.get(k) ?? 0) + n;
+        }
+    }
+    return total;
+}
+
+let shards = [["I start", "W slow disk", "E crash"], ["I ok", "I ok", "E timeout"]];
+println(await analyze(shards));
+@@@END
+@@@ROW c1d1ea01-f320-584f-b895-454059d69b1e
+@@@LOUP_TOPIC pitfall: enum syntax mistakes when adding serialization helpers
+@@@CHECK run
+@@@INSTRUCTION
+During review of a serialization change, the author tried to add a `pub func toJson()` method inside an enum body and also mixed `;` and `,` between variants. What are the common syntax pitfalls when serializing enums in Loup, and what's the accepted shape?
+@@@EXPLANATION
+Pitfall 1: methods in the enum body. Loup enums declare variants only; a `func` inside the body is parsed as a variant name and rejected ("`pub` is a reserved word ... cannot name an enum variant"), so serialization helpers are free functions taking the enum. Pitfall 2: mixing separators. Payload enums use commas, unit-only enums use semicolons, and mixing them in one body is `E_ENUM_MIXED_SEP` per the Language Reference. Pitfall 3: building JSON by string concatenation in many places; keep one exhaustive `toJson` so every variant is serialized the same way. Pitfall 4: forgetting that `println` of an enum already gives a readable debug form, which is not a stable wire format; serialize explicitly.
+@@@CODE
+@mode(host.scripted)
+
+# PITFALL (rejected): enum Shape { Circle(r: float), Square(s: float), pub func toJson(): string { ... } }
+# PITFALL (mixed separators): enum Mode { Fast; Slow(ms: int), }
+
+enum Shape {
+    Circle(r: float),
+    Square(side: float),
+    Empty,
+}
+
+## FIX: a free function, exhaustive over the variants.
+func toJson(s: Shape): string {
+    let q = "\"";
+    return match s {
+        Circle(r) => i"{{$ q $}type{$ q $}: {$ q $}circle{$ q $}, {$ q $}r{$ q $}: {$ r $}}",
+        Square(side) => i"{{$ q $}type{$ q $}: {$ q $}square{$ q $}, {$ q $}side{$ q $}: {$ side $}}",
+        Empty => i"{{$ q $}type{$ q $}: {$ q $}empty{$ q $}}",
+    };
+}
+
+for (s in [Shape.Circle(r = 2.5), Shape.Square(side = 4.0), Shape.Empty]) {
+    println(i"debug form {$ s $} | wire form {$ toJson(s) $}");
+}
+@@@END
+@@@ROW 13f039b7-8bb4-53db-98d1-c80aa0c4e77d
+@@@LOUP_TOPIC enums as copyable values shared safely across request threads
+@@@CHECK run
+@@@INSTRUCTION
+For a high-concurrency web server, explain the relationship between Loup enums and memory safety when request handlers run on many threads: how can a `RouteDecision` enum computed once be used by all handler threads without races?
+@@@EXPLANATION
+Enums are value types (§1-9.1): a `RouteDecision` value has no identity and no shared mutable state, so handing it to many threads gives each thread an independent copy, and no thread can change what another thread sees. That removes the race entirely, without locks. Contrast with a class instance: sharing one across threads requires it to be `Sendable`, which plain classes are not (`E_NON_SENDABLE_CAPTURE`). The routing table here is a list of `(prefix, RouteDecision)` pairs computed once; each handler thread reads its decision and produces a response string, and payload reads go through `match`, so a handler can never read fields of the wrong variant.
+@@@CODE
+@mode(host.scripted)
+
+enum RouteDecision {
+    Cached(ttl: int),
+    Dynamic(service: string),
+    Denied,
+}
+
+let table: list[(string, RouteDecision)] = [
+    ("/static", RouteDecision.Cached(ttl = 3600)),
+    ("/api", RouteDecision.Dynamic(service = "orders")),
+    ("/internal", RouteDecision.Denied),
+];
+
+func decide(path: string): RouteDecision {
+    for ((prefix, d) in table) {
+        if (path.startsWith(prefix)) {
+            return d;
+        }
+    }
+    return RouteDecision.Denied;
+}
+
+func handle(path: string): string {
+    return match decide(path) {
+        Cached(ttl) => i"200 {$ path $} (cache {$ ttl $}s)",
+        Dynamic(svc) => i"200 {$ path $} via {$ svc $}",
+        Denied => i"403 {$ path $}",
+    };
+}
+
+let requests = ["/static/app.css", "/api/orders/7", "/internal/metrics", "/api/cart"];
+var handles: list[ThreadHandle[string]] = [];
+for (p in requests) {
+    handles.push(Thread.spawnWith(func() => handle(p)));
+}
+
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+@@@ROW 1c776ac4-b6df-5859-a966-19f0ef04a2ea
+@@@LOUP_TOPIC tagged unions without unchecked payload reads
+@@@CHECK run
+@@@INSTRUCTION
+Coming from C, I'm used to tagged unions where reading the wrong member is undefined behaviour and costs nothing to check. During a review, explain how Loup enums relate to that in terms of memory safety, and whether the safety costs anything at run time.
+@@@EXPLANATION
+A Loup enum is a tagged union whose tag is always respected: a payload can only be reached through `match`, or through a field access the compiler has proved is narrowed to the right variant (`E_ENUM_PAYLOAD_UNNARROWED` otherwise). So the C bug of reading an `int` member out of a union that holds a `float` cannot be written. The check is static: once a `match` arm or an `is` branch is chosen, the payload read needs no further test, so the run-time work is the one tag test that correct C code also performs before reading a member. While debugging, an enum value prints with its tag and payload, which a C union cannot do.
+@@@CODE
+@mode(host.scripted)
+
+enum Value {
+    I(n: int),
+    F(x: float),
+    S(text: string),
+}
+
+## In C: union { int n; float x; char *text; } with a separate tag field.
+## In Loup the tag gates every payload read.
+func asFloat(v: Value): float {
+    return match v {
+        I(n) => n as float,
+        F(x) => x,
+        S(t) => t.toFloat(),
+    };
+}
+
+func describe(v: Value): string {
+    if (v is Value.S) {
+        return i"text of length {$ v.text.length() $}";
+    }
+    return i"number {$ asFloat(v) $}";
+}
+
+for (v in [Value.I(n = 42), Value.F(x = 2.5), Value.S(text = "3.75")]) {
+    println(i"{$ v $}: {$ describe(v) $}, as float {$ asFloat(v) $}");
+}
+@@@END
+@@@ROW 2c8f21e0-1f9c-504a-9043-16d6aff75d87
+@@@LOUP_TOPIC value-semantics enums in parallel work with bounded memory
+@@@CHECK run
+@@@INSTRUCTION
+Step by step, describe how enums relate to memory safety in a memory-constrained parallel job: a sensor gateway splits a batch of readings across threads, and each reading is an enum (`Ok(value)`, `Saturated`, `Missing`).
+@@@EXPLANATION
+Step 1: each reading is a small enum value with no references inside, so the batch is a list of independent values. Step 2: slicing the batch and capturing a slice in a thread closure copies values, so each thread owns its slice; nothing is shared, and no thread can observe another's data mid-update. Step 3: `Missing` replaces a null or sentinel, so a worker cannot accidentally average a garbage value: the `match` forces it to skip missing readings. Step 4: results come back as plain numbers through `join()`, and the slices are freed when no longer referenced; there is no manual memory management and no dangling buffer. Memory stays bounded because each thread processes a fixed-size slice.
+@@@CODE
+@mode(host.scripted)
+
+enum Reading {
+    Ok(value: int),
+    Saturated,
+    Missing,
+}
+
+func summarize(slice: list[Reading]): (int, int, int) {
+    var sum = 0;
+    var n = 0;
+    var bad = 0;
+    for (r in slice) {
+        match r {
+            Ok(v) => {
+                sum = sum + v;
+                n = n + 1;
+            },
+            Saturated => { bad = bad + 1; },
+            Missing => { bad = bad + 1; },
+        }
+    }
+    return (sum, n, bad);
+}
+
+var batch: list[Reading] = [];
+for (i in 0..12) {
+    batch.push(
+        if (i % 5 == 4) { Reading.Missing } else if (i == 7) { Reading.Saturated } else { Reading.Ok(value = 100 + i) }
+    );
+}
+
+var handles: list[ThreadHandle[(int, int, int)]] = [];
+var i = 0;
+while (i < batch.length()) {
+    let slice = batch[i:i + 4];
+    handles.push(Thread.spawnWith(func() => summarize(slice)));
+    i = i + 4;
+}
+var sum = 0;
+var n = 0;
+var bad = 0;
+for (h in handles) {
+    let (s, k, b) = h.join();
+    sum = sum + s;
+    n = n + k;
+    bad = bad + b;
+}
+println(i"mean {$ sum / n $} over {$ n $} good readings, {$ bad $} skipped");
+@@@END
+@@@ROW 3e22ee46-adb8-5288-90b0-c8bd4be28072
+@@@LOUP_TOPIC enums holding class references and ARC lifetimes
+@@@CHECK run
+@@@INSTRUCTION
+In review, someone asked what happens to memory when an enum variant holds a class instance, for example `Session.Active(conn: Connection)`. Explain at a high level how enums relate to Loup's ARC model, and show how managing a connection through such an enum stays safe.
+@@@EXPLANATION
+An enum value is copied like any value, but a class-typed payload inside it is an ARC reference, so copying the enum copies the reference, and both copies refer to the same `Connection` object (§1-8.1.1). The object lives as long as any enum value (or other binding) refers to it and is released after the last reference goes away, so a `Session.Active` can never hold a dangling connection. Mutating the shared connection still follows class rules: the method that changes it is a `modifier` called inside `safe`. Replacing the session with `Session.Closed` drops that enum's reference without any manual free.
+@@@CODE
+@mode(host.scripted)
+
+class Connection {
+    pub let host: string;
+    pub var sent: int = 0;
+
+    new(host: string) {
+        this.host = host;
+    }
+
+    pub modifier func send(bytes: int): void {
+        this.sent = this.sent + bytes;
+    }
+}
+
+enum Session {
+    Active(conn: Connection),
+    Closed(reason: string),
+}
+
+let conn = Connection("db.internal");
+var session = Session.Active(conn = conn);
+let snapshot = session; # copies the enum value, shares the Connection reference
+safe {
+    match session {
+        Active(c) => c.send(512),
+        Closed(_) => {},
+    }
+}
+
+match snapshot {
+    Active(c) => println(i"snapshot sees {$ c.sent $} bytes sent to {$ c.host $} (same object)"),
+    Closed(_) => {},
+}
+
+session = Session.Closed(reason = "idle timeout");
+println(i"session is now {$ session $}; original binding still has {$ conn.sent $} bytes");
+@@@END
+@@@ROW 557d0f47-0da7-5246-a562-aeefe34092cc
+@@@LOUP_TOPIC Option-based enum lookups replacing null in a high-traffic cache
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's enums, including the built-in `Option`, relate to memory safety in a scalable web server? Implement a user-profile cache where a lookup can be a hit, a negative-cache entry ("we know this user doesn't exist"), or a miss, without any null pointers.
+@@@EXPLANATION
+Loup has no null; absence is a value. The cache stores a `CacheEntry` enum per key, `Hit(profile)` or `KnownMissing`, and a lookup returns `Option[CacheEntry]`, so a miss is `None`. Every caller must handle all three situations through `match` before touching a profile, so a "null profile" dereference cannot exist. Negative caching (remembering missing users) is a variant instead of a magic empty profile, which keeps the logic explicit at scale.
+@@@CODE
+@mode(host.scripted)
+
+struct Profile {
+    name: string;
+    plan: string;
+}
+
+enum CacheEntry {
+    Hit(profile: Profile),
+    KnownMissing,
+}
+
+class ProfileCache {
+    var entries: dict[string, CacheEntry] = {};
+    pub var dbCalls: int = 0;
+
+    pub modifier func load(id: string): Option[Profile] {
+        match this.entries.get(id) {
+            Some(Hit(p)) => {
+                return Some(p);
+            }
+            Some(KnownMissing) => {
+                return None;
+            }
+            None => {
+                this.dbCalls = this.dbCalls + 1;
+                let found: Option[Profile] = if (id.startsWith("u")) {
+                    Some(Profile(name = id.toUpperCase(), plan = "free"))
+                } else {
+                    None
+                };
+                this.entries[id] = match found {
+                    Some(p) => CacheEntry.Hit(profile = p),
+                    None => CacheEntry.KnownMissing,
+                };
+                return found;
+            }
+        }
+    }
+}
+
+let cache = ProfileCache();
+safe {
+    for (id in ["u1", "bot7", "u1", "bot7", "u2"]) {
+        let text = match cache.load(id) {
+            Some(p) => i"{$ p.name $} ({$ p.plan $})",
+            None => "no such user",
+        };
+        println(i"{$ id $}: {$ text $}");
+    }
+}
+
+println(i"database calls: {$ cache.dbCalls $}");
+@@@END
+@@@ROW 62be9a82-dcef-55d1-a6bb-09f939a007d7
+@@@LOUP_TOPIC orchestrating resource cleanup with enum states and finally
+@@@CHECK run
+@@@INSTRUCTION
+For a library that orchestrates multi-step file exports, explain how an enum describing the export's stage relates to memory and resource safety: if a step throws, the library must clean up exactly the resources that stage had acquired.
+@@@EXPLANATION
+The orchestrator records progress as an enum value, `Stage { Started, TempWritten(path), Uploaded(path, url) }`, updated after each step. Cleanup is a `finally` block that `match`es the last recorded stage, so it knows exactly which resources exist: nothing to clean after `Started`, a temp file after `TempWritten`, nothing after a full `Uploaded`. Because the stage carries the paths it acquired, cleanup never guesses a path or touches a resource that wasn't created, and the exhaustive `match` guarantees every stage has a cleanup rule. Memory itself is reclaimed automatically; the enum makes the non-memory resources equally deterministic.
+@@@CODE
+@mode(host.scripted)
+
+enum Stage {
+    Started,
+    TempWritten(path: string),
+    Uploaded(path: string, url: string),
+}
+
+func cleanup(s: Stage): string {
+    return match s {
+        Started => "nothing to clean",
+        TempWritten(p) => i"deleted temp file {$ p $}",
+        Uploaded(p, _) => i"deleted temp file {$ p $} after successful upload",
+    };
+}
+
+func exportReport(name: string, failUpload: bool): string {
+    var stage = Stage.Started;
+    try {
+        let tmp = i"/tmp/{$ name $}.part";
+        stage = Stage.TempWritten(path = tmp);
+        if (failUpload) {
+            throw ValueError("upload refused: quota exceeded");
+        }
+        stage = Stage.Uploaded(path = tmp, url = i"https://files.example/{$ name $}");
+        return i"exported {$ name $}";
+    } catch (ValueError as e) {
+        return i"failed: {$ e.message $}";
+    } finally {
+        println(i"  cleanup at {$ stage $}: {$ cleanup(stage) $}");
+    }
+}
+
+println(exportReport("q3-sales", false));
+println(exportReport("q4-sales", true));
+@@@END
+@@@ROW 76febcca-15b6-5d31-be1f-7fefa64e0da6
+@@@LOUP_TOPIC refactoring sentinel-filled buffers into enum slots on a microcontroller
+@@@LIB_NAME sampleslot
+@@@CHECK run
+@@@INSTRUCTION
+Our firmware fills unused slots of a 16-entry sample buffer with `-9999` as a sentinel, and a bug averaged the sentinel into the result. Describe how refactoring to an enum relates to memory safety in that firmware.
+@@@EXPLANATION
+A sentinel is an ordinary number, so nothing stops arithmetic on it; that is how `-9999` leaked into the average. A slot enum, `Slot { Empty, Sample(int16) }`, makes "no data" a distinct value that can't be added to anything: `accumulate` must `match` the slot and only sums real samples. Together with Loup's bounds-checked indexing, no read can produce a value that isn't there. The slot type and the accumulation step are a `@mode(portable)` library (§1-2.4.7), the firmware's code; the host harness fills a 16-slot buffer and compares with the old sentinel arithmetic.
+@@@LIB
+@mode(portable)
+
+pub enum Slot {
+    Empty,
+    Sample(int16)
+}
+
+pub struct Acc {
+    pub let sum: int;
+    pub let n: int;
+}
+
+pub func accumulate(a: Acc, s: Slot): Acc {
+    return match s {
+        Sample(v) => Acc(sum = a.sum + (v as int), n = a.n + 1),
+        Empty => a,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from sampleslot import (Slot, Acc, accumulate);
+
+var buffer: list[Slot] = [Slot.Empty for i in 0..16];
+let incoming = [212i16, 215i16, 209i16, 220i16, 218i16];
+for (i in 0..incoming.length()) {
+    buffer[i] = Slot.Sample(incoming[i]);
+}
+
+var acc = Acc(sum = 0, n = 0);
+for (s in buffer) {
+    acc = accumulate(acc, s);
+}
+
+println(i"{$ acc.n $} samples in a {$ buffer.length() $}-slot buffer, mean {$ acc.sum / acc.n $} (tenths C)");
+let old: list[int] = [212, 215, 209, 220, 218] + [-9999 for i in 0..11];
+println(i"sentinel bug would have averaged {$ old.reduce(0, func(a: int, b: int) => a + b) / old.length() $}");
+@@@END
+@@@ROW 8fc43bcd-60d5-5c1e-84ae-4a3ff542dd57
+@@@LOUP_TOPIC robust refactor from independent flags to an enum in portable amplifier code
+@@@LIB_NAME ampstate
+@@@CHECK run
+@@@INSTRUCTION
+A hearing-aid firmware module has a struct with `gain: int` and `muted: bool` and `feedbackLock: bool`, and impossible combinations (muted with a feedback lock) cause bugs. Describe how refactoring to an enum relates to memory safety and robustness under tight memory.
+@@@EXPLANATION
+Three independent fields admit combinations the device should never be in, and every reader has to defend against them. An enum, `AmpState { Active(gain), Muted, FeedbackLocked(gain, seconds) }`, makes the impossible combinations unrepresentable, and each state carries only the numbers it uses. Transitions (`onFeedback`, `tick`) and `outputGain` are exhaustive matches, so no state is forgotten. The amplifier logic runs on the hearing aid, so it is a `@mode(portable)` library (§1-2.4.7); the host harness simulates a feedback event and a few ticks.
+@@@LIB
+@mode(portable)
+
+pub enum AmpState {
+    Active(int),
+    Muted,
+    FeedbackLocked(int, int)
+}
+
+pub func onFeedback(s: AmpState): AmpState {
+    return match s {
+        Active(g) => AmpState.FeedbackLocked(g - 6, 3),
+        Muted => s,
+        FeedbackLocked(g, secs) => AmpState.FeedbackLocked(g, secs + 2),
+    };
+}
+
+pub func tick(s: AmpState): AmpState {
+    return match s {
+        FeedbackLocked(g, secs) => if (secs <= 1) {
+            AmpState.Active(g)
+        } else {
+            AmpState.FeedbackLocked(g, secs - 1)
+        },
+        Active(_) => s,
+        Muted => s,
+    };
+}
+
+pub func outputGain(s: AmpState): int {
+    return match s {
+        Active(g) => g,
+        Muted => 0,
+        FeedbackLocked(g, _) => g,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from ampstate import (AmpState, onFeedback, tick, outputGain);
+
+var amp = onFeedback(AmpState.Active(30));
+for (t in 0..4) {
+    println(i"t={$ t $}: {$ amp $}, output gain {$ outputGain(amp) $} dB");
+    amp = tick(amp);
+}
+println(outputGain(AmpState.Muted));
+@@@END
+@@@ROW 9030c037-f7ed-5353-bb57-8ce85ca48fb3
+@@@LOUP_TOPIC bounds-checked enum decoding during serialization review
+@@@CHECK run
+@@@INSTRUCTION
+During a review of a binary deserializer, walk through, imperatively, how decoding bytes into a Loup enum stays memory-safe even when the input is truncated or hostile, compared with the C version that indexed past the buffer end.
+@@@EXPLANATION
+Every list index in Loup is bounds-checked, so reading past the end of the byte list throws `IndexError` instead of reading adjacent memory; the C bug cannot become a memory-safety bug here. The robust version goes further and checks lengths before reading, returning an `Err` that names the offset, so a truncated message is an ordinary result. Decoded values become enum variants only after their bytes were fully read, so a half-decoded variant never exists. The imperative loop below advances an offset step by step; the first input decodes, the second is truncated, and a third shows the `IndexError` safety net catching an unchecked read.
+@@@CODE
+@mode(host.scripted)
+
+enum Msg {
+    Ping,
+    SetTemp(tenths: int),
+}
+
+func decodeAll(bytes: list[int]): Result[list[Msg], string] {
+    var out: list[Msg] = [];
+    var at = 0;
+    while (at < bytes.length()) {
+        let tag = bytes[at];
+        if (tag == 0) {
+            out.push(Msg.Ping);
+            at = at + 1;
+        } else if (tag == 1) {
+            if (at + 2 >= bytes.length()) {
+                return Err(i"truncated SetTemp at offset {$ at $}");
+            }
+            out.push(Msg.SetTemp(tenths = bytes[at + 1] * 256 + bytes[at + 2]));
+            at = at + 3;
+        } else {
+            return Err(i"unknown tag {$ tag $} at offset {$ at $}");
+        }
+    }
+    return Ok(out);
+}
+
+println(repr(decodeAll([0, 1, 0, 215, 0])));
+println(repr(decodeAll([1, 0])));
+let hostile = [1, 0];
+try {
+    let unchecked = hostile[1] * 256 + hostile[2];
+    println(unchecked);
+} catch (IndexError as e) {
+    println(i"unchecked read stopped safely: {$ e.message $}");
+}
+@@@END
+@@@ROW 91bc740d-90aa-5897-b58d-1942b9428533
+@@@LOUP_TOPIC declarative error handling with enums instead of nullable results
+@@@CHECK run
+@@@INSTRUCTION
+How do enums relate to memory safety when a production service handles failures declaratively? Our image service maps every failure kind (missing object, corrupt data, permission denied) to an HTTP response through a table, and must never dereference a missing image.
+@@@EXPLANATION
+The fetch function returns `Result[Image, Failure]` where `Failure` is an enum; there is no "null image" value to dereference, because the `Image` only exists in the `Ok` arm. The response mapping is declarative: one exhaustive `match` from failure kind to status and message, so adding a failure kind forces a mapping decision. That makes memory safety and error handling meet: the code that uses image fields only runs when an image exists, and every other path is an explicit, typed response.
+@@@CODE
+@mode(host.scripted)
+
+struct Image {
+    key: string;
+    width: int;
+    height: int;
+}
+
+enum Failure {
+    NotFound(key: string),
+    Corrupt(key: string, offset: int),
+    Forbidden,
+}
+
+func fetch(key: string, user: string): Result[Image, Failure] {
+    if (user == "guest" and key.startsWith("private/")) {
+        return Err(Failure.Forbidden);
+    }
+    if (key.endsWith(".broken")) {
+        return Err(Failure.Corrupt(key = key, offset = 1024));
+    }
+    if (not key.endsWith(".png")) {
+        return Err(Failure.NotFound(key = key));
+    }
+    return Ok(Image(key = key, width = 800, height = 600));
+}
+
+func respond(r: Result[Image, Failure]): string {
+    return match r {
+        Ok(img) => i"200 {$ img.key $} {$ img.width $}x{$ img.height $}",
+        Err(NotFound(k)) => i"404 no object {$ k $}",
+        Err(Corrupt(k, off)) => i"502 {$ k $} corrupt at byte {$ off $}",
+        Err(Forbidden) => "403 forbidden",
+    };
+}
+
+for ((key, user) in [("cats/1.png", "ana"), ("private/x.png", "guest"), ("cats/2.broken", "ana"), ("dogs/9", "ana")]) {
+    println(respond(fetch(key, user)));
+}
+@@@END
+@@@ROW 956eaa57-c0c6-5c52-b193-9ac07811af86
+@@@LOUP_TOPIC immutable enum snapshots for safe serialization
+@@@CHECK run
+@@@INSTRUCTION
+Our system daemon serializes its in-memory state to disk while other code keeps updating it. Explain how capturing the state as an enum value relates to memory safety and maintainability here, compared with serializing straight from a mutable object.
+@@@EXPLANATION
+Serializing straight from a mutable object risks writing a half-updated state if someone changes it mid-write. Taking a snapshot as an enum value, `Snapshot { Idle(since), Running(pid, startedAt), Crashed(code) }`, freezes it: enum values are immutable copies, so later updates to the live daemon object cannot change the snapshot being written. The serializer is then a pure, exhaustive function of the snapshot, which is easy to maintain and test. The live object keeps its own mutable fields behind `modifier` methods.
+@@@CODE
+@mode(host.scripted)
+
+enum Snapshot {
+    Idle(since: int),
+    Running(pid: int, startedAt: int),
+    Crashed(code: int),
+}
+
+class Daemon {
+    pub var pid: int = 0;
+    pub var startedAt: int = 0;
+    pub var lastExit: int = 0;
+
+    pub func snapshot(): Snapshot {
+        if (this.pid > 0) {
+            return Snapshot.Running(pid = this.pid, startedAt = this.startedAt);
+        }
+        if (this.lastExit != 0) {
+            return Snapshot.Crashed(code = this.lastExit);
+        }
+        return Snapshot.Idle(since = this.startedAt);
+    }
+
+    pub modifier func start(pid: int, at: int): void {
+        this.pid = pid;
+        this.startedAt = at;
+    }
+
+    pub modifier func exit(code: int): void {
+        this.pid = 0;
+        this.lastExit = code;
+    }
+}
+
+func serialize(s: Snapshot): string {
+    return match s {
+        Idle(t) => i"state=idle since={$ t $}",
+        Running(pid, at) => i"state=running pid={$ pid $} started={$ at $}",
+        Crashed(c) => i"state=crashed code={$ c $}",
+    };
+}
+
+let d = Daemon();
+safe {
+    d.start(4412, 1700000000);
+}
+
+let snap = d.snapshot();
+safe {
+    d.exit(139);
+}
+
+println(i"written to disk: {$ serialize(snap) $}");
+println(i"live state now:  {$ serialize(d.snapshot()) $}");
+@@@END
+@@@ROW a8385a8a-0181-5c7b-9b79-1d8eeddc0ad1
+@@@LOUP_TOPIC designing small enum message types for constrained queues
+@@@CHECK run
+@@@INSTRUCTION
+When designing the message queue between the UI loop and the motor loop of a 3D printer with very little RAM, how do enum message types relate to memory safety and maintainability, compared with passing raw command strings?
+@@@EXPLANATION
+Each message is an enum value with exactly the fields its command needs (`MoveTo(x, y, z)`, `SetHotend(celsius)`, `Pause`), so the queue holds small, self-describing values instead of strings that the motor loop would have to parse, possibly reading past a malformed field. Values carry no references, so the UI loop cannot change a message after enqueueing it; the motor loop owns what it dequeues. A bounded queue rejects new messages when full instead of growing, and the motor loop's handler is an exhaustive `match`, so a new command added to the UI cannot reach the motors unhandled.
+@@@CODE
+@mode(host.scripted)
+
+enum MotorMsg {
+    MoveTo(x: int, y: int, z: int),
+    SetHotend(celsius: int),
+    Pause,
+}
+
+class BoundedQueue {
+    var items: list[MotorMsg] = [];
+    pub let capacity: int;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func offer(m: MotorMsg): bool {
+        if (this.items.length() >= this.capacity) {
+            return false;
+        }
+        this.items.push(m);
+        return true;
+    }
+
+    pub modifier func take(): Option[MotorMsg] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        return Some(this.items.remove(0));
+    }
+}
+
+let q = BoundedQueue(3);
+safe {
+    for (m in [
+        MotorMsg.SetHotend(celsius = 210),
+        MotorMsg.MoveTo(x = 10, y = 20, z = 1),
+        MotorMsg.MoveTo(x = 15, y = 20, z = 1),
+        MotorMsg.Pause,
+    ]) {
+        if (not q.offer(m)) {
+            println(i"queue full, UI must retry {$ m $}");
+        }
+    }
+    var draining = true;
+    while (draining) {
+        match q.take() {
+            Some(MoveTo(x, y, z)) => println(i"stepping to ({$ x $}, {$ y $}, {$ z $})"),
+            Some(SetHotend(c)) => println(i"heating to {$ c $} C"),
+            Some(Pause) => println("pausing"),
+            None => {
+                draining = false;
+            },
+        }
+    }
+}
+@@@END
+@@@ROW c930b522-4ed2-5830-b3c6-f93d9d105a0e
+@@@LOUP_TOPIC compact enum request summaries for a memory-efficient server design
+@@@CHECK run
+@@@INSTRUCTION
+For a high-concurrency server keeping the last few thousand requests for diagnostics, explain how designing the stored records as an enum relates to memory safety and memory efficiency, versus keeping the full request objects alive.
+@@@EXPLANATION
+Keeping full request objects in a diagnostics ring keeps everything they reference alive under ARC (bodies, headers, connection objects), which costs memory and, if those objects are mutable, lets the diagnostics view change underneath you. Designing the stored record as an enum value, `Record { Served(route, ms), Failed(route, status) }`, copies out only the facts needed: no references, no aliasing, nothing that can change after it was recorded, and nothing kept alive by accident. The ring is a fixed-size list overwritten in place, so memory stays bounded regardless of traffic.
+@@@CODE
+@mode(host.scripted)
+
+enum Record {
+    Served(route: string, ms: int),
+    Failed(route: string, status: int),
+}
+
+class DiagRing {
+    var slots: list[Option[Record]] = [];
+    var next: int = 0;
+    new(size: int) { for (i in 0..size) { this.slots.push(None); } }
+    pub modifier func add(r: Record): void {
+        this.slots[this.next] = Some(r);
+        this.next = (this.next + 1) % this.slots.length();
+    }
+    pub func failures(): list[Record] {
+        var out: list[Record] = [];
+        for (s in this.slots) {
+            match s {
+                Some(r) => if (r is Record.Failed) { out.push(r); },
+                None => {},
+            }
+        }
+        return out;
+    }
+}
+
+let ring = DiagRing(4);
+safe {
+    for (i in 0..7) {
+        let rec = if (i % 3 == 2) {
+            Record.Failed(route = i"/api/{$ i $}", status = 503)
+        } else {
+            Record.Served(route = i"/api/{$ i $}", ms = 10 + i)
+        };
+        ring.add(rec);
+    }
+}
+println(i"recent failures: {$ ring.failures() $}");
+@@@END
+@@@ROW d4f7f9e4-fc78-5d5a-8714-cde8b26a668b
+@@@LOUP_TOPIC handling hardware events idiomatically with exhaustive enums in a portable controller
+@@@LIB_NAME doorctl
+@@@CHECK run
+@@@INSTRUCTION
+On an embedded door controller, describe how idiomatic use of enums relates to memory safety when handling hardware events (card swipe with an id, button press, tamper alarm, power loss), and show the event handler.
+@@@EXPLANATION
+Each event is an enum value created from the hardware layer; there is no shared event buffer that a handler could read stale or partial data from, and a card id exists only inside the `CardSwipe` variant, so it can't be read for any other event. The handler is an exhaustive `match` from (door state, event) to the next state, and the access list is a `match` on literal ids, the kind of compiled-in table a small controller uses. The controller logic is a `@mode(portable)` library (§1-2.4.7); the host harness replays a sequence of events.
+@@@LIB
+@mode(portable)
+
+pub enum HwEvent {
+    CardSwipe(int),
+    ExitButton,
+    Tamper,
+    PowerLoss
+}
+
+pub enum Door {
+    Locked,
+    Unlocked,
+    Alarm
+}
+
+pub func allowed(id: int): bool {
+    return match id {
+        1001 => true,
+        1042 => true,
+        _ => false,
+    };
+}
+
+pub func handle(d: Door, e: HwEvent): Door {
+    return match e {
+        CardSwipe(id) => if (allowed(id)) {
+            Door.Unlocked
+        } else {
+            d
+        },
+        ExitButton => Door.Unlocked,
+        Tamper => Door.Alarm,
+        PowerLoss => Door.Locked,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from doorctl import (HwEvent, Door, handle);
+
+var door = Door.Locked;
+for (e in [HwEvent.CardSwipe(9999), HwEvent.CardSwipe(1042), HwEvent.PowerLoss, HwEvent.Tamper]) {
+    door = handle(door, e);
+    println(i"{$ e $} -> {$ door $}");
+}
+@@@END
+@@@ROW d7a6fb6e-a9d9-59c2-bc88-4f65f230b5ac
+@@@LOUP_TOPIC recursive enums with automatic memory management
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing an expression simplifier in a systems tool and want to know how recursive enums relate to memory safety in Loup: who frees the nodes, can subtrees be shared, and what does it cost?
+@@@EXPLANATION
+A recursive enum such as `Expr { Lit(v), Var(name), Add(l, r), Mul(l, r) }` is built from values; there are no raw pointers to free and no dangling child references, because a node's children are part of its value and memory is reclaimed automatically when nothing refers to a tree any more. Subtrees can be reused freely: putting the same `x` node in two places is safe because enum values are immutable, so no rewrite can change a subtree that another tree also contains. The simplifier returns new trees rather than editing in place, which is the natural style for value types; its cost is allocating the rewritten nodes, not any manual bookkeeping.
+@@@CODE
+@mode(host.scripted)
+
+enum Expr {
+    Lit(v: int),
+    Var(name: string),
+    Add(l: Expr, r: Expr),
+    Mul(l: Expr, r: Expr),
+}
+
+func simplify(e: Expr): Expr {
+    let zero = Expr.Lit(v = 0);
+    let one = Expr.Lit(v = 1);
+    match e {
+        Add(l, r) => {
+            let a = simplify(l);
+            let b = simplify(r);
+            if (a == zero) {
+                return b;
+            }
+            if (b == zero) {
+                return a;
+            }
+            return Expr.Add(l = a, r = b);
+        },
+        Mul(l, r) => {
+            let a = simplify(l);
+            let b = simplify(r);
+            if (a == zero or b == zero) {
+                return zero;
+            }
+            if (a == one) {
+                return b;
+            }
+            if (b == one) {
+                return a;
+            }
+            return Expr.Mul(l = a, r = b);
+        },
+        _ => {
+            return e;
+        },
+    }
+}
+
+let x = Expr.Var(name = "x");
+let common = Expr.Mul(l = Expr.Lit(v = 1), r = x);
+let e = Expr.Add(l = common, r = Expr.Mul(l = common, r = Expr.Lit(v = 0)));
+println(e);
+println(simplify(e));
+println(i"original still intact: {$ e == Expr.Add(l = common, r = Expr.Mul(l = common, r = Expr.Lit(v = 0))) $}");
+@@@END
+@@@ROW e40df422-9eb2-5afd-af8b-83f84ad21308
+@@@LOUP_TOPIC per-connection enum state managed without shared mutation
+@@@CHECK run
+@@@INSTRUCTION
+For a high-concurrency WebSocket server, explain how keeping each connection's state as an enum value (rather than a shared mutable object) relates to memory safety when thousands of connections are managed across worker threads.
+@@@EXPLANATION
+If each connection were a shared mutable object touched by several threads, Loup would require it to be `Sendable` with every mutable field behind a `Mutex`, `RwLock` or `Atomic`. Representing state as an enum value per connection sidesteps that: each worker owns a slice of `(id, WsState)` pairs, computes new states as new values, and returns them; no two threads ever hold the same state. The manager reassembles the states after `join()`. This scales by adding workers, and since the state values contain no references, nothing is kept alive or shared unintentionally.
+@@@CODE
+@mode(host.scripted)
+
+enum WsState {
+    Handshaking,
+    Open(msgs: int),
+    Closing(code: int),
+    Closed,
+}
+
+func step(s: WsState, incoming: int): WsState {
+    return match s {
+        Handshaking => WsState.Open(msgs = 0),
+        Open(n) => if (incoming < 0) {
+            WsState.Closing(code = 1000)
+        } else {
+            WsState.Open(msgs = n + incoming)
+        },
+        Closing(_) => WsState.Closed,
+        Closed => s,
+    };
+}
+
+func advance(conns: list[(int, WsState)], incoming: int): list[(int, WsState)] {
+    return conns.map(func(c: (int, WsState)) => (c.0, step(c.1, if (c.0 % 4 == 3) {
+        -1
+    } else {
+        incoming
+    })));
+}
+
+var conns: list[(int, WsState)] = [];
+for (id in 0..8) {
+    conns.push((id, if (id < 6) {
+        WsState.Open(msgs = id)
+    } else {
+        WsState.Handshaking
+    }));
+}
+
+let h1 = Thread.spawnWith(func() => advance(conns[0:4], 2));
+let h2 = Thread.spawnWith(func() => advance(conns[4:], 2));
+conns = h1.join() + h2.join();
+for ((id, s) in conns) {
+    println(i"conn {$ id $}: {$ s $}");
+}
+@@@END
+@@@ROW f0ccaaf1-c046-5cf7-9c82-cd605ab7624a
+@@@LOUP_TOPIC wrapping raw handles in an enum so released handles can't be reused
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: how can a Loup enum wrap an OS file-descriptor number so code can't use a descriptor after it was closed, and how does that relate to memory and resource safety?
+@@@EXPLANATION
+Wrap the number in `Fd { Open(num), Closed }` and make `close` return `Fd.Closed`; any later use must `match` and will see `Closed`, so a stale number can't be written to. A raw `int` gives no such signal, which is how use-after-close bugs happen.
+@@@CODE
+@mode(host.scripted)
+
+enum Fd {
+    Open(num: int),
+    Closed,
+}
+
+func write(fd: Fd, text: string): string {
+    return match fd {
+        Open(n) => i"wrote {$ text.length() $} bytes to fd {$ n $}",
+        Closed => "refused: descriptor already closed",
+    };
+}
+
+func close(fd: Fd): Fd {
+    match fd {
+        Open(n) => println(i"closing fd {$ n $}"),
+        Closed => println("close: already closed"),
+    }
+    return Fd.Closed;
+}
+
+var log = Fd.Open(num = 5);
+println(write(log, "started"));
+log = close(log);
+println(write(log, "late message"));
+@@@END
+@@@ROW 1e10d6a6-cd5a-581a-82fe-4766b2c79b4d
+@@@LOUP_TOPIC parallel processing of enum work items in a library helper
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative library helper that processes a list of geometry operations (enum: `Translate(dx, dy)`, `Scale(k)`, `Rotate90`) for many polygons in parallel, one thread per polygon, applying the same operation list to each.
+@@@EXPLANATION
+The operation list is a `list[GeoOp]` of enum values shared by value with every thread, and each thread applies it imperatively to its own polygon (a list of points), returning the transformed polygon. The per-operation logic is one exhaustive `match`, so the library helper supports exactly the operations the enum declares. Polygons and operations are values, so threads never share anything mutable.
+@@@CODE
+@mode(host.scripted)
+
+enum GeoOp {
+    Translate(dx: int, dy: int),
+    Scale(k: int),
+    Rotate90,
+}
+
+func applyOp(p: (int, int), op: GeoOp): (int, int) {
+    return match op {
+        Translate(dx, dy) => (p.0 + dx, p.1 + dy),
+        Scale(k) => (p.0 * k, p.1 * k),
+        Rotate90 => (-p.1, p.0),
+    };
+}
+
+pub func transformAll(polys: list[list[(int, int)]], ops: list[GeoOp]): list[list[(int, int)]] {
+    var handles: list[ThreadHandle[list[(int, int)]]] = [];
+    for (poly in polys) {
+        handles.push(Thread.spawnWith(func() {
+            var pts = poly;
+            for (op in ops) {
+                var next: list[(int, int)] = [];
+                for (p in pts) {
+                    next.push(applyOp(p, op));
+                }
+                pts = next;
+            }
+            return pts;
+        }));
+    }
+    var out: list[list[(int, int)]] = [];
+    for (h in handles) {
+        out.push(h.join());
+    }
+    return out;
+}
+
+let squares = [[(0, 0), (1, 0), (1, 1), (0, 1)], [(2, 2), (3, 2), (3, 3)]];
+println(transformAll(squares, [GeoOp.Scale(k = 2), GeoOp.Rotate90, GeoOp.Translate(dx = 10, dy = 0)]));
+@@@END
+@@@ROW 21d85292-316c-558e-bf03-7eee9080b4d2
+@@@LOUP_TOPIC designing a CLI output-format enum with per-variant options
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level design for the `--format` option of a disk-usage CLI: `table` (with a column width), `csv` (with a delimiter) and `json` (pretty or compact), modelled as an enum so each format carries only its own options.
+@@@EXPLANATION
+`OutputFormat { Table(width), Csv(delimiter), Json(pretty) }` gives each format its own options; parsing builds one variant from the arguments, and rendering is one exhaustive `match`. Options that don't apply to a format (a delimiter for JSON) simply don't exist, which keeps the CLI's help text and behaviour aligned.
+@@@CODE
+@mode(host.scripted)
+
+enum OutputFormat {
+    Table(width: int),
+    Csv(delimiter: string),
+    Json(pretty: bool),
+}
+
+func render(rows: list[(string, int)], f: OutputFormat): string {
+    return match f {
+        Table(w) => rows.map(func(r: (string, int)): string {
+            var name = r.0;
+            while (name.length() < w) {
+                name = name + " ";
+            }
+            return name + str(r.1);
+        }).join("\n"),
+        Csv(d) => rows.map(func(r: (string, int)) => r.0 + d + str(r.1)).join("\n"),
+        Json(pretty) => {
+            let q = "\"";
+            let items = rows.map(func(r: (string, int)) => i"{$ q $}{$ r.0 $}{$ q $}: {$ r.1 $}");
+            let sep = if (pretty) {
+                ",\n  "
+            } else {
+                ","
+            };
+            "{" + items.join(sep) + "}"
+        },
+    };
+}
+
+let usage = [("/var", 5120), ("/home", 20480)];
+for (f in [OutputFormat.Table(width = 8), OutputFormat.Csv(delimiter = ";"), OutputFormat.Json(pretty = false)]) {
+    println(i"-- {$ f $}");
+    println(render(usage, f));
+}
+@@@END
+@@@ROW 265aa8ae-f762-5525-b5da-c72f8a7d4f5c
+@@@LOUP_TOPIC extensible incident-severity enum with policy tables
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of designing incident handling for a production on-call system with an enum of incident kinds (`Latency(p99Ms)`, `ErrorRate(pct)`, `Outage(service)`) and a separate escalation policy, so new incident kinds can be added without rewriting the escalation code.
+@@@EXPLANATION
+Incident kinds are an enum, and each kind is mapped once to a severity number by an exhaustive `severity` function; the escalation policy works only with severities (`escalate(sev)`), so it is independent of the incident kinds. Adding `DiskFull(pct)` means one variant and one `severity` arm, and the compiler points at that function; the escalation code is untouched. The incident's own data still flows into the notification text via `describe`.
+@@@CODE
+@mode(host.scripted)
+
+enum Incident {
+    Latency(p99Ms: int),
+    ErrorRate(pct: int),
+    Outage(service: string),
+}
+
+func severity(i: Incident): int {
+    return match i {
+        Latency(ms) => if (ms > 2000) {
+            2
+        } else {
+            1
+        },
+        ErrorRate(p) => if (p >= 10) {
+            3
+        } else if (p >= 2) {
+            2
+        } else {
+            1
+        },
+        Outage(_) => 4,
+    };
+}
+
+func describe(i: Incident): string {
+    return match i {
+        Latency(ms) => i"p99 latency {$ ms $} ms",
+        ErrorRate(p) => i"error rate {$ p $}%",
+        Outage(s) => i"{$ s $} is down",
+    };
+}
+
+func escalate(sev: int): string {
+    if (sev >= 4) {
+        return "page primary + secondary, open bridge";
+    }
+    if (sev >= 3) {
+        return "page primary";
+    }
+    if (sev >= 2) {
+        return "post in #ops";
+    }
+    return "log only";
+}
+
+for (inc in [Incident.Latency(p99Ms = 900), Incident.ErrorRate(pct = 12), Incident.Outage(service = "payments")]) {
+    let sev = severity(inc);
+    println(i"[sev{$ sev $}] {$ describe(inc) $} -> {$ escalate(sev) $}");
+}
+@@@END
+@@@ROW 2eff07af-6271-5461-8394-4abc28224706
+@@@LOUP_TOPIC step-by-step enum serialization for a reviewable diff format
+@@@CHECK run
+@@@INSTRUCTION
+For a code-review tool, show how to serialize a list of diff hunks (enum: `Added(line, text)`, `Removed(line, text)`, `Context(line, text)`) into unified-diff style text, written step by step with an imperative loop.
+@@@EXPLANATION
+Each hunk line is an enum value with its line number and text; the imperative loop walks the list once, picks the prefix (`+`, `-` or space) with a `match`, and appends to an output list, also counting additions and removals for the header. Because the `match` is exhaustive, a future `Moved` variant would have to be given a prefix before the serializer compiles.
+@@@CODE
+@mode(host.scripted)
+
+enum DiffLine {
+    Added(line: int, text: string),
+    Removed(line: int, text: string),
+    Context(line: int, text: string),
+}
+
+let hunk = [
+    DiffLine.Context(line = 10, text = "func total(xs: list[int]): int {"),
+    DiffLine.Removed(line = 11, text = "    var t = 1;"),
+    DiffLine.Added(line = 11, text = "    var t = 0;"),
+    DiffLine.Context(line = 12, text = "    for (x in xs) { t = t + x; }"),
+];
+
+var out: list[string] = [];
+var plus = 0;
+var minus = 0;
+for (d in hunk) {
+    match d {
+        Added(_, t) => {
+            plus = plus + 1;
+            out.push("+" + t);
+        },
+        Removed(_, t) => {
+            minus = minus + 1;
+            out.push("-" + t);
+        },
+        Context(_, t) => out.push(" " + t),
+    }
+}
+
+println(i"@@ -10,{$ hunk.length() - plus $} +10,{$ hunk.length() - minus $} @@");
+for (line in out) {
+    println(line);
+}
+@@@END

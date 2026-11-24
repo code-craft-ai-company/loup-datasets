@@ -1,0 +1,1540 @@
+@@@ROW 0c73876a-7a16-50c1-9d3c-68c65f75492d
+@@@LOUP_TOPIC synchronized circuit breakers around failing calls
+@@@CHECK run
+@@@INSTRUCTION
+Write a reusable `CircuitBreaker` for a client library: after 3 consecutive failures it opens and rejects calls immediately, after a cool-down (given in ticks) it lets one trial call through, and a success closes it again. Many threads share one breaker per downstream service.
+@@@EXPLANATION
+The breaker's state (closed/open/half-open, consecutive failures, when it opened) changes together, so it lives in a `synchronized class` and each decision is one `modifier` (§3-2.4.13). The protected call itself runs outside the lock: `allow` decides, the caller runs the work and catches its exception, then reports `success` or `failure`. Holding the lock during the downstream call would serialise every caller behind a slow service, which is exactly what a breaker is meant to prevent. Ticks are passed in, so the class has no hidden clock and behaves deterministically. The program drives a flaky service through open, half-open and closed.
+@@@CODE
+@mode(host.scripted)
+
+enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+synchronized class CircuitBreaker implements Sendable {
+    let threshold: int = 3;
+    let coolDown: int = 5;
+    var state: BreakerState = BreakerState.Closed;
+    var failures: int = 0;
+    var openedAt: int = 0;
+
+    pub modifier func allow(now: int): bool {
+        match this.state {
+            BreakerState.Closed => return true,
+            BreakerState.HalfOpen => return false,
+            BreakerState.Open => {
+                if (now - this.openedAt >= this.coolDown) {
+                    this.state = BreakerState.HalfOpen;
+                    return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    pub modifier func success(): void {
+        this.failures = 0;
+        this.state = BreakerState.Closed;
+    }
+
+    pub modifier func failure(now: int): void {
+        this.failures = this.failures + 1;
+        if (this.failures >= this.threshold or this.state == BreakerState.HalfOpen) {
+            this.state = BreakerState.Open;
+            this.openedAt = now;
+        }
+    }
+}
+
+func callInventory(healthy: bool): string {
+    if (not healthy) {
+        throw RuntimeError("inventory: 503");
+    }
+    return "inventory: 200";
+}
+
+let breaker = CircuitBreaker();
+let healthyAt = [true, false, false, false, false, false, false, false, true, true];
+for (tick in 0..10) {
+    let healthy = healthyAt[tick];
+    let worker = Thread.spawnWith(func(): string {
+        if (not breaker.allow(tick)) {
+            return "rejected (breaker open)";
+        }
+        try {
+            let r = callInventory(healthy);
+            breaker.success();
+            return r;
+        } catch (RuntimeError as e) {
+            breaker.failure(tick);
+            return i"failed: {$ e.message $}";
+        }
+    });
+    println(i"t={$ tick $}: {$ worker.join() $}");
+}
+@@@END
+
+@@@ROW 31d754fb-7040-5496-998f-6aaf5c73d96f
+@@@LOUP_TOPIC sharing buffers between threads by ARC reference instead of copying
+@@@CHECK run
+@@@INSTRUCTION
+Write a snippet for a packet-processing pipeline where a capture thread hands 2 KiB page buffers to a parser thread without copying them: both stages must operate on the same buffer object, and the parser marks each page as consumed so the capture stage can reuse it.
+@@@EXPLANATION
+A class instance is passed by ARC reference, so handing a `Page` to another thread shares the one object; no bytes are copied (§3-2.4). For both threads to touch it, the class must be `Sendable`, so its changing state lives in `Atomic[int]` fields (length and a consumed flag) and its payload is a `let` list that is never reassigned (§2-1.8.1). The capture stage reuses pages whose consumed flag the parser set, so the same objects cycle through the pipeline. The program captures four packets with two pages and shows page ids being reused.
+@@@CODE
+@mode(host.scripted)
+
+class Page implements Sendable {
+    pub let id: int;
+    pub let length: Atomic[int] = Atomic.new(0);
+    pub let consumed: Atomic[int] = Atomic.new(1);
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+let pages = [Page(0), Page(1)];
+
+func freePage(): Page {
+    for (p in pages) {
+        if (p.consumed.load() == 1) {
+            return p;
+        }
+    }
+    throw RuntimeError("no free page");
+}
+
+func capture(len: int): Page {
+    let p = freePage();
+    p.consumed.store(0);
+    p.length.store(len);
+    return p;
+}
+
+func parse(p: Page): string {
+    let summary = i"page {$ p.id $}: parsed {$ p.length.load() $} bytes";
+    p.consumed.store(1);
+    return summary;
+}
+
+for ((firstLen, secondLen) in [(1514, 60), (590, 1200)]) {
+    let first = capture(firstLen);
+    let second = capture(secondLen);
+    let parser = Thread.spawnWith(func(): string { return parse(first) + "; " + parse(second); });
+    println(parser.join());
+}
+@@@END
+
+@@@ROW 5457b1f4-45d6-570c-9819-bd086c88f6ff
+@@@LOUP_TOPIC reserving byte ranges with a Mutex[int] offset in async writers
+@@@CHECK run
+@@@INSTRUCTION
+Write a concise snippet in which several async tasks append variable-length records to one shared segment file: each task reserves its byte range from a `Mutex[int]` write offset, then "writes" its record at that offset, so records never overlap.
+@@@EXPLANATION
+The only shared decision is where each record goes, so a `Mutex[int]` holding the next free offset is enough: one `withLock` call returns the start of the caller's range and advances the offset by the record length (§2-1.8.2). The write itself can then proceed outside the lock, because no two tasks own the same range; the tasks may even await between reserving and writing without holding any lock. Each record line shows its range, which makes overlap easy to check. The program appends three records from three async tasks.
+@@@CODE
+@mode(host.scripted)
+
+let writeOffset = Mutex.new(0);
+
+func reserve(bytes: int): int {
+    return writeOffset.withLock(func(g: MutexGuard[int]): int {
+        let start = g.get();
+        g.set(start + bytes);
+        return start;
+    });
+}
+
+async func appendRecord(payload: string): Task[string] {
+    let size = payload.byteLength();
+    let start = reserve(size);
+    return i"[{$ start $}..{$ start + size $}) {$ payload $}";
+}
+
+let a = appendRecord("order=991;sku=TEA");
+let b = appendRecord("order=992;sku=MUG;qty=2");
+let c = appendRecord("refund=77");
+println(await a);
+println(await b);
+println(await c);
+println(i"segment size: {$ writeOffset.withLock(func(g: MutexGuard[int]) => g.get()) $} bytes");
+@@@END
+
+@@@ROW 55c3d6ac-ff65-569d-b6a9-645177af8bf4
+@@@LOUP_TOPIC validate-then-publish with compareExchange on a version
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level snippet for a library's routing-table reloader: a reloader validates a candidate table and publishes it by bumping an `Atomic[int]` version, but only if no other reloader published since it started; otherwise it must report a conflict instead of overwriting newer data.
+@@@EXPLANATION
+The reloader reads the version before validating, does the slow validation with no lock held, then publishes with `compareExchange(seenVersion, seenVersion + 1)`, which succeeds only if the version is still the one it saw (§2-1.8.2). If another reloader got there first, `compareExchange` returns `false` plus the current version, and the stale reloader reports a conflict. The table contents are stored in a `synchronized` holder indexed by version, so readers always find the table matching the published version. Invalid tables are rejected before publishing. The program runs two reloaders that start from the same version (the second finishes after the first, so it is the one that sees the conflict) and one invalid candidate.
+@@@CODE
+@mode(host.scripted)
+
+let version = Atomic.new(1);
+
+synchronized class Tables implements Sendable {
+    var byVersion: dict[int, list[string]] = {1: ["/ -> web"]};
+    pub modifier func put(v: int, routes: list[string]): void {
+        this.byVersion[v] = routes;
+    }
+    pub modifier func current(v: int): list[string] {
+        return this.byVersion.get(v) ?? [];
+    }
+}
+
+let tables = Tables();
+
+func valid(routes: list[string]): bool {
+    for (r in routes) {
+        if (not r.contains(" -> ")) {
+            return false;
+        }
+    }
+    return routes.length() > 0;
+}
+
+func reload(name: string, seen: int, candidate: list[string]): string {
+    if (not valid(candidate)) {
+        return i"{$ name $}: rejected invalid table";
+    }
+    let (ok, now) = version.compareExchange(seen, seen + 1);
+    if (not ok) {
+        return i"{$ name $}: conflict, version moved from {$ seen $} to {$ now $}";
+    }
+    tables.put(seen + 1, candidate);
+    return i"{$ name $}: published version {$ seen + 1 $}";
+}
+
+let start = version.load();
+let r1 = Thread.spawnWith(func(): string { return reload("reloader-A", start, ["/ -> web", "/api -> api-v2"]); });
+println(r1.join());
+let r2 = Thread.spawnWith(func(): string { return reload("reloader-B", start, ["/ -> web-canary"]); });
+println(r2.join());
+let r3 = Thread.spawnWith(func(): string { return reload("reloader-C", version.load(), ["/broken"]); });
+println(r3.join());
+println(i"live v{$ version.load() $}: {$ tables.current(version.load()) $}");
+@@@END
+
+@@@ROW 6342ef4c-eb99-54dc-82c6-b0f052fce833
+@@@LOUP_TOPIC synchronized string interning tables
+@@@CHECK run
+@@@INSTRUCTION
+Write a memory-efficient string interner for a log-parsing library: parser threads see the same hostnames and HTTP methods millions of times, so each distinct string should be stored once and referenced by a small integer id everywhere else.
+@@@EXPLANATION
+An interner is a shared map from string to id plus a list from id back to string; looking up and inserting must happen in one step or two threads could assign two ids to the same string. A `synchronized class` with an `intern` modifier does that under its lock (§3-2.4.13). Callers keep only the returned `int` ids, so repeated strings cost one integer each instead of a fresh copy, and `lookup` turns an id back into text when needed. The program parses log lines on three threads; which string gets which id depends on scheduling, so it checks that every line decodes back and that only four strings are stored.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Interner implements Sendable {
+    var ids: dict[string, int] = {};
+    var strings: list[string] = [];
+
+    pub modifier func intern(s: string): int {
+        let existing = this.ids.get(s);
+        match existing {
+            Some(id) => return id,
+            None => {
+                let id = this.strings.length();
+                this.strings.push(s);
+                this.ids[s] = id;
+                return id;
+            },
+        }
+    }
+
+    pub modifier func lookup(id: int): string {
+        return this.strings[id];
+    }
+
+    pub modifier func size(): int {
+        return this.strings.length();
+    }
+}
+
+let names = Interner();
+let shards: list[list[string]] = [
+    ["GET api.example.com", "POST api.example.com"],
+    ["GET cdn.example.com", "GET api.example.com"],
+    ["POST api.example.com", "GET cdn.example.com"],
+];
+var hs: list[ThreadHandle[list[int]]] = [];
+for (lines in shards) {
+    hs.push(Thread.spawnWith(func(): list[int] {
+        var encoded: list[int] = [];
+        for (l in lines) {
+            let parts = l.split(" ");
+            encoded.push(names.intern(parts[0]));
+            encoded.push(names.intern(parts[1]));
+        }
+        return encoded;
+    }));
+}
+var roundTrips = true;
+var s = 0;
+for (h in hs) {
+    let encoded = h.join();
+    var k = 0;
+    for (l in shards[s]) {
+        let decoded = names.lookup(encoded[k]) + " " + names.lookup(encoded[k + 1]);
+        if (decoded != l) {
+            roundTrips = false;
+        }
+        k = k + 2;
+    }
+    s = s + 1;
+}
+println(i"every line decodes back: {$ roundTrips $}");
+println(i"{$ names.size() $} distinct strings stored for {$ shards.length() * 4 $} values");
+@@@END
+
+@@@ROW 6908635c-f46c-5bd3-bd61-ef35b48af408
+@@@LOUP_TOPIC replacing hand-rolled Atomic spinlocks with Mutex
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this snippet from a code review. Someone built their own lock out of an atomic to protect a two-step balance update:
+
+```
+let busy = Atomic.new(0);
+while (true) {
+    let (got, seen) = busy.compareExchange(0, 1);
+    if (got) { break; }
+}
+balance = balance - 30;
+fees = fees + 1;
+busy.store(0);
+```
+
+Make it idiomatic and say what was wrong with the original.
+@@@EXPLANATION
+A spin loop on `compareExchange` burns CPU while waiting, never releases the "lock" if the update throws, and leaves `balance` and `fees` as unprotected variables that other code can touch without spinning. The idiomatic tool for a multi-step update is a lock that owns the data: either a `Mutex[int]` per value or, since two fields change together, a `synchronized class` whose `modifier` makes both changes under one lock and releases it even on exceptions (§3-2.4.13). Atomics remain right for single values that change in one step. The program runs the refactored account from several threads, one after another so which charge is declined is fixed, and checks the totals.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Account implements Sendable {
+    var balance: int = 500;
+    var fees: int = 0;
+
+    pub modifier func charge(amount: int, fee: int): bool {
+        if (this.balance < amount + fee) {
+            return false;
+        }
+        this.balance = this.balance - amount - fee;
+        this.fees = this.fees + fee;
+        return true;
+    }
+
+    pub modifier func statement(): string {
+        return i"balance {$ this.balance $}, fees collected {$ this.fees $}";
+    }
+}
+
+let acct = Account();
+var i = 0;
+for (amount in [30, 120, 300, 90]) {
+    let h = Thread.spawnWith(func(): bool { return acct.charge(amount, 1); });
+    println(i"charge #{$ i $}: {$ h.join() $}");
+    i = i + 1;
+}
+println(acct.statement());
+@@@END
+
+@@@ROW 76cab152-d93c-58be-8621-507e6e4e2098
+@@@LOUP_TOPIC attach counts with Atomic fetchAdd/fetchSub and last-detach cleanup
+@@@CHECK run
+@@@INSTRUCTION
+Implement concisely the attach/detach bookkeeping for a shared-memory segment in a systems tool: processes (threads here) attach and detach in any order, and exactly the detach that drops the count to zero must perform cleanup.
+@@@EXPLANATION
+`fetchSub(1)` returns the value before the decrement, so exactly one caller observes `1`, and that caller is the last one out; it alone performs cleanup, with no lock and no second read that could race (§2-1.8.2). `fetchAdd(1)` on attach is the mirror image. Reading the count separately and then deciding would be wrong, because another thread could detach in between. Which thread detaches last depends on scheduling; the cleanup counter in the program confirms cleanup ran once.
+@@@CODE
+@mode(host.scripted)
+
+let attached = Atomic.new(0);
+let cleanups = Atomic.new(0);
+
+func attach(): int {
+    return attached.fetchAdd(1) + 1;
+}
+
+func detach(): void {
+    if (attached.fetchSub(1) == 1) {
+        cleanups.fetchAdd(1);
+        println("last detach: unmapping segment");
+    }
+}
+
+let names = ["indexer", "compactor", "reader"];
+for (n in names) {
+    println(i"{$ n $} attached ({$ attach() $} attached)");
+}
+var ws: list[Thread] = [];
+for (n in names) {
+    ws.push(Thread.spawn(func(): void { detach(); }));
+}
+for (w in ws) {
+    w.join();
+}
+println(i"cleanups run: {$ cleanups.load() $}");
+@@@END
+
+@@@ROW 7719914c-4d08-5c12-b2b9-8a304bdbf6eb
+@@@LOUP_TOPIC block-based id allocation to cut contention
+@@@CHECK run
+@@@INSTRUCTION
+Write a scalable id generator for an ORM package: many threads create rows and need unique ids, and taking a shared counter for every single row has become a bottleneck. Each thread should grab ids in blocks of 100 from the shared counter and hand them out locally.
+@@@EXPLANATION
+The shared counter is an `Atomic[int]`, and one `fetchAdd(100)` reserves a whole block, returning its start (§2-1.8.2). Each thread then hands out ids from its own block with plain local arithmetic and only touches the shared counter again when the block runs out, so contention drops a hundredfold. Ids stay globally unique because blocks never overlap; they are not globally ordered across threads, which ORMs usually do not need. The program creates rows on three threads and checks that no id was issued twice; which block each thread gets depends on scheduling, so it prints counts rather than the ids.
+@@@CODE
+@mode(host.scripted)
+
+let BLOCK = 100;
+let nextBlock = Atomic.new(1);
+let refills = Atomic.new(0);
+
+func createRows(count: int): list[int] {
+    var ids: list[int] = [];
+    var nextId = 0;
+    var blockEnd = 0;
+    for (r in 0..count) {
+        if (nextId == blockEnd) {
+            nextId = nextBlock.fetchAdd(BLOCK);
+            blockEnd = nextId + BLOCK;
+            refills.fetchAdd(1);
+        }
+        ids.push(nextId);
+        nextId = nextId + 1;
+    }
+    return ids;
+}
+
+var hs: list[ThreadHandle[list[int]]] = [];
+for (n in [150, 40, 120]) {
+    hs.push(Thread.spawnWith(func(): list[int] { return createRows(n); }));
+}
+var all: list[int] = [];
+for (h in hs) {
+    let ids = h.join();
+    println(i"thread issued {$ ids.length() $} ids");
+    for (id in ids) {
+        all.push(id);
+    }
+}
+var distinct: set[int] = set[int]();
+for (id in all) {
+    distinct.add(id);
+}
+println(i"{$ all.length() $} ids, {$ distinct.length() $} unique, {$ refills.load() $} trips to the shared counter");
+@@@END
+
+@@@ROW a3ba9cbb-f0d5-5d73-9348-df984a8f4c70
+@@@LOUP_TOPIC instrumented mutex wrappers for contention debugging
+@@@CHECK run
+@@@LIB_NAME servo
+@@@INSTRUCTION
+Write a low-level debugging wrapper for the shared encoder-position `Mutex[int]` on our servo board: it should apply an update under the lock when the lock is free, report back when it was busy so the caller can retry, and count total acquisitions and how many times a caller found the lock already held, so we can see contention without a debugger.
+@@@EXPLANATION
+The wrapper first tries `tryWithLock`, which runs the body only if the lock is free and returns `None` otherwise (§2-1.8.2). A `None` is counted as a contended acquisition and handed back to the caller, who decides whether to retry; the update is not applied in that case. The counters are `Atomic[int]`, so the instrumentation itself takes no extra lock. The class is `Sendable` because its fields are a mutex and atomics held in `let` fields. The position arithmetic, clamped to the servo's travel, is the board firmware's `moved` function from a `@mode(portable)` library, `servo` (§1-2.4.7); the instrumentation is host-side debugging scaffolding around it. The program simulates a telemetry reader holding the lock during some servo updates.
+@@@LIB
+@mode(portable)
+
+pub const TRAVEL_MAX: int = 1000;
+
+pub func moved(position: int, delta: int): int {
+    let target = position + delta;
+    if (target < 0) {
+        return 0;
+    }
+    if (target > TRAVEL_MAX) {
+        return TRAVEL_MAX;
+    }
+    return target;
+}
+@@@CODE
+@mode(host.scripted)
+
+from servo import (moved);
+
+class InstrumentedMutex implements Sendable {
+    pub let inner: Mutex[int];
+    pub let acquisitions: Atomic[int] = Atomic.new(0);
+    pub let contended: Atomic[int] = Atomic.new(0);
+
+    new(initial: int) {
+        this.inner = Mutex.new(initial);
+    }
+
+    pub func update(delta: int): Option[int] {
+        this.acquisitions.fetchAdd(1);
+        let quick = this.inner.tryWithLock(func(g: MutexGuard[int]): int {
+            g.set(moved(g.get(), delta));
+            return g.get();
+        });
+        if (quick.is_none()) {
+            this.contended.fetchAdd(1);
+        }
+        return quick;
+    }
+}
+
+func shown(r: Option[int]): string {
+    return match r {
+        Some(v) => str(v),
+        None => "busy",
+    };
+}
+
+let position = InstrumentedMutex(0);
+for (step in 0..6) {
+    if (step % 3 == 1) {
+        let telemetry = position.inner.lock();
+        let r = position.update(10);
+        telemetry.release();
+        println(i"step {$ step $}: contended ({$ shown(r) $}), retry -> {$ shown(position.update(0)) $}");
+    } else {
+        println(i"step {$ step $}: position {$ shown(position.update(10)) $}");
+    }
+}
+println(i"acquisitions {$ position.acquisitions.load() $}, contended {$ position.contended.load() $}");
+@@@END
+
+@@@ROW a76bb846-dcf8-5139-a8e3-edb87e876c9b
+@@@LOUP_TOPIC poisoning shared state after a failed multi-step update
+@@@CHECK run
+@@@INSTRUCTION
+Design a robust shared calibration table for a memory-constrained lab instrument: an update writes 4 coefficients one by one and can fail halfway (bad coefficient). Readers on other threads must never silently use a half-updated table; they should get a clear error until a full update succeeds.
+@@@EXPLANATION
+The table is a `synchronized class`, so readers and writers never interleave (§3-2.4.13), but a lock alone does not undo a half-finished update, because writes made before an exception stay written. The robust design adds a `poisoned` flag: the update sets it before writing, clears it only after the last coefficient succeeds, and readers throw if it is set. A later successful update heals the table. This mirrors the poisoned-lock idea: failure is made visible instead of silently leaving inconsistent data. The program applies a good update, a failing one, shows a reader being refused, then heals the table.
+@@@CODE
+@mode(host.scripted)
+
+class PoisonedTable : Exception {}
+
+synchronized class Calibration implements Sendable {
+    var coeffs: list[int] = [100, 0, 0, 0];
+    var poisoned: bool = false;
+
+    pub modifier func update(values: list[int]): void {
+        this.poisoned = true;
+        var i = 0;
+        for (v in values) {
+            if (v < 0) {
+                throw ValueError(i"coefficient {$ i $} is negative");
+            }
+            this.coeffs[i] = v;
+            i = i + 1;
+        }
+        this.poisoned = false;
+    }
+
+    pub modifier func read(): list[int] {
+        if (this.poisoned) {
+            throw PoisonedTable("calibration incomplete: last update failed part-way");
+        }
+        return this.coeffs;
+    }
+}
+
+func reader(calRef: Calibration): string {
+    let r = Thread.spawnWith(func(): string {
+        try {
+            return i"reader sees {$ calRef.read() $}";
+        } catch (PoisonedTable as e) {
+            return i"reader refused: {$ e.message $}";
+        }
+    });
+    return r.join();
+}
+
+let cal = Calibration();
+cal.update([98, 3, 1, 7]);
+println(reader(cal));
+try {
+    cal.update([97, 4, -2, 6]);
+} catch (ValueError as e) {
+    println(i"update failed: {$ e.message $}");
+}
+println(reader(cal));
+cal.update([97, 4, 2, 6]);
+println(reader(cal));
+@@@END
+
+@@@ROW bf100b6c-37b6-599c-b760-865d0ddbbef4
+@@@LOUP_TOPIC hoisting work out of withLock after review
+@@@CHECK run
+@@@INSTRUCTION
+Review fix: this ride-share pricing function holds the surge `Mutex[int]` while it validates the trip, computes distance pricing and formats a receipt, and only the surge read actually needs the lock. Rewrite it robustly so the lock covers only the shared read, and invalid trips never touch the lock.
+@@@EXPLANATION
+A critical section should contain only accesses to the shared value; everything that depends on the caller's own data (validation, distance pricing, formatting) moves out (§2-1.8.2). Validation goes first and throws before the lock is ever taken, so a bad request costs no lock traffic. The surge multiplier is read with one expression-bodied `withLock`, and the result is applied after the lock is released. Robustness improves too: there is less code under the lock that could throw or loop. The program prices trips before and after a surge change and rejects an invalid one.
+@@@CODE
+@mode(host.scripted)
+
+let surgePercent = Mutex.new(100);
+let lockUses = Atomic.new(0);
+
+func priceTrip(km: int, minutes: int): string {
+    if (km <= 0 or minutes <= 0) {
+        throw ValueError(i"invalid trip: {$ km $} km, {$ minutes $} min");
+    }
+    let base = 250 + km * 120 + minutes * 30;
+    lockUses.fetchAdd(1);
+    let surge = surgePercent.withLock(func(g: MutexGuard[int]) => g.get());
+    let total = base * surge / 100;
+    let cents = total % 100;
+    let pad = if (cents < 10) { "0" } else { "" };
+    return i"{$ km $} km / {$ minutes $} min: {$ total / 100 $}.{$ pad $}{$ cents $} (surge {$ surge $}%)";
+}
+
+for ((km, minutes) in [(5, 14), (0, 3)]) {
+    try {
+        println(priceTrip(km, minutes));
+    } catch (ValueError as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+let ops = Thread.spawn(func(): void { surgePercent.withLock(func(g: MutexGuard[int]) => g.set(150)); });
+ops.join();
+let rider = Thread.spawnWith(func(): string { return priceTrip(5, 14); });
+println(rider.join());
+println(i"lock taken {$ lockUses.load() $} times for 3 requests");
+@@@END
+
+@@@ROW c33d0042-14e8-5138-904d-9b1835c2c05b
+@@@LOUP_TOPIC errno-style last-error codes with Atomic exchange
+@@@CHECK run
+@@@INSTRUCTION
+Write a concise snippet for a disk-controller driver where several I/O threads may record an error code in a shared last-error slot, and a monitor thread reads and clears it in one step so no error is reported twice or lost between the read and the clear.
+@@@EXPLANATION
+The slot is an `Atomic[int]` where 0 means "no error". I/O threads `store` their code; the monitor calls `exchange(0)`, which returns the old value and writes 0 in one indivisible step (§2-1.8.2). A separate `load()` followed by `store(0)` would lose any error recorded between the two calls. Like errno, the slot keeps only the latest code; a counter beside it records how many errors happened in total. The program records errors from two threads, the second after the first, so the slot ends up holding the second code, and has the monitor drain it twice.
+@@@CODE
+@mode(host.scripted)
+
+let lastError = Atomic.new(0);
+let errorCount = Atomic.new(0);
+
+func ioFailed(code: int): void {
+    lastError.store(code);
+    errorCount.fetchAdd(1);
+}
+
+func monitorPoll(): string {
+    let code = lastError.exchange(0);
+    if (code == 0) {
+        return "monitor: no new error";
+    }
+    return i"monitor: error {$ code $} (cleared)";
+}
+
+let t1 = Thread.spawn(func(): void { ioFailed(5); });
+t1.join();
+let t2 = Thread.spawn(func(): void { ioFailed(28); });
+t2.join();
+println(monitorPoll());
+println(monitorPoll());
+println(i"errors recorded: {$ errorCount.load() $}");
+@@@END
+
+@@@ROW cb614253-0f97-59b3-a45b-128e2aca131e
+@@@LOUP_TOPIC ordered output from out-of-order workers with a Mutex cursor
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level snippet for a `sha-list` CLI that hashes files on worker threads but must print results in the original file order, as soon as each next-in-line result is ready, even if later files finish first.
+@@@EXPLANATION
+Two pieces of shared state make the order work: a `synchronized` buffer of finished results keyed by index, and the index of the next line to print. Both live in one `synchronized class`, whose `finish` modifier stores the result and then flushes every consecutive ready line starting at the cursor, all under one lock so two workers cannot print the same line or skip one (§3-2.4.13). Workers can complete in any order; output order is determined only by the cursor. The program starts the workers in a scrambled order and still prints the hashes in input order.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (toBytes);
+
+synchronized class OrderedPrinter implements Sendable {
+    var ready: dict[int, string] = {};
+    var nextIndex: int = 0;
+
+    pub modifier func finish(index: int, line: string): void {
+        this.ready[index] = line;
+        while (this.ready.containsKey(this.nextIndex)) {
+            println(this.ready[this.nextIndex]);
+            this.nextIndex = this.nextIndex + 1;
+        }
+    }
+}
+
+func fakeHash(name: string): string {
+    let data = toBytes(name);
+    var h = 7;
+    var i = 0;
+    while (i < data.length()) {
+        h = (h * 31 + data[i]) % 65536;
+        i = i + 1;
+    }
+    return i"{$ h $}";
+}
+
+let files = ["a.iso", "b.tar", "c.zip", "d.img"];
+let completionOrder = [2, 0, 3, 1];
+let printer = OrderedPrinter();
+var ws: list[Thread] = [];
+for (idx in completionOrder) {
+    let name = files[idx];
+    ws.push(Thread.spawn(func(): void {
+        printer.finish(idx, i"{$ fakeHash(name) $}  {$ name $}");
+    }));
+}
+for (w in ws) {
+    w.join();
+}
+@@@END
+
+@@@ROW d01de358-e930-5021-890a-b697fcd1a980
+@@@LOUP_TOPIC counting semaphores built from Mutex[int]
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic counting semaphore for a library, wrapping a `Mutex[int]` of available permits: `tryAcquire()` takes a permit if one is free, `release()` gives one back and refuses to exceed the initial count. Use it to cap a thumbnailer at 2 concurrent decodes.
+@@@EXPLANATION
+A counting semaphore is a counter of permits with "take if positive" and "give back" operations, so each is one `withLock` closure on a `Mutex[int]` (§2-1.8.2). Wrapping it in a `Semaphore` class gives the operation names and lets the class enforce its own invariant: `release` throws if it would push the permits above the initial capacity, which catches double releases. The class is `Sendable` because its mutable state is the mutex. The specification also describes a `Semaphore` in the `sync` library (§2-2.8); this wrapper shows the mechanism. The program runs four decode requests against two permits.
+@@@CODE
+@mode(host.scripted)
+
+class Semaphore implements Sendable {
+    pub let capacity: int;
+    pub let permits: Mutex[int];
+
+    new(capacity: int) {
+        this.capacity = capacity;
+        this.permits = Mutex.new(capacity);
+    }
+
+    pub func tryAcquire(): bool {
+        return this.permits.withLock(func(g: MutexGuard[int]): bool {
+            if (g.get() == 0) {
+                return false;
+            }
+            g.set(g.get() - 1);
+            return true;
+        });
+    }
+
+    pub func release(): void {
+        let cap = this.capacity;
+        this.permits.withLock(func(g: MutexGuard[int]): void {
+            if (g.get() >= cap) {
+                throw RuntimeError("semaphore released more times than acquired");
+            }
+            g.set(g.get() + 1);
+        });
+    }
+}
+
+let decodes = Semaphore(2);
+var held: list[string] = [];
+for (img in ["a.heic", "b.heic", "c.heic"]) {
+    let t = Thread.spawnWith(func(): bool { return decodes.tryAcquire(); });
+    if (t.join()) {
+        held.push(img);
+        println(i"{$ img $}: decoding");
+    } else {
+        println(i"{$ img $}: queued (2 decodes already running)");
+    }
+}
+decodes.release();
+println(i"{$ held[0] $} done; d.heic acquires: {$ decodes.tryAcquire() $}");
+decodes.release();
+decodes.release();
+try {
+    decodes.release();
+} catch (RuntimeError as e) {
+    println(i"bug caught: {$ e.message $}");
+}
+@@@END
+
+@@@ROW d0485f96-07da-5bf8-af5f-cb544bacc0fb
+@@@LOUP_TOPIC merging multi-call checkout steps into one synchronized modifier
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this checkout handler from our web shop so it is safe under concurrent requests. Today it calls `cart.total()`, then `cart.applyCoupon(code)`, then `cart.charge()` as three separate calls on a synchronized `Cart`, and two simultaneous checkouts sometimes both apply a single-use coupon.
+@@@EXPLANATION
+Each `modifier` on a `synchronized class` is atomic on its own, but a sequence of three calls is not: another request can run between them, so two checkouts can both see the coupon as unused before either marks it (§3-2.4.13). The safe refactor moves the whole sequence into one `checkout` modifier that validates the coupon, applies it, computes the total and marks the coupon used under a single lock acquisition. Single-use is then guaranteed, and the handler code becomes one call. The coupon is an `Option[string]` and `checkout` returns the amount charged. The program runs two checkouts with the same coupon from two threads; exactly one gets the discount (which one depends on scheduling).
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Shop implements Sendable {
+    var couponsUsed: list[string] = [];
+    let singleUse: list[string] = ["WELCOME10"];
+
+    pub modifier func checkout(customer: string, subtotal: int, coupon: Option[string]): int {
+        match coupon {
+            Some(code) => {
+                if (this.singleUse.contains(code) and not this.couponsUsed.contains(code)) {
+                    this.couponsUsed.push(code);
+                    return subtotal * 90 / 100;
+                }
+            }
+            None => { }
+        }
+        return subtotal;
+    }
+}
+
+let shop = Shop();
+let a = Thread.spawnWith(func(): int { return shop.checkout("ana", 5000, Some("WELCOME10")); });
+let b = Thread.spawnWith(func(): int { return shop.checkout("ben", 5000, Some("WELCOME10")); });
+let charged = [a.join(), b.join()];
+let discounted = charged.filter(func(c: int) => c < 5000).length();
+println(
+    i"charged {$ charged.reduce(0, func(x: int, y: int) => x + y) $} cents in total, {$ discounted $} discount applied"
+);
+@@@END
+
+@@@ROW d874521e-0555-55aa-88ea-9fa8f83e32d0
+@@@LOUP_TOPIC event-flag registers with Atomic fetchOr and fetchAnd
+@@@CHECK run
+@@@LIB_NAME eventflags
+@@@INSTRUCTION
+Write a thread-safe event-flags register for a small embedded RTOS-style system: driver threads raise individual flags (UART_RX, TIMER, BUTTON), and the main loop atomically takes all raised flags at once and handles them, without losing a flag raised while it was handling others.
+@@@EXPLANATION
+Each event is one bit of an `Atomic[int]`. Raising a flag is `fetchOr(bit)`, which sets that bit without disturbing the others, and taking all flags is `exchange(0)`, which returns the raised set and clears it in one indivisible step (§2-1.8.2). A flag raised after the exchange simply waits in the register for the next loop iteration, so nothing is lost. `fetchAnd(bnot bit)` clears a single flag when a driver withdraws an event. The bit layout and the `has` test are shared with the RTOS firmware, so they live in a `@mode(portable)` library, `eventflags`, as module-level constants and a pure function (§1-2.4.7); the register itself is the harness's `Atomic[int]`. The program raises flags from driver threads across two main-loop iterations, then shows a third iteration with nothing pending.
+@@@LIB
+@mode(portable)
+
+pub const UART_RX: int = 1;
+pub const TIMER: int = 2;
+pub const BUTTON: int = 4;
+
+pub func has(flags: int, bit: int): bool {
+    return (flags & bit) != 0;
+}
+@@@CODE
+@mode(host.scripted)
+
+from eventflags import (UART_RX, TIMER, BUTTON, has);
+
+let events = Atomic.new(0);
+
+func raise(bit: int): void {
+    events.fetchOr(bit);
+}
+
+func handleAll(pending: int): string {
+    var names: list[string] = [];
+    if (has(pending, UART_RX)) {
+        names.push("uart-rx");
+    }
+    if (has(pending, TIMER)) {
+        names.push("timer");
+    }
+    if (has(pending, BUTTON)) {
+        names.push("button");
+    }
+    if (names.length() == 0) {
+        return "idle";
+    }
+    return names.join(", ");
+}
+
+let d1 = Thread.spawn(func(): void {
+    raise(UART_RX);
+});
+let d2 = Thread.spawn(func(): void {
+    raise(TIMER);
+});
+d1.join();
+d2.join();
+println(i"loop 1 handles: {$ handleAll(events.exchange(0)) $}");
+let d3 = Thread.spawn(func(): void {
+    raise(BUTTON);
+    raise(UART_RX);
+    events.fetchAnd(bnot UART_RX);
+});
+d3.join();
+println(i"loop 2 handles: {$ handleAll(events.exchange(0)) $}");
+println(i"loop 3 handles: {$ handleAll(events.exchange(0)) $}");
+@@@END
+
+@@@ROW da147e8c-b97b-53dd-8a40-0fc6d128d4ab
+@@@LOUP_TOPIC two-lock ledger postings with ordered lock() and finally
+@@@CHECK run
+@@@INSTRUCTION
+Implement, in plain imperative style for a code review, a double-entry posting that moves an amount from a cash account to a revenue account, each held in its own `Mutex[int]`. Both locks must be taken in a fixed order, released on every path (including an insufficient-funds error), and the books must still balance afterwards.
+@@@EXPLANATION
+The posting takes the cash lock, then the revenue lock, always in that order, so two postings can never wait on each other in a cycle (§2-1.8.2). Each `lock()` is paired with a `release()` in a `finally`, nested so that the inner lock is released before the outer one even when the body throws. The insufficient-funds check happens while both locks are held, so no other posting can change the cash balance between the check and the transfer. The program posts several amounts from threads, more than the cash covers, and checks that cash + revenue is unchanged; which posting is refused depends on the order the threads run, so it prints the count.
+@@@CODE
+@mode(host.scripted)
+
+class InsufficientFunds : Exception {}
+
+let cash = Mutex.new(1000);
+let revenue = Mutex.new(0);
+
+func post(amount: int): void {
+    let gc = cash.lock();
+    try {
+        let gr = revenue.lock();
+        try {
+            if (gc.get() < amount) {
+                throw InsufficientFunds(i"cannot post {$ amount $}: cash is {$ gc.get() $}");
+            }
+            gc.set(gc.get() - amount);
+            gr.set(gr.get() + amount);
+        } finally {
+            gr.release();
+        }
+    } finally {
+        gc.release();
+    }
+}
+
+func read(m: Mutex[int]): int {
+    return m.withLock(func(g: MutexGuard[int]) => g.get());
+}
+
+let before = read(cash) + read(revenue);
+var ws: list[Thread] = [];
+for (amount in [250, 600, 300, 100]) {
+    ws.push(Thread.spawn(func(): void { post(amount); }));
+}
+var rejected = 0;
+for (w in ws) {
+    try {
+        w.join();
+    } catch (InsufficientFunds as e) {
+        rejected = rejected + 1;
+    }
+}
+println(i"postings rejected: {$ rejected $}; balanced: {$ read(cash) + read(revenue) == before $}");
+println(i"locks free: {$ not cash.isLocked() and not revenue.isLocked() $}");
+@@@END
+
+@@@ROW e00446c9-015e-59d4-8c75-9b9d77413060
+@@@LOUP_TOPIC release-once guard handling on shared cleanup paths
+@@@CHECK run
+@@@INSTRUCTION
+In a reviewed network-stack snippet, both the normal path and an error-cleanup path call `release()` on the same `MutexGuard`, and the second call throws `LifetimeError`. Write a low-level fix that guarantees exactly one release no matter which paths run.
+@@@EXPLANATION
+A guard is move-only: after `release()`, any further `release()`, `get()` or `set()` throws `LifetimeError` ("the guard has already been released", §2-1.8.2). When control flow makes it hard to prove a single release, track it explicitly with a local `released` flag and route every release through one helper that checks it; better still, restructure so one `finally` owns the release. The program first shows the double release being caught, then runs the fixed routine on both the success and the error path and confirms the lock ends up free each time.
+@@@CODE
+@mode(host.scripted)
+
+let socketSlots = Mutex.new(4);
+
+func openSocketBuggy(fail: bool): void {
+    let g = socketSlots.lock();
+    g.set(g.get() - 1);
+    if (fail) {
+        g.release();
+    }
+    g.release();
+}
+
+func openSocket(fail: bool): string {
+    let g = socketSlots.lock();
+    var released = false;
+    try {
+        g.set(g.get() - 1);
+        if (fail) {
+            g.set(g.get() + 1);
+            g.release();
+            released = true;
+            return "handshake failed, slot returned";
+        }
+        return i"socket open, {$ g.get() $} slots left";
+    } finally {
+        if (not released) {
+            g.release();
+        }
+    }
+}
+
+try {
+    openSocketBuggy(true);
+} catch (LifetimeError as e) {
+    println(i"buggy path: {$ e.message $}");
+}
+println(openSocket(false));
+println(openSocket(true));
+println(i"lock free afterwards: {$ not socketSlots.isLocked() $}");
+@@@END
+
+@@@ROW e69b1916-060e-54c5-8d20-ef7c998f7714
+@@@LOUP_TOPIC copy-on-write lists published through a synchronized holder
+@@@CHECK run
+@@@INSTRUCTION
+Design, for code review, a subscriber list for a pub/sub hub where publishing (very frequent) should cost no more than reading one reference, and subscribing (rare) may be slower. Use a copy-on-write approach and show why readers never see a half-built list.
+@@@EXPLANATION
+Copy-on-write keeps the list immutable once published: `subscribe` builds a new list (old entries plus the new one) and swaps it in inside one `modifier` of a `synchronized` holder (§3-2.4.13). `current()` hands publishers the list that is published at that moment, and since nobody ever mutates a published list, a publisher can iterate it for as long as it likes without holding any lock. A subscriber added during a publish is simply seen by the next publish. The cost moves to the rare path, which is the point. The program publishes, subscribes concurrently while a publisher checks that whatever list it got is a complete published one (which one depends on scheduling), and publishes again with the list sorted for printing.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class SubscriberList implements Sendable {
+    var published: list[string] = [];
+
+    pub modifier func subscribe(name: string): int {
+        var next: list[string] = [];
+        for (s in this.published) {
+            next.push(s);
+        }
+        next.push(name);
+        this.published = next;
+        return next.length();
+    }
+
+    pub modifier func current(): list[string] {
+        return this.published;
+    }
+}
+
+func publish(subs: SubscriberList, topic: string): void {
+    var snapshot = subs.current();
+    snapshot.sort(func(a: string, b: string) => a.compareTo(b));
+    println(i"publish {$ topic $} -> {$ snapshot $}");
+}
+
+let subs = SubscriberList();
+subs.subscribe("billing");
+publish(subs, "order.created");
+let joiners = [
+    Thread.spawn(func(): void { subs.subscribe("search-indexer"); }),
+    Thread.spawn(func(): void { subs.subscribe("email"); }),
+];
+let pub1 = Thread.spawnWith(func(): bool {
+    let s = subs.current();
+    return s.length() >= 1 and s.length() <= 3 and s[0] == "billing";
+});
+for (j in joiners) {
+    j.join();
+}
+println(i"publish during subscribes saw a complete list: {$ pub1.join() $}");
+publish(subs, "order.shipped");
+@@@END
+
+@@@ROW 2e844a6f-e691-5ea1-8671-ef51ef7d5f0c
+@@@LOUP_TOPIC debugging RwLock guards with readerCount and isLocked
+@@@CHECK run
+@@@INSTRUCTION
+Our map-tile server keeps a 1-word lookup-table generation in an `RwLock[int]`, and after a refactor some writes hang or fail. What practices make RwLock problems easy to debug: how do I see how many readers hold it, and what happens if a read guard is never released?
+@@@EXPLANATION
+Three habits keep `RwLock` code debuggable. Prefer `withRead` and `withWrite`, which release on every exit, so the explicit `readLock()`/`writeLock()` forms appear only where you need them (§2-1.8.2). When you do hold guards explicitly, `readerCount()` reports how many read guards are live and `isLocked()` whether anything holds the lock, which makes a forgotten read guard visible in a log or assertion. And a write attempt on a thread that still holds a read guard is reported as an error instead of a silent deadlock, naming the cause. The program leaks a read guard, shows the diagnostics and the refused write, then fixes it.
+@@@CODE
+@mode(host.scripted)
+
+let generation = RwLock.new(7);
+
+func lookupGeneration(): int {
+    return generation.withRead(func(g: RwLockReadGuard[int]) => g.get());
+}
+
+println(i"generation {$ lookupGeneration() $}, readers {$ generation.readerCount() $}");
+
+# A code path that takes a read guard and forgets to release it.
+let leaked = generation.readLock();
+println(i"after leak: readers {$ generation.readerCount() $}, locked {$ generation.isLocked() $}");
+
+try {
+    generation.withWrite(func(g: RwLockWriteGuard[int]) => g.set(8));
+} catch (LifetimeError as e) {
+    println(i"write refused: {$ e.message $}");
+}
+
+leaked.release();
+generation.withWrite(func(g: RwLockWriteGuard[int]) => g.set(8));
+println(
+    i"after fix: generation {$ lookupGeneration() $}, readers " +
+    i"{$ generation.readerCount() $}, locked {$ generation.isLocked() $}"
+);
+@@@END
+
+@@@ROW 538161a2-766e-5c31-a7fd-902e3dbdfa8c
+@@@LOUP_TOPIC RwLock[int] for read-mostly CLI settings
+@@@CHECK run
+@@@INSTRUCTION
+In a `logscan` CLI, worker threads check the verbosity level before every message, and only a SIGHUP-style reload changes it. What's the lean way to manage that level shared by threads, and how should the workers read it?
+@@@EXPLANATION
+A value read on every message and written almost never is the case `RwLock[int]` exists for: many readers can hold it at once with `withRead`, and the rare reload takes it exclusively with `withWrite` (§2-1.8.2). The level is one integer, so the lock holds the value directly with no wrapper object. Workers read it once per message through a tiny helper, and the reload writes it once. An `Atomic[int]` would also work for a single integer; an `RwLock` becomes the better choice as soon as a reader needs to read and act on the value while being sure no write slips in. The program filters messages at two verbosity levels.
+@@@CODE
+@mode(host.scripted)
+
+let QUIET = 0;
+let INFO = 1;
+let DEBUG = 2;
+let verbosity = RwLock.new(INFO);
+
+func shouldLog(level: int): bool {
+    return verbosity.withRead(func(g: RwLockReadGuard[int]) => level <= g.get());
+}
+
+func scanFile(name: string): list[string] {
+    var out: list[string] = [];
+    if (shouldLog(INFO)) {
+        out.push(i"[info] scanning {$ name $}");
+    }
+    if (shouldLog(DEBUG)) {
+        out.push(i"[debug] {$ name $}: 412 lines, 3 matches");
+    }
+    return out;
+}
+
+func runWorkers(files: list[string]): void {
+    var hs: list[ThreadHandle[list[string]]] = [];
+    for (f in files) {
+        hs.push(Thread.spawnWith(func(): list[string] { return scanFile(f); }));
+    }
+    for (h in hs) {
+        for (line in h.join()) {
+            println(line);
+        }
+    }
+}
+
+runWorkers(["auth.log", "app.log"]);
+let reload = Thread.spawn(func(): void { verbosity.withWrite(func(g: RwLockWriteGuard[int]) => g.set(DEBUG)); });
+reload.join();
+println("-- reloaded: verbosity=debug --");
+runWorkers(["auth.log"]);
+@@@END
+
+@@@ROW 5fd5021f-1459-5a58-b47a-d8525280d354
+@@@LOUP_TOPIC handing off pending events with Atomic exchange
+@@@CHECK run
+@@@LIB_NAME pedometer
+@@@INSTRUCTION
+On a step-counter wearable, an accelerometer thread counts steps as they happen and the main loop collects them once per second to update the display. Write it imperatively with an `Atomic[int]`, making sure no step is lost or counted twice between collections.
+@@@EXPLANATION
+Step detection (a rising edge through the threshold) is the wearable's firmware logic, so it is a pure `isStep` function in a `@mode(portable)` library, `pedometer` (§1-2.4.7). The accelerometer thread runs it over its samples and adds each step with `fetchAdd(1)`; the main loop collects with `exchange(0)`, which returns everything counted so far and resets the counter in one indivisible step (§2-1.8.2). Reading with `load()` and then `store(0)` would drop any step counted between the two calls, and reading without resetting would count steps twice. The loop keeps its own running total in a plain local. The program runs three one-second windows with a different number of steps in each.
+@@@LIB
+@mode(portable)
+
+pub const STEP_THRESHOLD: int = 1200;
+
+pub func isStep(previous: int, current: int): bool {
+    return previous < STEP_THRESHOLD and current >= STEP_THRESHOLD;
+}
+@@@CODE
+@mode(host.scripted)
+
+from pedometer import (isStep);
+
+let pendingSteps = Atomic.new(0);
+
+func accelerometer(magnitudes: list[int]): void {
+    var previous = 0;
+    for (m in magnitudes) {
+        if (isStep(previous, m)) {
+            pendingSteps.fetchAdd(1);
+        }
+        previous = m;
+    }
+}
+
+func walk(steps: int): list[int] {
+    var trace: list[int] = [];
+    for (i in 0..steps) {
+        trace.push(800);
+        trace.push(1350);
+    }
+    return trace;
+}
+
+var total = 0;
+let windows = [3, 0, 5];
+var second = 1;
+for (steps in windows) {
+    let trace = walk(steps);
+    let sensor = Thread.spawn(func(): void { accelerometer(trace); });
+    sensor.join();
+    let collected = pendingSteps.exchange(0);
+    total = total + collected;
+    println(i"second {$ second $}: +{$ collected $} steps, display shows {$ total $}");
+    second = second + 1;
+}
+println(i"left uncollected: {$ pendingSteps.load() $}");
+@@@END
+
+@@@ROW 6125d057-c9c0-5440-b0c9-1910cae4e07c
+@@@LOUP_TOPIC RwLock-gated feature rollout in request handlers
+@@@CHECK run
+@@@INSTRUCTION
+What are maintainable practices for a web service where every request thread checks the current rollout percentage of a new checkout flow, and an operator occasionally raises it? I'd like the read path to scale with the number of request threads.
+@@@EXPLANATION
+The rollout percentage is read on every request and written rarely, so it sits in an `RwLock[int]`: request threads use `withRead`, which lets them share the lock, and the operator uses `withWrite` (§2-1.8.2). For maintainability, the lock is wrapped in a small `Rollout` class whose methods (`includes(userId)`, `setPercent`) say what the code means, validate input before taking the write lock, and keep guard types out of handler code. Bucketing users by `userId % 100` makes the decision stable for a given user. The program routes users before and after the operator raises the rollout.
+@@@CODE
+@mode(host.scripted)
+
+class Rollout implements Sendable {
+    pub let percent: RwLock[int] = RwLock.new(0);
+
+    pub func includes(userId: int): bool {
+        let bucket = userId % 100;
+        return this.percent.withRead(func(g: RwLockReadGuard[int]) => bucket < g.get());
+    }
+
+    pub func setPercent(p: int): void {
+        if (p < 0 or p > 100) {
+            throw ValueError(i"rollout percent {$ p $} out of range");
+        }
+        this.percent.withWrite(func(g: RwLockWriteGuard[int]) => g.set(p));
+    }
+}
+
+let newCheckout = Rollout();
+
+func route(users: list[int]): string {
+    var hs: list[ThreadHandle[bool]] = [];
+    for (u in users) {
+        hs.push(Thread.spawnWith(func(): bool { return newCheckout.includes(u); }));
+    }
+    var parts: list[string] = [];
+    var i = 0;
+    for (h in hs) {
+        parts.push(i"{$ users[i] $}:{$ if (h.join()) { "new" } else { "old" } $}");
+        i = i + 1;
+    }
+    return parts.join(" ");
+}
+
+let users = [1007, 2042, 3015, 4099, 5030];
+newCheckout.setPercent(10);
+println(i"10%: {$ route(users) $}");
+newCheckout.setPercent(50);
+println(i"50%: {$ route(users) $}");
+try {
+    newCheckout.setPercent(150);
+} catch (ValueError as e) {
+    println(i"operator error: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 795f1af1-31a2-57dd-a946-a3d8c8e78939
+@@@LOUP_TOPIC packing boolean flags into one Atomic[int] bitset
+@@@CHECK run
+@@@INSTRUCTION
+Our video encoder threads track five per-job booleans (audio done, video done, subtitles done, thumbnail done, cancelled). Wrap them in one memory-efficient `JobFlags` class backed by a single `Atomic[int]`, with operations that are safe when several threads set different flags at once.
+@@@EXPLANATION
+Five booleans fit in five bits of one `Atomic[int]`. Setting a flag must not clobber the others, so it uses `fetchOr(bit)`, and clearing uses `fetchAnd(bnot bit)`; both are single indivisible read-modify-write operations (§2-1.8.2). A plain `store` of a computed value would be a race, because another thread's bit could be lost between the read and the write. Testing a flag is a `load()` and a mask, and "all stages done" is one comparison against the combined mask. The class is `Sendable` because its only state is the atomic. The program has stage threads set their flags and checks completion.
+@@@CODE
+@mode(host.scripted)
+
+let AUDIO = 1;
+let VIDEO = 2;
+let SUBS = 4;
+let THUMB = 8;
+let CANCELLED = 16;
+let ALL_STAGES = 15;
+
+class JobFlags implements Sendable {
+    pub let bits: Atomic[int] = Atomic.new(0);
+
+    pub func set(flag: int): void {
+        this.bits.fetchOr(flag);
+    }
+
+    pub func clear(flag: int): void {
+        this.bits.fetchAnd(bnot flag);
+    }
+
+    pub func has(flag: int): bool {
+        return this.bits.load() & flag != 0;
+    }
+
+    pub func complete(): bool {
+        return this.bits.load() & ALL_STAGES == ALL_STAGES and not this.has(CANCELLED);
+    }
+}
+
+let job = JobFlags();
+var stages: list[Thread] = [];
+for (flag in [AUDIO, VIDEO, SUBS]) {
+    stages.push(Thread.spawn(func(): void { job.set(flag); }));
+}
+for (s in stages) {
+    s.join();
+}
+println(i"bits {$ job.bits.load() $}, complete: {$ job.complete() $}");
+job.set(THUMB);
+println(i"bits {$ job.bits.load() $}, complete: {$ job.complete() $}");
+job.set(CANCELLED);
+println(i"cancelled: {$ job.has(CANCELLED) $}, complete: {$ job.complete() $}");
+job.clear(CANCELLED);
+println(i"un-cancelled, complete: {$ job.complete() $}");
+@@@END
+
+@@@ROW 81abd44d-7eca-5a17-a12d-3e2975c72900
+@@@LOUP_TOPIC lock-free async metrics with Atomic compare-and-swap
+@@@CHECK run
+@@@INSTRUCTION
+What are the low-level best practices for keeping latency metrics (request count, total ms, and the maximum) in an async API gateway without any lock on the request path? Show the compare-and-swap you'd use for the maximum.
+@@@EXPLANATION
+Count and total are independent sums, so each is one `fetchAdd` on an `Atomic[int]` (§2-1.8.2). A maximum needs read-compare-write, which is done lock-free with a `compareExchange` loop: read the current max, stop if ours is not larger, otherwise try to swap; if another task changed it first, `compareExchange` returns the value it saw and we retry against that. No step blocks and no lock is ever held across an `await`, which matters in async code. Readers accept that count and total are each exact but not read as one snapshot. The program records latencies from async handlers and prints the metrics.
+@@@CODE
+@mode(host.scripted)
+
+let requests = Atomic.new(0);
+let totalMs = Atomic.new(0);
+let maxMs = Atomic.new(0);
+
+func recordLatency(ms: int): void {
+    requests.fetchAdd(1);
+    totalMs.fetchAdd(ms);
+    var seen = maxMs.load();
+    while (ms > seen) {
+        let (swapped, actual) = maxMs.compareExchange(seen, ms);
+        if (swapped) {
+            break;
+        }
+        seen = actual;
+    }
+}
+
+async func upstream(route: string): Task[int] {
+    return route.length() * 9;
+}
+
+async func handle(route: string): Task[void] {
+    let ms = await upstream(route);
+    recordLatency(ms);
+}
+
+for (r in ["/a", "/search?q=loup", "/users/42", "/checkout/confirm"]) {
+    await handle(r);
+}
+let n = requests.load();
+println(i"requests {$ n $}, mean {$ totalMs.load() / n $} ms, max {$ maxMs.load() $} ms");
+@@@END
+
+@@@ROW 9323382f-4f97-5a19-8e61-4be785954929
+@@@LOUP_TOPIC read-to-write upgrades on RwLock and re-checking after acquire
+@@@CHECK run
+@@@INSTRUCTION
+In review, I found code that holds an `RwLock` read guard on a cached exchange-rate version, notices it is stale, and then calls `writeLock()` while still holding the read guard. Why is that wrong, and what is the thread-safe pattern for "read, and upgrade if needed"?
+@@@EXPLANATION
+A write lock needs every reader gone, including the thread asking, so taking it while you still hold a read guard can never succeed; on a real rwlock it deadlocks, and Loup reports it as an error that names the read-held lock instead (§2-1.8.2). The safe pattern is: read under `withRead`, release, then take `withWrite` and re-check the condition inside the write closure, because another thread may have refreshed the value in the gap. Only update if it is still stale. The program shows the refused upgrade, then runs the correct pattern from two threads, where only the first actually refreshes.
+@@@CODE
+@mode(host.scripted)
+
+let rateVersion = RwLock.new(41);
+let LATEST = 42;
+let refreshes = Atomic.new(0);
+
+try {
+    let r = rateVersion.readLock();
+    if (r.get() < LATEST) {
+        try {
+            let w = rateVersion.writeLock();
+            w.set(LATEST);
+            w.release();
+        } finally {
+            r.release();
+        }
+    }
+} catch (LifetimeError as e) {
+    println(i"upgrade refused: {$ e.message $}");
+}
+
+func ensureFresh(): void {
+    let stale = rateVersion.withRead(func(g: RwLockReadGuard[int]) => g.get() < LATEST);
+    if (not stale) {
+        return;
+    }
+    rateVersion.withWrite(func(g: RwLockWriteGuard[int]): void {
+        if (g.get() < LATEST) {
+            g.set(LATEST);
+            refreshes.fetchAdd(1);
+        }
+    });
+}
+
+let a = Thread.spawn(func(): void { ensureFresh(); });
+let b = Thread.spawn(func(): void { ensureFresh(); });
+a.join();
+b.join();
+println(
+    i"version {$ rateVersion.withRead(func(g: RwLockReadGuard[int]) => g.get()) $}, " +
+    i"refreshed {$ refreshes.load() $} time(s)"
+);
+@@@END
+
+@@@ROW 947b67b9-16f5-5005-9322-3b734883c05f
+@@@LOUP_TOPIC ticket-based ordering with Atomic counters
+@@@CHECK run
+@@@INSTRUCTION
+For a web server that must apply account-settings writes in arrival order, show the low-level best practice of a ticket dispenser: each request takes a ticket number atomically, and writes are applied strictly by ticket.
+@@@EXPLANATION
+A ticket dispenser is one `Atomic[int]`: `fetchAdd(1)` hands every request a unique, increasing number in one indivisible step (§2-1.8.2). A second atomic, "now serving", says whose turn it is; a request may apply its write only when the two match, and then advances "now serving" by one. Ordering is therefore decided at arrival, not by whichever thread happens to run first. In this program requests apply their writes as soon as their turn comes, and any request whose turn has not come yet is parked and applied later, so the order of application always follows the tickets.
+@@@CODE
+@mode(host.scripted)
+
+let nextTicket = Atomic.new(0);
+let nowServing = Atomic.new(0);
+
+synchronized class Settings implements Sendable {
+    var applied: list[string] = [];
+    pub modifier func apply(change: string): void {
+        this.applied.push(change);
+    }
+    pub modifier func history(): list[string] {
+        return this.applied;
+    }
+}
+
+let settings = Settings();
+var parked: dict[int, string] = {};
+
+func tryApply(ticket: int, change: string): bool {
+    if (nowServing.load() != ticket) {
+        return false;
+    }
+    settings.apply(i"#{$ ticket $} {$ change $}");
+    nowServing.fetchAdd(1);
+    return true;
+}
+
+let arrivals = ["theme=dark", "lang=fr", "theme=light"];
+var tickets: list[int] = [];
+for (c in arrivals) {
+    tickets.push(nextTicket.fetchAdd(1));
+}
+let runOrder = [2, 0, 1];
+for (idx in runOrder) {
+    let t = tickets[idx];
+    let change = arrivals[idx];
+    let worker = Thread.spawnWith(func(): bool { return tryApply(t, change); });
+    if (not worker.join()) {
+        parked[t] = change;
+        println(i"ticket {$ t $} parked (serving {$ nowServing.load() $})");
+    }
+    while (parked.containsKey(nowServing.load())) {
+        let n = nowServing.load();
+        tryApply(n, parked[n]);
+    }
+}
+println(settings.history());
+@@@END
+
+@@@ROW bc45d22b-c520-5073-b24e-753e13bb83fb
+@@@LOUP_TOPIC single-writer values with Atomic store and load
+@@@CHECK run
+@@@INSTRUCTION
+A GPS module thread writes the latest fix timestamp, and the navigation and logging threads read it; nothing else ever writes it. What's the zero-overhead best practice for sharing such a single-writer value, and when would I need more than that?
+@@@EXPLANATION
+When exactly one thread writes a single integer and others only read it, plain `store` and `load` on an `Atomic[int]` are all that is needed: each is indivisible, so readers see either the old or the new timestamp, never a torn value, and no read-modify-write operation or lock is involved (§2-1.8.2). More is needed as soon as there are several writers updating from the current value (use `fetchAdd` or `compareExchange`) or several values that must be read together (use a `Mutex`, an `RwLock` or a `synchronized class`). The program has the GPS thread publish fixes and the reader threads consume the latest one.
+@@@CODE
+@mode(host.scripted)
+
+let lastFixMs = Atomic.new(0);
+
+func gpsThread(fixes: list[int]): void {
+    for (t in fixes) {
+        lastFixMs.store(t);
+    }
+}
+
+func ageOfFix(nowMs: int): int {
+    return nowMs - lastFixMs.load();
+}
+
+let gps = Thread.spawn(func(): void { gpsThread([1000, 2000, 3000]); });
+gps.join();
+let nav = Thread.spawnWith(func(): string { return i"nav: fix is {$ ageOfFix(3400) $} ms old"; });
+let logger = Thread.spawnWith(func(): string { return i"log: last fix at {$ lastFixMs.load() $} ms"; });
+println(nav.join());
+println(logger.join());
+let gps2 = Thread.spawn(func(): void { gpsThread([4000]); });
+gps2.join();
+println(i"nav: fix is {$ ageOfFix(4100) $} ms old");
+@@@END
+
+@@@ROW ce258ea7-c4b8-5855-874c-9da498296c40
+@@@LOUP_TOPIC refactoring a read-mostly Mutex into an RwLock
+@@@CHECK run
+@@@INSTRUCTION
+Code review on our API router: the routing-table generation number sits in a `Mutex[int]`, but it is read by every request and bumped only on deploys. Refactor it to scale with request concurrency, and show how you'd justify the change with the read/write ratio.
+@@@EXPLANATION
+A `Mutex` admits one holder at a time, even when every holder only reads, so concurrent requests serialise on it. An `RwLock[int]` admits any number of readers together and only excludes them during a write (§2-1.8.2), which matches a value read per request and written per deploy. The refactor is mechanical: `withLock` reads become `withRead`, the deploy path becomes `withWrite`. Counting reads and writes, as the program does, gives the ratio that justifies it; if writes were frequent, the extra bookkeeping of a reader-writer lock would not pay off. The program serves requests through the refactored router and prints the counts.
+@@@CODE
+@mode(host.scripted)
+
+# Before: let generation = Mutex.new(1);  every request: generation.withLock(...)
+let generation = RwLock.new(1);
+let readCount = Atomic.new(0);
+let writes = Atomic.new(0);
+
+func routeFor(path: string): string {
+    readCount.fetchAdd(1);
+    let current = generation.withRead(func(g: RwLockReadGuard[int]) => g.get());
+    return i"{$ path $} -> table v{$ current $}";
+}
+
+func deploy(): void {
+    writes.fetchAdd(1);
+    generation.withWrite(func(g: RwLockWriteGuard[int]) => g.set(g.get() + 1));
+}
+
+func serve(paths: list[string]): void {
+    var hs: list[ThreadHandle[string]] = [];
+    for (p in paths) {
+        hs.push(Thread.spawnWith(func(): string { return routeFor(p); }));
+    }
+    for (h in hs) {
+        println(h.join());
+    }
+}
+
+serve(["/users", "/orders", "/search", "/health"]);
+deploy();
+serve(["/users", "/orders"]);
+println(i"reads {$ readCount.load() $}, writes {$ writes.load() $}: read-mostly, so an RwLock fits");
+@@@END
+
+@@@ROW f156375c-fbad-5200-bbb5-2e7f9b6455bc
+@@@LOUP_TOPIC choosing Atomic, RwLock or synchronized class per shared value
+@@@CHECK run
+@@@INSTRUCTION
+I'm refactoring a memory-constrained data logger that wraps every shared value in its own synchronized class. At a high level, how should I decide per value between an `Atomic[int]`, an `RwLock[int]` and a `synchronized class`, and what does the logger look like afterwards?
+@@@EXPLANATION
+The deciding question is what has to be indivisible. A single integer updated in one step (a sample count) is an `Atomic[int]`: no lock object, one instruction per update (§2-1.8.2). A single value read constantly and written rarely (the sample interval) is an `RwLock[int]`, so readers do not exclude each other. Several values that must change together (the min and max of the current window) need one lock around all of them, which a `synchronized class` gives (§3-2.4.13). Applying that rule shrinks the logger to one small synchronized class plus two primitives. The program runs a sampling thread and a configuration change through the refactored logger.
+@@@CODE
+@mode(host.scripted)
+
+let samples = Atomic.new(0);
+let intervalMs = RwLock.new(500);
+
+synchronized class WindowRange implements Sendable {
+    var low: Option[int] = None;
+    var high: Option[int] = None;
+
+    pub modifier func add(v: int): void {
+        if (v <= (this.low ?? v)) {
+            this.low = Some(v);
+        }
+        if (v >= (this.high ?? v)) {
+            this.high = Some(v);
+        }
+    }
+
+    pub modifier func describe(): string {
+        return match this.low {
+            Some(l) => i"[{$ l $}, {$ this.high ?? l $}]",
+            None => "empty",
+        };
+    }
+}
+
+let window = WindowRange();
+
+func sample(values: list[int]): void {
+    for (v in values) {
+        samples.fetchAdd(1);
+        window.add(v);
+    }
+}
+
+let sampler = Thread.spawn(func(): void {
+    sample([212, 198, 240, 205]);
+});
+let config = Thread.spawn(func(): void {
+    intervalMs.withWrite(func(g: RwLockWriteGuard[int]) => g.set(250));
+});
+sampler.join();
+config.join();
+let every = intervalMs.withRead(func(g: RwLockReadGuard[int]) => g.get());
+println(i"{$ samples.load() $} samples, range {$ window.describe() $}, interval now {$ every $} ms");
+@@@END

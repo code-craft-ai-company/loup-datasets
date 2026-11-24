@@ -1,0 +1,1503 @@
+@@@ROW 8acaf319-b9d3-5d9e-b762-281d26eac08f
+@@@LOUP_TOPIC table-driven tests for an async frame validator
+@@@HOST_SIDE the validator is part of the gateway's host-side ingest service
+@@@CHECK test
+@@@TEST_NAME framecheck
+@@@INSTRUCTION
+Write table-driven `loup test` tests for the async `validateFrame(bytes)` in our gateway's host-side ingest service, which checks a start byte, a length byte and an XOR checksum. Cover a good frame, a wrong start byte, a short frame and a corrupted payload.
+@@@EXPLANATION
+The cases are rows of `(name, bytes, expected)` and one async test awaits the validator for each, so adding a case costs one line (testing reference, §2-1.1). Async test functions are discovered and awaited by `loup test` like synchronous ones. The validator returns a `bool`, so the assertion is a simple `expectEq` whose context names the row. The XOR helper is reused to build the good frame, which keeps the fixture correct if the checksum rule changes.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func xorOf(bytes: list[int]): int {
+    var x = 0;
+    for (b in bytes) {
+        x = x ^ b;
+    }
+    return x;
+}
+
+async func validateFrame(f: list[int]): Task[bool] {
+    if (f.length() < 3 or f[0] != 170) {
+        return false;
+    }
+    if (f.length() != f[1] + 3) {
+        return false;
+    }
+    return xorOf(f.slice(1, f.length() - 1)) == f[f.length() - 1];
+}
+
+func frame(payload: list[int]): list[int] {
+    let body = [payload.length(), *payload];
+    let out = [170, *body, xorOf(body)];
+    return out;
+}
+
+async func test_frames(): Task[void] {
+    let good = frame([1, 2, 3]);
+    var corrupt = good.clone();
+    corrupt[2] = 99;
+    let cases = [
+        ("good frame", good, true),
+        ("wrong start byte", [85, 0, 0], false),
+        ("short frame", [170, 5], false),
+        ("corrupted payload", corrupt, false),
+    ];
+    for ((name, bytes, want) in cases) {
+        expectEq(await validateFrame(bytes), want, name);
+    }
+}
+@@@END
+
+@@@ROW a313ac62-d318-520a-967d-bf39588e1809
+@@@LOUP_TOPIC testing a portable chunk iterator
+@@@LIB_NAME chunker
+@@@CHECK test
+@@@TEST_NAME chunker
+@@@INSTRUCTION
+Write tests for the chunk iterator our sensor firmware uses to split a sample buffer into transmit chunks: every chunk except the last must be exactly the chunk size, the last holds the remainder, and an empty buffer yields nothing.
+@@@EXPLANATION
+On the device the splitter is a `Chunker` value from a `@mode(portable)` library: `next()` returns `Option[(int, int)]`, the start and length of the next chunk, so the firmware sends slices of its own buffer without copying (§1-2.4.7, §1-9.3). The test file imports the same library and drives it with a loop (a `unique class` receiver needs no `safe` block for its `modifier` call, §3-2.4.11), collecting the lengths and comparing them as a joined string, which keeps failure messages readable. The empty-buffer case asserts that `next()` returns `None` at once. Each test builds its own chunker, so tests are independent.
+@@@LIB
+@mode(portable)
+
+pub unique class Chunker {
+    let total: int;
+    let size: int;
+    var pos: int = 0;
+
+    new(total: int, size: int) {
+        this.total = total;
+        this.size = size;
+    }
+
+    pub modifier func next(): Option[(int, int)] {
+        if (this.pos >= this.total) {
+            return None;
+        }
+        let len = if (this.pos + this.size > this.total) { this.total - this.pos } else { this.size };
+        let start = this.pos;
+        this.pos = this.pos + len;
+        return Some((start, len));
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from chunker import (Chunker);
+
+func sizesOf(total: int, size: int): string {
+    let c = Chunker(total, size);
+    var sizes: list[int] = [];
+    while (true) {
+        match c.next() {
+            Some((_, len)) => sizes.push(len),
+            None => { break; },
+        }
+    }
+    return sizes.join(",");
+}
+
+func test_full_chunks_then_remainder(): void {
+    expectEq(sizesOf(7, 3), "3,3,1", "7 samples in chunks of 3");
+}
+
+func test_exact_multiple_has_no_short_chunk(): void {
+    expectEq(sizesOf(4, 2), "2,2", "4 samples in chunks of 2");
+}
+
+func test_empty_buffer_yields_nothing(): void {
+    expectEq(sizesOf(0, 4), "", "no chunks");
+}
+@@@END
+
+@@@ROW b3a86386-f970-509c-8046-ec9b9ff0f744
+@@@LOUP_TOPIC testing an async permit limiter
+@@@CHECK test
+@@@TEST_NAME permits
+@@@INSTRUCTION
+In review I asked for tests on our low-level async permit limiter (`acquire()` returns false when no permits are left, `release()` gives one back, and an async `withPermit(op)` always releases even when `op` throws). Write them.
+@@@EXPLANATION
+The limiter is a class whose state changes go through `modifier` methods, called inside `safe {}` in the synchronous test; the async test awaits a `modifier`, so it is a `safe async func`, because a `safe {}` block may not contain `await` (§3-2.4.11, §3-2.4.12). `withPermit` takes the operation as an async function value and releases in `finally` (§2-1.1). Tests check the counter directly after each step, and the "releases on failure" test catches the operation's exception and then asserts the permit count was restored. Each test constructs its own limiter, so they do not interfere.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class Limiter {
+    pub var free: int;
+
+    new(permits: int) {
+        this.free = permits;
+    }
+
+    pub modifier func acquire(): bool {
+        if (this.free == 0) {
+            return false;
+        }
+        this.free = this.free - 1;
+        return true;
+    }
+
+    pub modifier func release(): void {
+        this.free = this.free + 1;
+    }
+
+    pub modifier async func withPermit(op: fn(): Task[int]): Task[int] {
+        if (not this.acquire()) {
+            throw RuntimeError("no permit");
+        }
+        try {
+            return await op();
+        } finally {
+            this.release();
+        }
+    }
+}
+
+func test_acquire_until_empty(): void {
+    let l = Limiter(2);
+    safe {
+        expect(l.acquire(), "first");
+        expect(l.acquire(), "second");
+        expect(not l.acquire(), "third refused");
+        l.release();
+        expect(l.acquire(), "after release");
+    }
+}
+
+safe async func test_with_permit_releases_on_failure(): Task[void] {
+    let l = Limiter(1);
+    var failed = false;
+    try {
+        await l.withPermit(async func(): int {
+            throw RuntimeError("upload failed");
+        });
+    } catch (RuntimeError) {
+        failed = true;
+    }
+    expect(failed, "operation error propagates");
+    expectEq(l.free, 1, "permit returned");
+}
+@@@END
+
+@@@ROW b49c94c9-e727-58b3-973b-9bb70fddc144
+@@@LOUP_TOPIC testing request coalescing with a call counter
+@@@CHECK test
+@@@TEST_NAME coalesce
+@@@INSTRUCTION
+Write tests for our production price service's request coalescing: repeated lookups for the same SKU should share one backend call, different SKUs should each call once, and clearing the cache should force a new call.
+@@@EXPLANATION
+The coalescer stores one `Task[int]` per SKU and returns the stored task for repeats; awaiting a stored task again returns its value (§2-1.1). A module-level counter in the fake backend makes "how many backend calls" observable, and each test resets both the counter and the cache, so the tests are independent. The assertions are on call counts and returned prices.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+var backendCalls = 0;
+var inFlight: dict[string, Task[int]] = {};
+
+async func backendPrice(sku: string): Task[int] {
+    backendCalls = backendCalls + 1;
+    return sku.length() * 100;
+}
+
+func priceTask(sku: string): Task[int] {
+    match inFlight.get(sku) {
+        Some(shared) => { return shared; }
+        None => {}
+    }
+    let fresh = backendPrice(sku);
+    inFlight[sku] = fresh;
+    return fresh;
+}
+
+func reset(): void {
+    backendCalls = 0;
+    inFlight = {};
+}
+
+async func test_same_sku_shares_one_call(): Task[void] {
+    reset();
+    let a = await priceTask("A-1");
+    let b = await priceTask("A-1");
+    expectEq(a, 300, "price");
+    expectEq(b, 300, "same price");
+    expectEq(backendCalls, 1, "one backend call");
+}
+
+async func test_distinct_skus_and_clear(): Task[void] {
+    reset();
+    await priceTask("A-1");
+    await priceTask("BB-22");
+    expectEq(backendCalls, 2, "one call per sku");
+    inFlight = {};
+    await priceTask("A-1");
+    expectEq(backendCalls, 3, "cleared cache refetches");
+}
+@@@END
+
+@@@ROW dc3f3a28-0f88-5d01-8b38-4d78824c1f13
+@@@LOUP_TOPIC testing an async connection pool's checkout/checkin
+@@@CHECK test
+@@@TEST_NAME pool
+@@@INSTRUCTION
+Write tests for a library's async connection pool: `checkout()` hands out up to `max` connections, throws `PoolExhausted` beyond that, and `checkin()` makes a connection available again (the same object is reused).
+@@@EXPLANATION
+The pool is a class with async `modifier` methods (§3-2.4.11, §2-1.1); the tests await them, so each test is a `safe async func`, because a `safe {}` block may not contain `await` (§3-2.4.12). Reuse is checked with `==` on connection objects, which compares identity for classes, exactly the property we want: the checked-in connection is the one handed out next (§1-5.1). Exhaustion is checked with `try`/`catch` around the awaited call, since `expectThrows` takes a synchronous function. Each test builds its own pool.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class PoolExhausted : Exception {}
+
+class Conn {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+class Pool {
+    let max: int;
+    var idle: list[Conn] = [];
+    var created: int = 0;
+
+    new(max: int) {
+        this.max = max;
+    }
+
+    pub modifier async func checkout(): Task[Conn] {
+        if (this.idle.length() > 0) {
+            return this.idle.pop();
+        }
+        if (this.created >= this.max) {
+            throw PoolExhausted(i"all {$ this.max $} connections in use");
+        }
+        this.created = this.created + 1;
+        return Conn(this.created);
+    }
+
+    pub modifier func checkin(c: Conn): void {
+        this.idle.push(c);
+    }
+}
+
+safe async func test_exhaustion(): Task[void] {
+    let p = Pool(2);
+    var message = "";
+    await p.checkout();
+    await p.checkout();
+    try {
+        await p.checkout();
+    } catch (PoolExhausted as e) {
+        message = e.message;
+    }
+    expectEq(message, "all 2 connections in use", "third checkout");
+}
+
+safe async func test_checkin_reuses_connection(): Task[void] {
+    let p = Pool(1);
+    let first = await p.checkout();
+    p.checkin(first);
+    let again = await p.checkout();
+    expect(first == again, "same connection object reused");
+    expectEq(again.id, 1, "no new connection created");
+}
+@@@END
+
+@@@ROW dd722da3-46d7-5171-82e5-7f390e61f0e4
+@@@LOUP_TOPIC testing an order-preserving parallel map over spawnBlocking
+@@@CHECK test
+@@@TEST_NAME pmap
+@@@INSTRUCTION
+A reviewer wants tests before we merge `parallelMap(items, f)`, an async helper that runs `f` on the blocking pool for each item. Test that results keep input order, that an exception from one item propagates to the caller, and that an empty input returns an empty list.
+@@@EXPLANATION
+The helper starts one `spawnBlocking` task per item and awaits them in input order (§2-1.9.3), so the order test passes items whose results would sort differently and compares the joined output. The error test passes a function that throws for one item and catches the exception at the helper's `await`. The empty test checks the length. Lists are compared as joined strings, which keeps failure messages readable.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+async func parallelMap(items: list[int], f: fn(int): int): Task[list[int]] {
+    var tasks: list[Task[int]] = [];
+    for (x in items) {
+        tasks.push(spawnBlocking(func() => f(x)));
+    }
+    var out: list[int] = [];
+    for (t in tasks) {
+        out.push(await t);
+    }
+    return out;
+}
+
+func cube(n: int): int {
+    return n * n * n;
+}
+
+func failOnSeven(n: int): int {
+    if (n == 7) {
+        throw ValueError("seven is not allowed");
+    }
+    return n;
+}
+
+async func test_keeps_input_order(): Task[void] {
+    let r = await parallelMap([3, -2, 5, 0], cube);
+    expectEq(r.join(","), "27,-8,125,0", "cubes in input order");
+}
+
+async func test_error_propagates(): Task[void] {
+    var caught = "";
+    try {
+        await parallelMap([1, 7, 2], failOnSeven);
+    } catch (ValueError as e) {
+        caught = e.message;
+    }
+    expectEq(caught, "seven is not allowed", "error from item");
+}
+
+async func test_empty_input(): Task[void] {
+    let none: list[int] = [];
+    expect((await parallelMap(none, cube)).length() == 0, "empty in, empty out");
+}
+@@@END
+
+@@@ROW 08238306-fea0-509f-a9cd-8623468fdb38
+@@@LOUP_TOPIC buffered async reader with peek and read(n)
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level buffered reader for a binary protocol client: it wraps an async chunk source, and offers `peek()` and `read(n)` as async methods that fill an internal buffer only when needed. A reviewer should be able to see exactly when the source is awaited.
+@@@EXPLANATION
+The reader keeps a byte buffer and an index into the chunk source; `fill(n)` awaits the source until at least `n` bytes are buffered or the source is exhausted, and is the only method that awaits it (§2-1.1). `peek` and `read(n)` call `fill` and then work on the buffer, so the awaiting is in one place, which is what makes the design reviewable. All state changes go through `modifier` methods (§3-2.4.11); the reader's methods await the source's `modifier`, so they are `safe modifier async func`s, and the script runs the exchange in a `safe async func` started inside `safe {}`, because a `safe {}` block may not contain `await` (§3-2.4.12). The program reads a length-prefixed message that arrives split across chunks.
+@@@CODE
+@mode(host.scripted)
+
+class ChunkSource {
+    let chunks: list[list[int]];
+    var next: int = 0;
+    pub var awaits: int = 0;
+
+    new(chunks: list[list[int]]) {
+        this.chunks = chunks;
+    }
+
+    pub modifier async func nextChunk(): Task[list[int]] {
+        this.awaits = this.awaits + 1;
+        if (this.next >= this.chunks.length()) {
+            return [];
+        }
+        this.next = this.next + 1;
+        return this.chunks[this.next - 1];
+    }
+}
+
+class BufReader {
+    let src: ChunkSource;
+    var buf: list[int] = [];
+
+    new(src: ChunkSource) {
+        this.src = src;
+    }
+
+    safe modifier async func fill(n: int): Task[void] {
+        while (this.buf.length() < n) {
+            let c = await this.src.nextChunk();
+            if (c.length() == 0) {
+                return;
+            }
+            this.buf = this.buf + c;
+        }
+    }
+
+    pub safe modifier async func peek(): Task[Option[int]] {
+        await this.fill(1);
+        if (this.buf.length() == 0) {
+            return None;
+        }
+        return Some(this.buf[0]);
+    }
+
+    pub safe modifier async func read(n: int): Task[list[int]] {
+        await this.fill(n);
+        let take = if (n > this.buf.length()) { this.buf.length() } else { n };
+        let out = this.buf.slice(0, take);
+        this.buf = this.buf.slice(take);
+        return out;
+    }
+}
+
+safe async func readMessage(): Task[void] {
+    let src = ChunkSource([[4, 104], [101, 108], [108, 111, 9]]);
+    let reader = BufReader(src);
+    let len = (await reader.peek()).unwrap_or(0);
+    let header = await reader.read(1);
+    let body = await reader.read(len);
+    println(i"length {$ header[0] $}, body {$ body $}, source awaited {$ src.awaits $} times");
+    println(i"left over: {$ await reader.read(10) $}");
+}
+
+var reading: Task[void];
+safe {
+    reading = readMessage();
+}
+await reading;
+@@@END
+
+@@@ROW 0deb6892-cbd1-5b3a-b842-e96a14baee7d
+@@@LOUP_TOPIC declarative retry table keyed by error kind
+@@@CHECK run
+@@@INSTRUCTION
+Write a declarative error-handling policy for an async systems agent: a table maps error kinds (`timeout`, `auth`, `disk-full`) to how many retries they get, and one async runner consults the table when an operation throws a `KindedError`.
+@@@EXPLANATION
+The policy is data: a `dict[string, int]` from error kind to retry budget, so operators can tune it without touching control flow (§2-1.1). The operation throws a `KindedError` carrying its kind; the runner catches it, looks up the budget (unknown kinds get 0) and either retries or rethrows. Keeping the decision in the table means a new error kind needs one line. The program runs three operations that fail with different kinds.
+@@@CODE
+@mode(host.scripted)
+
+class KindedError : Exception {
+    pub let kind: string;
+
+    new(kind: string, message: string) {
+        super(message);
+        this.kind = kind;
+    }
+}
+
+let RETRIES: dict[string, int] = {"timeout": 2, "auth": 0, "disk-full": 1};
+
+var calls: dict[string, int] = {};
+
+async func operation(name: string, kind: string, failTimes: int): Task[string] {
+    let n = (calls.get(name) ?? 0) + 1;
+    calls[name] = n;
+    if (n <= failTimes) {
+        throw KindedError(kind, i"{$ name $} attempt {$ n $}: {$ kind $}");
+    }
+    return i"{$ name $} succeeded on attempt {$ n $}";
+}
+
+async func run(name: string, kind: string, failTimes: int): Task[string] {
+    var tries = 0;
+    while (true) {
+        try {
+            return await operation(name, kind, failTimes);
+        } catch (KindedError as e) {
+            let budget = RETRIES.get(e.kind) ?? 0;
+            if (tries >= budget) {
+                return i"gave up: {$ e.message $}";
+            }
+            tries = tries + 1;
+        }
+    }
+}
+
+println(await run("sync-metrics", "timeout", 2));
+println(await run("rotate-keys", "auth", 1));
+println(await run("archive", "disk-full", 3));
+@@@END
+
+@@@ROW 10532f2d-154e-528c-a8f2-b1dde499a005
+@@@LOUP_TOPIC borrowing a pooled resource through an async helper
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic async helper `withConnection(pool, work)` for our service code: it checks a connection out of a pool, awaits `work(conn)`, and always checks the connection back in, so reviewers never have to look for missing check-ins.
+@@@EXPLANATION
+The helper takes the work as an async function value `fn(Conn): Task[T]` and wraps the await in `try`/`finally`, so the connection returns to the pool on success and on error (§2-1.1). Being generic, `withConnection[T]`, it serves queries returning any type (§1-12). The pool is a class mutated through `modifier` methods; the helper is a `safe async func` taking the pool as `edits` (§3-2.4.9, §3-2.4.12). Its callers await it, so they are `safe async func`s too, and the script starts the outermost one inside `safe {}` and awaits it after the block, since a `safe {}` block may not contain `await`. The program runs two successful queries and a failing one, then shows the pool is whole.
+@@@CODE
+@mode(host.scripted)
+
+class Conn {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+class Pool {
+    var idle: list[Conn] = [Conn(1), Conn(2)];
+
+    pub modifier func take(): Conn {
+        return this.idle.pop();
+    }
+
+    pub modifier func give(c: Conn): void {
+        this.idle.push(c);
+    }
+
+    pub func available(): int {
+        return this.idle.length();
+    }
+}
+
+safe async func withConnection[T](edits pool: Pool, work: fn(Conn): Task[T]): Task[T] {
+    let c = pool.take();
+    try {
+        return await work(c);
+    } finally {
+        pool.give(c);
+    }
+}
+
+safe async func runQueries(edits pool: Pool): Task[void] {
+    println(await withConnection(edits: pool, async func(c: Conn): string => i"conn {$ c.id $}: 3 rows"));
+    println(await withConnection(edits: pool, async func(c: Conn): int => c.id * 100));
+    try {
+        await withConnection(edits: pool, async func(c: Conn): string {
+            throw RuntimeError(i"conn {$ c.id $}: deadlock detected");
+        });
+    } catch (RuntimeError as e) {
+        println(e.message);
+    }
+}
+
+let pool = Pool();
+var queries: Task[void];
+safe {
+    queries = runQueries(edits: pool);
+}
+
+await queries;
+println(i"connections available: {$ pool.available() $}");
+@@@END
+
+@@@ROW 163d62a8-9c1f-51aa-a25f-47c9fd9bcd31
+@@@LOUP_TOPIC refactoring thread-per-item into a fixed thread count
+@@@CHECK run
+@@@INSTRUCTION
+Refactor our report builder, which starts one thread per customer (thousands of threads), into a maintainable version with a fixed number of worker threads, each handling an interleaved slice of the customers, and the same output.
+@@@EXPLANATION
+A thread per item does not scale: each thread has a stack and scheduling cost. Splitting the items into `workers` interleaved slices and starting one thread per slice bounds the thread count, and each thread returns a list of `(index, line)` results (§2-1.8.3). The main thread places results back by index, so the output order is unchanged. Captures are `Sendable` lists of strings. The program builds reports for seven customers with three threads and prints them in the original order.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (repeat);
+
+func report(customer: string): string {
+    return i"{$ customer $}: {$ customer.length() * 3 $} orders";
+}
+
+func runSlice(items: list[(int, string)]): list[(int, string)] {
+    return items.map(func(it: (int, string)) => (it.0, report(it.1)));
+}
+
+let customers = ["acme", "globex", "initech", "umbrella", "hooli", "vandelay", "wonka"];
+let workers = 3;
+var slices: list[list[(int, string)]] = [[], [], []];
+for (i in 0..customers.length()) {
+    slices[i % workers].push((i, customers[i]));
+}
+# Before: for (c in customers) { Thread.spawnWith(func() => report(c)) }  -- one thread each
+var hs: list[ThreadHandle[list[(int, string)]]] = [];
+for (s in slices) {
+    hs.push(Thread.spawnWith(func() => runSlice(s)));
+}
+var lines = repeat("", customers.length());
+for (h in hs) {
+    for ((i, line) in h.join()) {
+        lines[i] = line;
+    }
+}
+println(lines.join("\n"));
+println(i"{$ hs.length() $} threads for {$ customers.length() $} customers");
+@@@END
+
+@@@ROW 1cc02f29-7834-5fc2-a884-ce753a2d6129
+@@@LOUP_TOPIC async config validation against a remote schema
+@@@CHECK run
+@@@INSTRUCTION
+Write a high-level async check for a deployment CLI: fetch the allowed keys and types from a (simulated) remote schema service once, then validate a local config dictionary against it and print every problem before exiting non-zero.
+@@@EXPLANATION
+The schema is awaited once (§2-1.1); validation itself is a synchronous function over the config and the schema, which keeps it testable and fast. Every unknown key, missing required key and wrongly typed value is reported, not just the first. Types are checked by attempting the conversion the deployer will do, using `parseInt` from `system.text`. The program validates a config with three problems.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+async func fetchSchema(): Task[dict[string, (string, bool)]] {
+    return {"replicas": ("int", true), "image": ("string", true), "region": ("string", false)};
+}
+
+func validate(cfg: dict[string, string], schema: dict[string, (string, bool)]): list[string] {
+    var problems: list[string] = [];
+    for (k in cfg.keys()) {
+        if (not schema.contains(k)) {
+            problems.push(i"unknown key '{$ k $}'");
+        }
+    }
+    for (k in schema.keys()) {
+        let (kind, required) = schema[k];
+        match cfg.get(k) {
+            Some(v) => {
+                if (kind == "int" and parseInt(v).is_err()) {
+                    problems.push(i"'{$ k $}' must be an integer, got '{$ v $}'");
+                }
+            }
+            None => {
+                if (required) {
+                    problems.push(i"missing required key '{$ k $}'");
+                }
+            }
+        }
+    }
+    return problems;
+}
+
+async func checkConfig(): Task[int] {
+    let schema = await fetchSchema();
+    let cfg = {"replicas": "three", "regoin": "eu-west-1"};
+    let problems = validate(cfg, schema);
+    for (p in problems) {
+        println(i"config error: {$ p $}");
+    }
+    return if (problems.length() > 0) { 1 } else { 0 };
+}
+
+println(i"exit {$ await checkConfig() $}");
+@@@END
+
+@@@ROW 28ea913e-3107-5c74-94e5-b8e528a2609a
+@@@LOUP_TOPIC per-request cost budget to spot slow handlers
+@@@CHECK run
+@@@INSTRUCTION
+Write a debugging aid for a busy web server: each async handler step reports a simulated cost (milliseconds), a wrapper sums the costs per request and flags requests over a 100 ms budget, listing the most expensive step.
+@@@EXPLANATION
+Steps return their result together with a cost, and the request wrapper accumulates `(step, cost)` pairs as it awaits them (§2-1.1). When the total exceeds the budget, the wrapper reports the slowest step, which is usually where to look. Costs are simulated so the output is deterministic; in production they would come from a clock. The program runs two requests, one of which blows the budget because of an N+1 query.
+@@@CODE
+@mode(host.scripted)
+
+async func auth(): Task[(string, int)] {
+    return ("auth", 8);
+}
+
+async func loadItems(n: int): Task[(string, int)] {
+    return ("loadItems", 12 * n);
+}
+
+async func render(n: int): Task[(string, int)] {
+    return ("render", 5 + n);
+}
+
+async func request(user: string, items: int): Task[void] {
+    var costs: list[(string, int)] = [];
+    costs.push(await auth());
+    costs.push(await loadItems(items));
+    costs.push(await render(items));
+    var total = 0;
+    var worst = ("", 0);
+    for ((step, ms) in costs) {
+        total = total + ms;
+        if (ms > worst.1) {
+            worst = (step, ms);
+        }
+    }
+    let flag = if (total > 100) { i" SLOW (worst: {$ worst.0 $} {$ worst.1 $}ms)" } else { "" };
+    println(i"{$ user $}: {$ total $}ms{$ flag $}");
+}
+
+await request("ana", 3);
+await request("bulk-importer", 11);
+@@@END
+
+@@@ROW 2a74d40a-5df2-5b7e-86f1-cefe80eb818a
+@@@LOUP_TOPIC compile-time debug switch in a portable control library
+@@@LIB_NAME control
+@@@CHECK run
+@@@INSTRUCTION
+On our microcontroller, debug logging must cost nothing in release builds. Write a control step whose trace output goes through a `log` callback gated by a `const DEBUG` flag, so the release build skips both the call and the work of producing the trace values.
+@@@EXPLANATION
+A `const` binding is evaluated at compile time (§1-6.2), so `if (DEBUG)` on a `const` is a branch whose outcome is known when building, which a compiler can remove entirely. Putting the check around the call also skips computing the logged values. The control code is a `@mode(portable)` library compiled into the firmware (§1-2.4.7); it has no UART or string formatting of its own, so the trace goes through a `log: fn(int, int, int): void` the caller supplies, the firmware's UART writer on the device and a printing function in this host harness. Here the constant is `false`, so the harness shows only the release output.
+@@@LIB
+@mode(portable)
+
+pub const DEBUG: bool = false;
+
+pub func controlStep(setpoint: int, measured: int, log: fn(int, int, int): void): int {
+    let error = setpoint - measured;
+    if (DEBUG) {
+        log(setpoint, measured, error);
+    }
+    return error * 2;
+}
+@@@CODE
+@mode(host.scripted)
+
+from control import (controlStep, DEBUG);
+
+var logged = 0;
+let uartLog = func(sp: int, m: int, e: int): void {
+    global logged;
+    logged = logged + 1;
+    println(i"[dbg] setpoint={$ sp $} measured={$ m $} error={$ e $}");
+};
+
+var out = 0;
+for (m in [90, 95, 99]) {
+    out = controlStep(100, m, uartLog);
+}
+println(i"DEBUG={$ DEBUG $}: last output {$ out $}, debug lines {$ logged $}");
+@@@END
+
+@@@ROW 417ecdcc-3f0b-512c-9cf3-03919137cf53
+@@@LOUP_TOPIC tick-driven schedule table in a portable node library
+@@@LIB_NAME soilnode
+@@@CHECK run
+@@@INSTRUCTION
+Write a maintainable main loop for a soil-monitoring node: every tick it reads the sensor into a fixed buffer, every third tick it uploads the buffered readings, and every sixth tick it checks the battery. Simulate twelve ticks.
+@@@EXPLANATION
+The schedule is data: `scheduleAt(i)` maps each index to an `(Action, everyNTicks)` row, so adding a periodic job is one row and the loop never changes (§1-9.4). The readings live in a `unique class` with a `buffer[int, 8]`, cleared after each upload, so the node's memory is fixed (§1-8.11); a `unique class` receiver needs no `safe` block for its `modifier` call (§3-2.4.11). The node logic is a `@mode(portable)` library compiled into the firmware; the actual sensor, radio and battery access are function parameters, provided by the drivers on the device and by printing stubs in this host harness (§1-2.4.7). The harness runs twelve ticks.
+@@@LIB
+@mode(portable)
+
+pub const SCHEDULE_LEN: int = 3;
+
+pub enum Action {
+    Read,
+    Upload,
+    Battery,
+}
+
+pub func scheduleAt(i: int): (Action, int) {
+    return match i {
+        0 => (Action.Read, 1),
+        1 => (Action.Upload, 3),
+        _ => (Action.Battery, 6),
+    };
+}
+
+pub unique class Node {
+    var readings: buffer[int, 8];
+    pub var count: int = 0;
+
+    pub func reading(i: int): int {
+        return this.readings[i];
+    }
+
+    pub modifier func tick(t: int, readSoil: fn(int): int, upload: fn(int): void, battery: fn(int): void): void {
+        for (i in 0..SCHEDULE_LEN) {
+            let (action, every) = scheduleAt(i);
+            if (t % every != 0) {
+                continue;
+            }
+            match action {
+                Action.Read => {
+                    if (this.count < 8) {
+                        this.readings[this.count] = readSoil(t);
+                        this.count = this.count + 1;
+                    }
+                },
+                Action.Upload => {
+                    upload(t);
+                    this.count = 0;
+                },
+                Action.Battery => battery(t),
+            }
+        }
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from soilnode import (Node);
+
+let node = Node();
+let read = func(t: int): int => 300 + t * 5;
+let upload = func(t: int): void {
+    let vals = [node.reading(i) for i in 0..node.count];
+    println(i"tick {$ t $}: upload {$ vals $}");
+};
+let battery = func(t: int): void { println(i"tick {$ t $}: battery 3.{$ 9 - t // 6 $} V"); };
+for (t in 1..13) {
+    node.tick(t, read, upload, battery);
+}
+@@@END
+
+@@@ROW 4bb22f56-0286-5ac8-a40c-bd3268d6b80d
+@@@LOUP_TOPIC refactoring a blocking CLI into an async main
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this CLI idiomatically to async: it currently calls blocking `downloadSync(url)` for each of three URLs in a loop and then prints a summary. The new version should start all downloads, await them, and keep the summary logic unchanged.
+@@@EXPLANATION
+The download becomes `async func download(url): Task[int]`; the loop that called it is split into "start all" and "await all", so downloads can overlap (§2-1.1). The summary function stays synchronous and unchanged, since it only needs the byte counts. A script may `await` at the top level, so no `main` wrapper is needed (§1-2). The original blocking version is kept in a comment for comparison.
+@@@CODE
+@mode(host.scripted)
+
+# Before:
+#   func downloadSync(url: string): int { ... blocks ... }
+#   var sizes: list[int] = [];
+#   for (u in urls) { sizes.push(downloadSync(u)); }
+#   println(summary(urls, sizes));
+
+async func download(url: string): Task[int] {
+    return url.length() * 512;
+}
+
+func summary(urls: list[string], sizes: list[int]): string {
+    var total = 0;
+    for (s in sizes) {
+        total = total + s;
+    }
+    return i"{$ urls.length() $} files, {$ total $} bytes";
+}
+
+let urls = ["https://cdn.example/a.zip", "https://cdn.example/bb.zip", "https://cdn.example/ccc.zip"];
+var tasks: list[Task[int]] = [];
+for (u in urls) {
+    tasks.push(download(u));
+}
+var sizes: list[int] = [];
+for (t in tasks) {
+    sizes.push(await t);
+}
+println(summary(urls, sizes));
+@@@END
+
+@@@ROW 4cdc8097-d284-5db0-bcaf-e1d4dc748524
+@@@LOUP_TOPIC supervisor restarting worker threads that miss heartbeats
+@@@CHECK run
+@@@INSTRUCTION
+Design a robust supervisor for sensor-ingest worker threads: each worker returns the number of heartbeats it produced; any worker that returns fewer than expected is treated as unhealthy and restarted once, and the supervisor reports the final status per worker.
+@@@EXPLANATION
+Workers report through their return value, a `Sendable` integer delivered by `join()`, so the supervisor needs no shared state to judge health (§2-1.8.3). A worker that throws is also caught at `join()`, which rethrows its exception. Unhealthy workers are restarted by spawning a fresh thread with the same input; the restart count is limited to one so a permanently broken worker cannot loop forever. The program supervises three workers, one of which is flaky on its first run.
+@@@CODE
+@mode(host.scripted)
+
+func ingest(worker: string, trial: int): int {
+    if (worker == "w2" and trial == 0) {
+        return 1;
+    }
+    if (worker == "w3") {
+        throw RuntimeError("serial port vanished");
+    }
+    return 5;
+}
+
+func runOnce(worker: string, trial: int): int {
+    let h = Thread.spawnWith(func() => ingest(worker, trial));
+    try {
+        return h.join();
+    } catch (RuntimeError) {
+        return -1;
+    }
+}
+
+for (w in ["w1", "w2", "w3"]) {
+    var beats = runOnce(w, 0);
+    var status = "healthy";
+    if (beats < 5) {
+        beats = runOnce(w, 1);
+        status = if (beats >= 5) { "recovered after restart" } else { "FAILED after restart" };
+    }
+    println(i"{$ w $}: {$ status $} ({$ beats $} heartbeats)");
+}
+@@@END
+
+@@@ROW 4d602b75-d72a-5b72-9466-70991e35f206
+@@@LOUP_TOPIC coalescing dirty pages into ranges before an async flush
+@@@CHECK run
+@@@INSTRUCTION
+Write a scalable flush routine for a page cache: given a set of dirty page numbers, coalesce adjacent pages into ranges and await one write per range instead of one per page. Print the ranges and the number of writes.
+@@@EXPLANATION
+Sorting the dirty pages and merging runs of consecutive numbers turns many small writes into a few large ones; each range is then flushed with one awaited write (§2-1.1). The coalescing step is a synchronous function, so it is cheap and testable; only the I/O is async. The number of awaited writes scales with the number of contiguous runs, not with the number of dirty pages. The program flushes nine dirty pages in three writes.
+@@@CODE
+@mode(host.scripted)
+
+func coalesce(pages: list[int]): list[(int, int)] {
+    var sorted = pages.clone();
+    sorted.sort(func(a: int, b: int) => a - b);
+    var ranges: list[(int, int)] = [];
+    var start = sorted[0];
+    var prev = sorted[0];
+    for (p in sorted.slice(1)) {
+        if (p == prev + 1) {
+            prev = p;
+            continue;
+        }
+        ranges.push((start, prev));
+        start = p;
+        prev = p;
+    }
+    ranges.push((start, prev));
+    return ranges;
+}
+
+var writes = 0;
+
+async func writePages(first: int, last: int): Task[void] {
+    writes = writes + 1;
+    println(i"write pages {$ first $}-{$ last $} ({$ last - first + 1 $} pages)");
+}
+
+async func flush(dirty: list[int]): Task[void] {
+    for ((a, b) in coalesce(dirty)) {
+        await writePages(a, b);
+    }
+}
+
+let dirty = [12, 4, 5, 13, 6, 40, 14, 7, 41];
+await flush(dirty);
+println(i"{$ dirty.length() $} dirty pages flushed in {$ writes $} writes");
+@@@END
+
+@@@ROW 633ef2c5-74a4-5516-9189-282ee95b4a56
+@@@LOUP_TOPIC ownership round trip through an async transform
+@@@CHECK run
+@@@INSTRUCTION
+Design an async image-filter API that is safe to review: it takes ownership of the input buffer with `takes` and returns a new buffer, so the caller cannot accidentally read the old pixels while the filter runs, and the data flow is explicit at every call.
+@@@EXPLANATION
+`async func blur(takes img: Image): Task[Image]` consumes the caller's binding at the call (`E_USE_AFTER_TAKE` on any later use) and hands back a fresh `Image` (§3-2.4.9, §2-1.1). Chaining filters therefore reads as a sequence of new bindings, `let blurred = await blur(takes: raw)`, each consumed by the next step, which a reviewer can follow line by line; each stage's result gets its own name rather than reusing the consumed binding. No buffer is ever visible to two pieces of code at once. The program runs two filters over a one-row image.
+@@@CODE
+@mode(host.scripted)
+
+class Image {
+    pub let pixels: list[int];
+
+    new(pixels: list[int]) {
+        this.pixels = pixels;
+    }
+}
+
+async func blur(takes img: Image): Task[Image] {
+    var out: list[int] = [];
+    let p = img.pixels;
+    for (i in 0..p.length()) {
+        let left = if (i > 0) { p[i - 1] } else { p[i] };
+        let right = if (i < p.length() - 1) { p[i + 1] } else { p[i] };
+        out.push((left + p[i] + right) // 3);
+    }
+    return Image(out);
+}
+
+async func threshold(takes img: Image, cut: int): Task[Image] {
+    return Image(img.pixels.map(func(v: int) => if (v >= cut) { 255 } else { 0 }));
+}
+
+let raw = Image([0, 0, 255, 255, 0, 90, 200]);
+let blurred = await blur(takes: raw);
+println(blurred.pixels);
+# println(raw.pixels);  -> E_USE_AFTER_TAKE: raw was handed to blur
+let mask = await threshold(takes: blurred, 128);
+println(mask.pixels);
+@@@END
+
+@@@ROW 78022e69-2597-5a7a-8c68-ba6cf25ca562
+@@@LOUP_TOPIC a declarative blink pattern table in a portable LED library
+@@@LIB_NAME sos
+@@@CHECK run
+@@@INSTRUCTION
+Concise firmware snippet: drive a status LED through an SOS-style pattern declared as a table of `(on, durationUnits)` steps, with a `setLed` call per step, and print the resulting timeline.
+@@@EXPLANATION
+The pattern is data, `stepAt(i)` with a `const` length, so changing it never touches control flow (§1-9.4). `play` walks the table and calls the caller-supplied `setLed: fn(bool, int): void` once per step; on the device that callback drives the pin and waits, in this host harness it appends to a text timeline (§1-4.4). Small integers for durations keep it exact. The pattern player is a `@mode(portable)` library compiled into the firmware (§1-2.4.7). The harness plays "S" (three short pulses) followed by a pause.
+@@@LIB
+@mode(portable)
+
+pub const SHORT: int = 1;
+pub const GAP: int = 1;
+pub const PAUSE: int = 3;
+pub const STEPS: int = 6;
+
+pub func stepAt(i: int): (bool, int) {
+    return match i {
+        0 => (true, SHORT),
+        1 => (false, GAP),
+        2 => (true, SHORT),
+        3 => (false, GAP),
+        4 => (true, SHORT),
+        _ => (false, PAUSE),
+    };
+}
+
+pub func play(setLed: fn(bool, int): void): void {
+    for (i in 0..STEPS) {
+        let (on, units) = stepAt(i);
+        setLed(on, units);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from sos import (play);
+
+var timeline = "";
+play(func(on: bool, units: int): void {
+    global timeline;
+    timeline = timeline + (if (on) { "#" } else { "." }).repeat(units);
+});
+println(timeline);
+@@@END
+
+@@@ROW 848f4359-1deb-55d8-be5f-42b1def466d1
+@@@LOUP_TOPIC async CSRF check with constant-time comparison
+@@@CHECK run
+@@@INSTRUCTION
+Write a safe async request validator for a form endpoint: await the session lookup, then compare the submitted CSRF token with the session's token using a constant-time comparison, and reject missing sessions, missing tokens and mismatches with distinct reasons.
+@@@EXPLANATION
+The session is awaited once (§2-1.1); each failure has its own early return with its own reason, which keeps logs useful without leaking detail to the client. The comparison examines every byte of equal-length tokens and folds differences with XOR, so its running time does not reveal how many leading characters matched. Byte values come from `byteAt`. The program validates four requests.
+@@@CODE
+@mode(host.scripted)
+
+func constantTimeEquals(a: string, b: string): bool {
+    if (a.byteLength() != b.byteLength()) {
+        return false;
+    }
+    var diff = 0;
+    for (i in 0..a.byteLength()) {
+        diff = diff | (a.byteAt(i) ^ b.byteAt(i));
+    }
+    return diff == 0;
+}
+
+async func sessionToken(sessionId: string): Task[Option[string]] {
+    let sessions: dict[string, string] = {"s-1": "9f2c77aa"};
+    return sessions.get(sessionId);
+}
+
+async func validate(sessionId: string, submitted: string): Task[string] {
+    let token = match await sessionToken(sessionId) {
+        Some(t) => t,
+        None => { return "403 no session"; },
+    };
+    if (submitted.length() == 0) {
+        return "403 missing csrf token";
+    }
+    if (not constantTimeEquals(token, submitted)) {
+        return "403 csrf mismatch";
+    }
+    return "200 accepted";
+}
+
+println(await validate("s-1", "9f2c77aa"));
+println(await validate("s-1", "9f2c77ab"));
+println(await validate("s-1", ""));
+println(await validate("s-9", "9f2c77aa"));
+@@@END
+
+@@@ROW 95c27e5e-2f10-5306-b3fb-95a365c4bcf7
+@@@LOUP_TOPIC sharded async serializer writing by key hash
+@@@CHECK run
+@@@INSTRUCTION
+Write a scalable serializer for an event store that shards records across N output files by a hash of the record key, awaiting one append per record, so each shard can later be processed independently. Show the distribution for 10 records over 3 shards.
+@@@EXPLANATION
+A stable hash of the key, computed from `byteAt` values, decides the shard, so the same key always lands in the same shard (§2-1.1 for the awaited appends). Each record is serialized once and appended with an awaited write to its shard's list, standing in for a file. Adding shards changes only `N`. The program shards ten order events and prints each shard.
+@@@CODE
+@mode(host.scripted)
+
+func shardOf(key: string, n: int): int {
+    var h = 0;
+    for (i in 0..key.byteLength()) {
+        h = (h * 31 + key.byteAt(i)) % 1000003;
+    }
+    return h % n;
+}
+
+var shards: list[list[string]] = [[], [], []];
+
+async func append(shard: int, line: string): Task[void] {
+    shards[shard].push(line);
+}
+
+async func writeAll(events: list[(string, string)]): Task[void] {
+    for ((key, payload) in events) {
+        await append(shardOf(key, shards.length()), i"{$ key $}:{$ payload $}");
+    }
+}
+
+let events: list[(string, string)] = [(i"order-{$ i % 4 $}", i"evt{$ i $}") for i in 0..10];
+await writeAll(events);
+for (s in 0..shards.length()) {
+    println(i"shard {$ s $}: {$ shards[s] $}");
+}
+@@@END
+
+
+@@@ROW 9a269919-532a-5eec-a709-9cf7b501b4f2
+@@@LOUP_TOPIC power-on self-test accumulating a fault bitmask in a portable library
+@@@LIB_NAME post
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust power-on self-test for an embedded controller: run each hardware check, set a bit in a fault mask for every failure (including checks that report an error instead of a verdict), and print the mask plus decoded fault names so field technicians can debug from one number.
+@@@EXPLANATION
+Each check is a function returning `Result[bool, int]`: `Ok(false)` is a failed check and `Err(code)` a check that could not run, and the runner treats both as faults and ORs the check's bit into the mask (§1-9.3). Every check runs even after a failure, so the mask is complete. A single integer is easy to show on a small display or send in a heartbeat. The runner is a `@mode(portable)` library compiled into the controller firmware, with the checks passed in as function values (§1-2.4.7); the host harness supplies four simulated checks, two of which fail, and decodes the mask into names.
+@@@LIB
+@mode(portable)
+
+pub struct Checks {
+    pub ram: fn(): Result[bool, int];
+    pub flash: fn(): Result[bool, int];
+    pub rtc: fn(): Result[bool, int];
+    pub adc: fn(): Result[bool, int];
+}
+
+func faultBit(check: fn(): Result[bool, int], bit: int): int {
+    return match check() {
+        Ok(passed) => if (passed) { 0 } else { 1 << bit },
+        Err(_) => 1 << bit,
+    };
+}
+
+pub func selfTest(c: Checks): int {
+    return faultBit(c.ram, 0) | faultBit(c.flash, 1) | faultBit(c.rtc, 2) | faultBit(c.adc, 3);
+}
+@@@CODE
+@mode(host.scripted)
+
+from post import (selfTest, Checks);
+
+let NAMES = ["RAM", "FLASH", "RTC", "ADC"];
+let mask = selfTest(Checks(
+    ram = func(): Result[bool, int] => Ok(true),
+    flash = func(): Result[bool, int] => Ok(false),
+    rtc = func(): Result[bool, int] => Err(17),
+    adc = func(): Result[bool, int] => Ok(true),
+));
+var faults: list[string] = [];
+for (i in 0..NAMES.length()) {
+    if ((mask & (1 << i)) != 0) {
+        faults.push(NAMES[i]);
+    }
+}
+println(i"POST fault mask: {$ mask $}");
+println(i"faults: {$ faults $}");
+@@@END
+
+@@@ROW 9a3d3b78-11f9-537d-acfe-04b813c79e64
+@@@LOUP_TOPIC validating thread results against an invariant
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust parallel reconciliation: three threads each total one region's transactions and return `(count, sum)`, and the coordinator validates that the counts add up to the number of input transactions before trusting the sums.
+@@@EXPLANATION
+Threads return small tuples through `join()` (§2-1.8.3); the coordinator checks an invariant that must hold if every transaction was processed exactly once, the sum of counts equals the input size, and refuses to report totals otherwise. That catches partitioning bugs (a dropped or double-counted slice) that would otherwise silently produce plausible numbers. The program reconciles correctly partitioned input and then a buggy partition that drops a transaction.
+@@@CODE
+@mode(host.scripted)
+
+func totalRegion(amounts: list[int]): (int, int) {
+    var sum = 0;
+    for (a in amounts) {
+        sum = sum + a;
+    }
+    return (amounts.length(), sum);
+}
+
+func reconcile(parts: list[list[int]], expectedCount: int): string {
+    var hs: list[ThreadHandle[(int, int)]] = [];
+    for (p in parts) {
+        hs.push(Thread.spawnWith(func() => totalRegion(p)));
+    }
+    var count = 0;
+    var sum = 0;
+    for (h in hs) {
+        let (c, s) = h.join();
+        count = count + c;
+        sum = sum + s;
+    }
+    if (count != expectedCount) {
+        return i"REJECTED: processed {$ count $} of {$ expectedCount $} transactions";
+    }
+    return i"ok: {$ count $} transactions, total {$ sum $}";
+}
+
+let txns = [120, 75, 300, 42, 18, 99, 250];
+println(reconcile([txns.slice(0, 3), txns.slice(3, 5), txns.slice(5)], txns.length()));
+println(reconcile([txns.slice(0, 3), txns.slice(4, 5), txns.slice(5)], txns.length()));
+@@@END
+
+@@@ROW 9b67c1eb-b598-5c75-9af2-9b4ee49b7de0
+@@@LOUP_TOPIC verifying a config checksum before applying it, in a portable library
+@@@LIB_NAME configslot
+@@@CHECK run
+@@@INSTRUCTION
+Concise snippet for a field device: before applying a downloaded configuration, verify its checksum against the value in the manifest, and only then apply it; otherwise keep the current configuration.
+@@@EXPLANATION
+The checksum is computed from `byteAt` values and compared with the manifest's number; a mismatch returns `Err` before anything changes, so the apply step is never reached with bad data (§1-9.3). The active configuration lives in a `unique class` whose `update` method is the only way to change it, a `modifier`; the receiver is `unique`, so the call needs no `safe` block (§3-2.4.11). The library is `@mode(portable)` and compiled into the device firmware, which is why it reads bytes instead of using string methods (§1-2.4.7); the download itself happens in the harness, which here applies one corrupted and one good configuration.
+@@@LIB
+@mode(portable)
+
+pub func checksum(text: string): int {
+    var s = 0;
+    for (i in 0..text.byteLength()) {
+        s = (s * 7 + text.byteAt(i)) % 65521;
+    }
+    return s;
+}
+
+pub unique class ConfigSlot {
+    pub var active: string;
+
+    new(initial: string) {
+        this.active = initial;
+    }
+
+    pub modifier func update(candidate: string, expected: int): Result[int, int] {
+        let actual = checksum(candidate);
+        if (actual != expected) {
+            return Err(actual);
+        }
+        this.active = candidate;
+        return Ok(actual);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from configslot import (ConfigSlot, checksum);
+
+let slot = ConfigSlot("rate=10;mode=eco");
+let manifestSum = checksum("rate=20;mode=boost");
+for (download in ["rate=99;mode=eco", "rate=20;mode=boost"]) {
+    match slot.update(download, manifestSum) {
+        Ok(_) => println(i"applied {$ slot.active $}"),
+        Err(sum) => println(i"checksum {$ sum $} != {$ manifestSum $}, keeping {$ slot.active $}"),
+    }
+}
+@@@END
+
+@@@ROW a78ace26-9ad0-5c93-9cb6-6146b5426138
+@@@LOUP_TOPIC imperative async packet validation with fixed counters
+@@@CHECK run
+@@@INSTRUCTION
+Write an imperative async validation loop for a radio receiver with almost no RAM: read 10 packets one at a time, validate each (length, sequence continuity), and keep only fixed counters (ok, bad length, sequence gaps), never a list of packets.
+@@@EXPLANATION
+Each iteration awaits one packet and updates a handful of integer counters, so memory does not grow with the number of packets (§2-1.1). Sequence continuity is checked against the previous sequence number, the only state carried between iterations. The loop is plain imperative code: `if`/`else if` branches and `+ 1` updates, which is easy to port to a constrained target. The program processes ten simulated packets.
+@@@CODE
+@mode(host.scripted)
+
+async func receive(i: int): Task[(int, int)] {
+    let seq = if (i == 6) { 9 } else if (i > 6) { i + 2 } else { i };
+    let len = if (i == 3) { 2 } else { 16 };
+    return (seq, len);
+}
+
+async func monitor(packets: int): Task[void] {
+    var ok = 0;
+    var badLength = 0;
+    var gaps = 0;
+    var lastSeq = -1;
+    for (i in 0..packets) {
+        let (seq, len) = await receive(i);
+        if (len != 16) {
+            badLength = badLength + 1;
+        } else if (lastSeq >= 0 and seq != lastSeq + 1) {
+            gaps = gaps + 1;
+            ok = ok + 1;
+        } else {
+            ok = ok + 1;
+        }
+        lastSeq = seq;
+    }
+    println(i"ok={$ ok $} badLength={$ badLength $} sequenceGaps={$ gaps $}");
+}
+
+await monitor(10);
+@@@END
+
+@@@ROW afd6c1b0-494d-576f-9a1e-32683f586d37
+@@@LOUP_TOPIC tiny async router with path parameters
+@@@CHECK run
+@@@INSTRUCTION
+Write a concise async router for a microservice: routes like `/users/:id/orders` map to async handlers, the router extracts path parameters into a dictionary, and unmatched paths get a 404.
+@@@EXPLANATION
+Each route is a pattern plus an async handler of type `fn(dict[string, string]): Task[string]` (§1-4.4, §2-1.1). Matching splits pattern and path into segments, requires equal length, and either compares literal segments or captures `:name` segments into the parameter dictionary. The first matching route's handler is awaited with the parameters. The design stays small enough to read in one screen. The program routes four requests.
+@@@CODE
+@mode(host.scripted)
+
+func matchRoute(pattern: string, path: string): Option[dict[string, string]] {
+    let p = pattern.split("/");
+    let s = path.split("/");
+    if (p.length() != s.length()) {
+        return None;
+    }
+    var params: dict[string, string] = {};
+    for (i in 0..p.length()) {
+        if (p[i].startsWith(":")) {
+            params[p[i].substring(1, p[i].length())] = s[i];
+        } else if (p[i] != s[i]) {
+            return None;
+        }
+    }
+    return Some(params);
+}
+
+let routes: list[(string, fn(dict[string, string]): Task[string])] = [
+    ("/users/:id", async func(p: dict[string, string]): string => i"user {$ p["id"] $}"),
+    (
+        "/users/:id/orders/:order",
+        async func(p: dict[string, string]): string => i"order {$ p["order"] $} of user {$ p["id"] $}",
+    ),
+];
+
+async func route(path: string): Task[string] {
+    for ((pattern, handler) in routes) {
+        match matchRoute(pattern, path) {
+            Some(params) => { return "200 " + await handler(params); },
+            None => {},
+        }
+    }
+    return i"404 {$ path $}";
+}
+
+for (path in ["/users/42", "/users/42/orders/A-9", "/users", "/admin"]) {
+    println(await route(path));
+}
+@@@END
+
+@@@ROW ed3a2206-bdad-5719-b382-9f18869d07e9
+@@@LOUP_TOPIC step-budget deadlines for async jobs
+@@@CHECK run
+@@@INSTRUCTION
+Write safe deadline handling for an async export job: the job checks a step budget before each awaited step, throws a `DeadlineExceeded` when the budget runs out, and always releases its temporary workspace in `finally`.
+@@@EXPLANATION
+A wall-clock deadline is `TaskGroup.withTimeout` (§2-1.3); a step budget is its deterministic counterpart, for limits measured in work rather than time: the job decrements it before each await and throws when it reaches zero (§2-1.1). `finally` releases the workspace on both paths, so a job cut off by its deadline leaves nothing behind. The caller catches `DeadlineExceeded` specifically and can reschedule the job. The program runs one export within budget and one that exceeds it.
+@@@CODE
+@mode(host.scripted)
+
+class DeadlineExceeded : Exception {}
+
+var workspaces = 0;
+
+async func exportPage(n: int): Task[int] {
+    return 100 + n;
+}
+
+async func exportJob(pages: int, budget: int): Task[int] {
+    workspaces = workspaces + 1;
+    var left = budget;
+    var rows = 0;
+    try {
+        for (n in 0..pages) {
+            if (left == 0) {
+                throw DeadlineExceeded(i"budget of {$ budget $} steps used up at page {$ n $}");
+            }
+            left = left - 1;
+            rows = rows + await exportPage(n);
+        }
+        return rows;
+    } finally {
+        workspaces = workspaces - 1;
+    }
+}
+
+println(i"small export: {$ await exportJob(3, 5) $} rows");
+try {
+    await exportJob(10, 4);
+} catch (DeadlineExceeded as e) {
+    println(i"rescheduling: {$ e.message $}");
+}
+println(i"open workspaces: {$ workspaces $}");
+@@@END
+
+@@@ROW eeb21849-b9d4-55ef-9918-17a830f85148
+@@@LOUP_TOPIC per-thread checksums validating results
+@@@CHECK run
+@@@INSTRUCTION
+Write a maintainable parallel copy-and-verify step: each thread transforms one block of records and returns the transformed block together with a checksum of the input it saw, and the coordinator validates every checksum against its own before accepting the output.
+@@@EXPLANATION
+Returning the checksum of what the thread actually received lets the coordinator detect a wrong or truncated slice, which is the usual bug in hand-written partitioning (§2-1.8.3). The checksum helper is shared by both sides, so they cannot drift apart. Blocks are `Sendable` lists, and results come back by value. The program processes three blocks, deliberately giving one thread a truncated slice.
+@@@CODE
+@mode(host.scripted)
+
+func checksum(xs: list[int]): int {
+    var s = 0;
+    for (x in xs) {
+        s = (s * 31 + x) % 1000003;
+    }
+    return s;
+}
+
+func transform(block: list[int]): (list[int], int) {
+    return (block.map(func(x: int) => x * 2), checksum(block));
+}
+
+let records = [5, 8, 13, 21, 34, 55, 89, 144, 233];
+let blocks = [records.slice(0, 3), records.slice(3, 6), records.slice(6, 9)];
+let handedOut = [blocks[0], blocks[1], blocks[2].slice(0, 2)];
+var hs: list[ThreadHandle[(list[int], int)]] = [];
+for (b in handedOut) {
+    hs.push(Thread.spawnWith(func() => transform(b)));
+}
+for (i in 0..hs.length()) {
+    let (out, sum) = hs[i].join();
+    let verdict = if (sum == checksum(blocks[i])) { "verified" } else { "CHECKSUM MISMATCH" };
+    println(i"block {$ i $}: {$ out $} {$ verdict $}");
+}
+@@@END
+
+@@@ROW f0a4df6f-050d-5844-bfb2-ada859b19572
+@@@LOUP_TOPIC defaults for Option results of async lookups
+@@@CHECK run
+@@@INSTRUCTION
+Write idiomatic handling for async lookups that may find nothing: `findPreference(user, key)` returns `Task[Option[string]]`, and the caller should apply defaults with `??`, use `match` when absence needs its own message, and never unwrap blindly.
+@@@EXPLANATION
+Awaiting a `Task[Option[T]]` gives an `Option[T]`, so the usual `Option` tools apply right at the call site (§2-1.1): `(await f()) ?? default` supplies a fallback, and `match` handles absence explicitly when the caller must say something about it. Neither path can throw on a missing value, unlike `unwrap()`. The program reads three preferences, one of which is unset.
+@@@CODE
+@mode(host.scripted)
+
+async func findPreference(user: string, key: string): Task[Option[string]] {
+    let prefs: dict[string, string] = {"ana:theme": "dark", "ana:lang": "pt-BR"};
+    return prefs.get(i"{$ user $}:{$ key $}");
+}
+
+async func render(user: string): Task[void] {
+    let theme = (await findPreference(user, "theme")) ?? "light";
+    let lang = (await findPreference(user, "lang")) ?? "en";
+    println(i"{$ user $}: theme={$ theme $} lang={$ lang $}");
+    match await findPreference(user, "timezone") {
+        Some(tz) => println(i"  timezone {$ tz $}"),
+        None => println("  no timezone set; asking the user on next login"),
+    }
+}
+
+await render("ana");
+await render("bo");
+@@@END
+
+@@@ROW f9ef6735-60a7-5906-842b-344067659510
+@@@LOUP_TOPIC per-event-type registry of async handlers
+@@@CHECK run
+@@@INSTRUCTION
+Write an extensible event bus for a memory-constrained gateway: handlers register per event type as async functions, `emit(type, payload)` awaits each handler registered for that type in order, and a handler failure is reported without stopping the others.
+@@@EXPLANATION
+The registry is a `dict[string, list[fn(string): Task[void]]]`; `on(type, handler)` appends to the list for that type, so new behaviour is added by registering, not by editing the bus (§1-4.4, §2-1.1). `emit` awaits each handler inside `try`/`catch`, so one failing handler is logged and the rest still run. Only handler references are stored, never event payloads, keeping memory flat. The program registers three handlers across two event types and emits three events.
+@@@CODE
+@mode(host.scripted)
+
+var handlers: dict[string, list[fn(string): Task[void]]] = {};
+
+func on(eventType: string, handler: fn(string): Task[void]): void {
+    var registered = handlers.get(eventType) ?? [];
+    registered.push(handler);
+    handlers[eventType] = registered;
+}
+
+async func emit(eventType: string, payload: string): Task[int] {
+    var ran = 0;
+    for (h in handlers.get(eventType) ?? []) {
+        try {
+            await h(payload);
+            ran = ran + 1;
+        } catch (RuntimeError as e) {
+            println(i"  handler failed on {$ eventType $}: {$ e.message $}");
+        }
+    }
+    return ran;
+}
+
+on("door.open", async func(p: string): void {
+    println(i"  log: door opened by {$ p $}");
+});
+on("door.open", async func(p: string): void {
+    throw RuntimeError("siren offline");
+});
+on("temp.high", async func(p: string): void {
+    println(i"  fan on ({$ p $})");
+});
+
+for ((t, p) in [("door.open", "badge-17"), ("temp.high", "41C"), ("motion", "hall")]) {
+    println(i"{$ t $}: {$ await emit(t, p) $} handler(s) ran");
+}
+@@@END

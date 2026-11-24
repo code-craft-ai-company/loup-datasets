@@ -1,0 +1,1382 @@
+@@@ROW 8ebe1382-de4b-595a-949b-a80f55c86e66
+@@@LOUP_TOPIC a failing close() masking the original error
+@@@CHECK run
+@@@INSTRUCTION
+Production incident: our ingestion job reported "close failed: broken pipe" but the real cause, a malformed record, never appeared in the logs. The record parser runs inside a `with` block whose resource's `close()` can also throw. Explain what Loup did and how to make the cleanup path robust for debugging.
+@@@EXPLANATION
+When the body of a `with` block throws and the resource's `close()` then throws as well, the exception from `close()` replaces the original one (§1-6.6), so the body's error is lost; that is what hid the malformed record. Cleanup code should therefore not throw: make `close()` catch its own failures and record them (here in a list the job reports), or use a `Scoped[T]` resource whose `scope_exit(error)` can see the original exception and log both (§1-11.2). The program reproduces the masking with a throwing `close()` and then shows the robust version that preserves the original error.
+@@@CODE
+@mode(host.scripted)
+
+var cleanupProblems: list[string] = [];
+
+class FragileSink implements Closeable {
+    pub func close(): void {
+        throw RuntimeError("close failed: broken pipe");
+    }
+}
+
+class RobustSink implements Closeable {
+    pub func close(): void {
+        try {
+            throw RuntimeError("close failed: broken pipe");
+        } catch (RuntimeError as e) {
+            cleanupProblems.push(e.message);
+        }
+    }
+}
+
+func parse(record: string): int {
+    if (not record.contains("=")) {
+        throw ValueError(i"malformed record '{$ record $}'");
+    }
+    return record.length();
+}
+
+try {
+    with (s = FragileSink()) {
+        parse("garbage");
+    }
+} catch (RuntimeError as e) {
+    println(i"fragile: caller sees '{$ e.message $}' (the parse error is gone)");
+} catch (ValueError as e) {
+    println(i"fragile: {$ e.message $}");
+}
+
+try {
+    with (s = RobustSink()) {
+        parse("garbage");
+    }
+} catch (ValueError as e) {
+    println(i"robust: caller sees '{$ e.message $}'");
+}
+println(i"robust: cleanup problems recorded separately: {$ cleanupProblems $}");
+@@@END
+@@@ROW 9239798c-271c-5b9d-a13a-c7bd817ea2d0
+@@@LOUP_TOPIC with blocks closing on break and continue
+@@@CHECK run
+@@@INSTRUCTION
+In an async poller I open a per-iteration handle inside a loop and sometimes `continue` or `break` out of the iteration early. Does the handle still get released, and how does Loup's approach to cleanup make this imperative loop safe to write?
+@@@EXPLANATION
+A `with` block runs its resource's exit hook on every way out of the block, which includes `continue` and `break`, not only normal completion and exceptions (§1-6.6). So a handle opened per iteration is closed before the loop moves on or stops, and the loop body can use early exits freely. This deterministic, block-scoped cleanup is what other languages get from destructors; it releases at the end of the block regardless of who else holds the object. The program polls five feeds in an async function, skips one and stops at another, and prints each close.
+@@@CODE
+@mode(host.scripted)
+
+class FeedHandle implements Closeable {
+    pub let feed: string;
+    new(feed: string) {
+        this.feed = feed;
+    }
+    pub func close(): void {
+        println(i"  closed {$ this.feed $}");
+    }
+}
+
+async func pollAll(feeds: list[string]): Task[int] {
+    var read = 0;
+    for (f in feeds) {
+        with (h = FeedHandle(f)) {
+            if (f.startsWith("muted")) {
+                println(i"skip {$ f $}");
+                continue;
+            }
+            if (f == "stop") {
+                println("stop marker reached");
+                break;
+            }
+            println(i"read {$ f $}");
+            read = read + 1;
+        }
+    }
+    return read;
+}
+
+let n = await pollAll(["news", "muted-sports", "weather", "stop", "markets"]);
+println(i"{$ n $} feeds read");
+@@@END
+@@@ROW 9b432dcb-209d-5832-b10d-2d7446a147d7
+@@@LOUP_TOPIC transferring responsibility for closing with takes
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup let me implement a safe hand-off of a resource's cleanup responsibility? In our production log shipper, the collector opens a spool file and hands it to the uploader, which must be the one to close it; the collector must not touch it afterwards.
+@@@EXPLANATION
+Declare the uploader's parameter `takes`: the call site writes `ship(takes: spool)`, ownership moves to the uploader, and any later use of `spool` in the collector is rejected at compile time (`E_USE_AFTER_TAKE`, §3-2.4.9). Inside the uploader, closing is ordinary code, here a `try`/`finally` so the spool is closed even if the upload fails. The responsibility for cleanup is thus visible in the signature and enforced by the compiler instead of being a convention. The program ships two spools, one of which fails to upload.
+@@@CODE
+@mode(host.scripted)
+
+class Spool {
+    pub let name: string;
+    pub var lines: int = 0;
+    new(name: string) {
+        this.name = name;
+    }
+    pub func close(): void {
+        println(i"  {$ this.name $}: closed by uploader");
+    }
+}
+
+func ship(takes spool: Spool, endpointUp: bool): void {
+    try {
+        if (not endpointUp) {
+            throw RuntimeError(i"{$ spool.name $}: endpoint unavailable");
+        }
+        println(i"  {$ spool.name $}: uploaded {$ spool.lines $} lines");
+    } finally {
+        spool.close();
+    }
+}
+
+func collect(name: string, endpointUp: bool): void {
+    let spool = Spool(name);
+    safe {
+        spool.lines = 120;
+    }
+    ship(takes: spool, endpointUp);
+    # safe { spool.lines = 0; }   // E_USE_AFTER_TAKE: the uploader owns the spool now
+}
+
+collect("app-0001.spool", true);
+try {
+    collect("app-0002.spool", false);
+} catch (RuntimeError as e) {
+    println(i"  retry later: {$ e.message $}");
+}
+@@@END
+@@@ROW 9ea7c26b-11e5-55e4-a6e8-79117df19a16
+@@@LOUP_TOPIC graceful shutdown closing a group of connections in reverse
+@@@CHECK run
+@@@INSTRUCTION
+How does deterministic cleanup help a busy web server shut down gracefully? Show a server that tracks its open client connections in a group and, on shutdown, closes all of them (newest first) and reports how many it closed.
+@@@EXPLANATION
+Because closing is an explicit, deterministic action rather than something a collector does later, shutdown can be a precise step: a `ConnectionGroup` that implements `Closeable` keeps the open connections and closes them in reverse order of opening when its `with` block ends (§1-6.6). Connections that finish earlier remove themselves from the group, so shutdown closes exactly what is still open, which scales to any number of clients. The program accepts five clients, finishes two of them, and shuts down.
+@@@CODE
+@mode(host.scripted)
+
+class Conn {
+    pub let peer: string;
+    new(peer: string) {
+        this.peer = peer;
+    }
+    pub func close(): void {
+        println(i"  closing {$ this.peer $}");
+    }
+}
+
+class ConnectionGroup implements Closeable {
+    var open: list[Conn] = [];
+    pub modifier func accept(peer: string): Conn {
+        let c = Conn(peer);
+        this.open.push(c);
+        return c;
+    }
+    pub modifier func finished(peer: string): void {
+        var i = 0;
+        while (i < this.open.length()) {
+            if (this.open[i].peer == peer) {
+                this.open[i].close();
+                this.open.remove(i);
+                return;
+            }
+            i = i + 1;
+        }
+    }
+    pub func close(): void {
+        println(i"shutdown: {$ this.open.length() $} connection(s) still open");
+        var i = this.open.length() - 1;
+        while (i >= 0) {
+            this.open[i].close();
+            i = i - 1;
+        }
+    }
+}
+
+with (group = ConnectionGroup()) {
+    safe {
+        for (n in 1..6) {
+            group.accept(i"10.0.0.{$ n $}");
+        }
+        group.finished("10.0.0.2");
+        group.finished("10.0.0.4");
+    }
+}
+@@@END
+@@@ROW ac3e90d4-06bb-56a3-a425-7549c3450eb0
+@@@LOUP_TOPIC replacing goto-style cleanup chains with nested with blocks
+@@@CHECK run
+@@@INSTRUCTION
+I'm porting a C device-init routine that uses the classic `goto fail_irq; goto fail_dma; goto fail_clk;` cleanup ladder. How does Loup's approach make this robust, and what does the refactored routine look like?
+@@@EXPLANATION
+The goto ladder exists so that each failure undoes exactly the steps that already succeeded, in reverse order. In Loup, nesting one `with` per acquired resource produces the same behaviour structurally: when a later step throws, the blocks unwind from the innermost outward, releasing only the resources already acquired, in reverse order (§1-6.6). There are no labels to keep in sync, and adding a step means adding a nesting level. The program initializes a device successfully, then fails at the DMA step and at the IRQ step.
+@@@CODE
+@mode(host.scripted)
+
+class Step implements Closeable {
+    pub let name: string;
+    new(name: string, fail: bool) {
+        if (fail) {
+            throw RuntimeError(i"{$ name $} setup failed");
+        }
+        this.name = name;
+        println(i"  + {$ name $}");
+    }
+    pub func close(): void {
+        println(i"  - {$ this.name $}");
+    }
+}
+
+func initDevice(failAt: string): void {
+    with (clk = Step("clock", failAt == "clock")) {
+        with (dma = Step("dma", failAt == "dma")) {
+            with (irq = Step("irq", failAt == "irq")) {
+                println("  device ready, running self-test");
+            }
+        }
+    }
+}
+
+for (failAt in ["none", "dma", "irq"]) {
+    println(i"init (fail at {$ failAt $}):");
+    try {
+        initDevice(failAt);
+    } catch (RuntimeError as e) {
+        println(i"  error: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW add7bb5d-d382-553f-9d66-5aa352757354
+@@@LOUP_TOPIC releasing unique values removed from a collection
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-constrained `host.native` device, I keep `unique class` frame buffers in a list and release them one by one as the display consumes them. How does Loup's single ownership make each release happen exactly once, and how can I validate the count?
+@@@EXPLANATION
+A list holding `unique` values is move-only, and elements leave it only by moving: `pop()` or `remove(i)` hands the element to the caller, who becomes its single owner (§1-8.11). Running `del` on that owner, a `unique let`, calls `finalize()` once (the class `implements Finalizable`) and makes the binding unusable (`E_USE_AFTER_DEL`), and the buffer can no longer be reached through the list, so a double release is impossible by construction. A counter incremented in `finalize()` validates that exactly as many releases happened as buffers were created. The program fills four buffers, consumes them, and checks the count.
+@@@CODE
+@mode(host.native)
+
+var released = 0;
+
+unique class FrameBuffer implements Finalizable {
+    pub let index: int;
+    new(index: int) {
+        this.index = index;
+    }
+    pub func finalize(): void {
+        released = released + 1;
+        println(i"release frame {$ this.index $}");
+    }
+}
+
+func main(): void {
+    unique var queue: list[FrameBuffer] = [];
+    for (i in 0..4) {
+        queue.push(FrameBuffer(i));
+    }
+    while (queue.length() > 0) {
+        unique let fb = queue.remove(0);
+        println(i"display frame {$ fb.index $}");
+        del fb;
+    }
+    println(i"created 4, released {$ released $}");
+}
+@@@END
+@@@ROW c4b3ba32-aa73-509c-927d-dab55dacb4a1
+@@@LOUP_TOPIC a generic Scoped wrapper with a pluggable cleanup action
+@@@CHECK run
+@@@INSTRUCTION
+For a systems toolkit, I'd like one reusable way to attach cleanup to any value, e.g. "this port number must be returned to the allocator", "this mount point must be unmounted", without writing a new class each time. How can Loup's generics and scoped resources make that extensible?
+@@@EXPLANATION
+A generic class `Guarded[R] implements Scoped[R]` stores a value and a cleanup function: `scope_enter()` hands the value to the `with` block, and `scope_exit()` calls the cleanup with it and returns `false` so errors propagate (§1-11.2). Any resource type can then be managed by passing a lambda, and the guarantee is the same as for a dedicated class: cleanup runs on every exit path. The program guards a port and a mount point, one of which is used in a failing block.
+@@@CODE
+@mode(host.scripted)
+
+class Guarded[R] implements Scoped[R] {
+    let value: R;
+    let cleanup: fn(R): void;
+    new(value: R, cleanup: fn(R): void) {
+        this.value = value;
+        this.cleanup = cleanup;
+    }
+    pub func scope_enter(): R {
+        return this.value;
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        let f = this.cleanup;
+        f(this.value);
+        return false;
+    }
+}
+
+var freePorts = [8001, 8002, 8003];
+
+func allocatePort(): int {
+    return freePorts.pop();
+}
+
+with (port = Guarded[int](allocatePort(), func(p: int): void {
+    freePorts.push(p);
+    println(i"  port {$ p $} returned");
+})) {
+    println(i"listening on {$ port $}");
+}
+
+try {
+    with (mount = Guarded[string]("/mnt/usb0", func(m: string): void { println(i"  unmounted {$ m $}"); })) {
+        println(i"copying to {$ mount $}");
+        throw RuntimeError("device removed during copy");
+    }
+} catch (RuntimeError as e) {
+    println(i"error: {$ e.message $}");
+}
+println(i"free ports: {$ freePorts $}");
+@@@END
+@@@ROW d4df5449-3664-5383-93a5-7dde3be93602
+@@@LOUP_TOPIC resource-owning work functions offloaded with spawnBlocking
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's cleanup rules fit async code that offloads blocking work? An async thumbnailer runs each decode through `spawnBlocking`, and each decode needs a native-library handle that must be released. Show an imperative version that handles a failing image.
+@@@EXPLANATION
+The handle is created and released inside the blocking work function, using `with`, so it never crosses into the async code and the closure passed to `spawnBlocking` captures only Sendable data, as §2-1.9.3 requires (`E_BLOCKING_CAPTURE` otherwise). An exception in the work function surfaces at the `await`, after the handle has been released. The async driver loops imperatively over the images and handles each failure in place. The program processes three images, one corrupt, and confirms no handle is left open.
+@@@CODE
+@mode(host.scripted)
+
+var openHandles = 0;
+
+class CodecHandle implements Closeable {
+    new() {
+        openHandles = openHandles + 1;
+    }
+    pub func decode(name: string): int {
+        if (name.endsWith(".corrupt")) {
+            throw RuntimeError(i"{$ name $}: bad header");
+        }
+        return name.length() * 64;
+    }
+    pub func close(): void {
+        openHandles = openHandles - 1;
+    }
+}
+
+func decodeOne(name: string): int {
+    var size = 0;
+    with (h = CodecHandle()) {
+        size = h.decode(name);
+    }
+    return size;
+}
+
+for (name in ["beach.jpg", "scan.corrupt", "logo.png"]) {
+    try {
+        let size = await spawnBlocking(func() => decodeOne(name));
+        println(i"{$ name $}: {$ size $} bytes decoded");
+    } catch (RuntimeError as e) {
+        println(i"skipped {$ e.message $}");
+    }
+}
+println(i"codec handles open: {$ openHandles $}");
+@@@END
+@@@ROW daefe4e0-697a-5c9e-8531-2ccc65403b4a
+@@@LOUP_TOPIC a struct value implementing Closeable as a tracing span
+@@@CHECK run
+@@@INSTRUCTION
+What's an idiomatic way in Loup to wrap a lightweight production tracing span so it is always ended, without allocating a class instance per span? Our request handlers create dozens of spans each.
+@@@EXPLANATION
+A struct can implement `Closeable` too, so a span can be a small value type with a `close()` that records its end; used with `with`, it is ended on every exit path (§1-6.6). Being a struct, it is copied rather than shared and needs no `modifier`/`safe` ceremony, and nothing about it requires reference counting. The span writes its record into a module-level list that stands in for the tracing exporter. The program traces a handler with nested spans, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+var exported: list[string] = [];
+
+struct Span implements Closeable {
+    name: string;
+    depth: int;
+    pub func close(): void {
+        exported.push(i"{$ "  ".repeat(this.depth) $}{$ this.name $}");
+    }
+}
+
+func handleRequest(fail: bool): void {
+    with (root = Span(name = "GET /orders", depth = 0)) {
+        with (db = Span(name = "db.query", depth = 1)) {
+            if (fail) {
+                throw RuntimeError("db timeout");
+            }
+        }
+        with (render = Span(name = "render.json", depth = 1)) {}
+    }
+}
+
+handleRequest(false);
+try {
+    handleRequest(true);
+} catch (RuntimeError as e) {
+    exported.push(i"(error: {$ e.message $})");
+}
+for (line in exported) {
+    println(line);
+}
+@@@END
+@@@ROW de9f95c0-5907-54ea-873b-eebf42a7c640
+@@@LOUP_TOPIC a Mutex lock released when the critical section throws
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup keep lock release safe and cheap in a production `host.native` service? I'm worried that an exception inside a critical section leaves the mutex locked forever.
+@@@EXPLANATION
+`Mutex[T]` exposes the lock only through `withLock(func(g: MutexGuard[T]) ...)`: the lock is taken before the closure runs and released when it returns or throws, the scoped-release pattern destructors give elsewhere (§2-1.8.2). An exception in the critical section therefore propagates to the caller with the mutex already unlocked, which the program confirms with `isLocked()`. Keeping only the shared update inside the closure keeps hold times short. The program updates a counter successfully, then throws inside the critical section and checks the lock state.
+@@@CODE
+@mode(host.native)
+
+func main(): void {
+    let inventory = Mutex.new(10);
+
+    inventory.withLock(func(g: MutexGuard[int]): void {
+        g.set(g.get() - 3);
+    });
+
+    try {
+        inventory.withLock(func(g: MutexGuard[int]): void {
+            if (g.get() < 20) {
+                throw RuntimeError("cannot reserve 20 units");
+            }
+            g.set(g.get() - 20);
+        });
+    } catch (RuntimeError as e) {
+        println(i"reservation failed: {$ e.message $}");
+    }
+    println(i"mutex still locked: {$ inventory.isLocked() $}");
+}
+@@@END
+@@@ROW e650cf19-f8a4-589c-bdea-315e6b586143
+@@@LOUP_TOPIC subscriptions that unregister themselves on del
+@@@CHECK run
+@@@INSTRUCTION
+In a memory-constrained event bus, subscribers must unregister when they are discarded, otherwise the listener list grows forever. How can Loup's finalization hook keep the bus extensible to new subscriber types, and how do I validate that unsubscription really happened?
+@@@EXPLANATION
+Put the unregistration in the subscriber's `finalize()`, declare `implements Finalizable`, and end subscriptions with `del`, which runs it immediately (§1-6.11). Every new subscriber type that follows the pattern cleans up after itself, so the bus does not need to know about types. The explicit `del` makes the unregistration happen at a known point; validation is simply checking the listener count against the live subscribers. The program subscribes three handlers of two types, deletes two, checks the count, and deletes the last one at shutdown.
+@@@CODE
+@mode(host.scripted)
+
+var listeners: list[string] = [];
+
+class AlarmSubscriber implements Finalizable {
+    pub let id: string;
+    new(id: string) {
+        this.id = id;
+        listeners.push(id);
+    }
+    pub func finalize(): void {
+        listeners.remove(listeners.indexOf(this.id));
+        println(i"unsubscribed {$ this.id $}");
+    }
+}
+
+class AuditSubscriber implements Finalizable {
+    pub let id: string;
+    new(id: string) {
+        this.id = id;
+        listeners.push(id);
+    }
+    pub func finalize(): void {
+        listeners.remove(listeners.indexOf(this.id));
+        println(i"unsubscribed {$ this.id $}");
+    }
+}
+
+let siren = AlarmSubscriber("alarm.siren");
+let pager = AlarmSubscriber("alarm.pager");
+let audit = AuditSubscriber("audit.log");
+println(i"listeners: {$ listeners $}");
+del siren;
+del audit;
+println(i"listeners: {$ listeners $}");
+if (listeners.length() != 1) {
+    throw RuntimeError("listener leak");
+}
+println(i"validated: only {$ pager.id $} remains");
+del pager;
+println(i"listeners at shutdown: {$ listeners $}");
+@@@END
+@@@ROW e8a45e06-ed1c-5da1-9569-c49a191dc131
+@@@LOUP_TOPIC joining every thread in finally as structured cleanup
+@@@CHECK run
+@@@INSTRUCTION
+How can I declaratively guarantee that a batch of worker threads is always joined, even when the coordinator fails partway through starting them, and validate that no thread was left running?
+@@@EXPLANATION
+Treat started threads as resources owned by the coordinator: keep their handles in a list and join them all in a `finally` block, so the joins run whether starting the rest succeeded or threw (§1-6.9). Each join also collects the thread's result or rethrows its exception, which the cleanup loop catches per handle so one failure cannot skip the remaining joins. Counting joins against handles validates that nothing was left running. The program fails while starting the fourth worker and still joins the three that started.
+@@@CODE
+@mode(host.scripted)
+
+func work(id: int): int {
+    return id * id;
+}
+
+func runBatch(ids: list[int]): (int, int) {
+    var handles: list[ThreadHandle[int]] = [];
+    var joined = 0;
+    var total = 0;
+    try {
+        for (id in ids) {
+            if (id < 0) {
+                throw ValueError(i"invalid worker id {$ id $}");
+            }
+            handles.push(Thread.spawnWith(func() => work(id)));
+        }
+    } finally {
+        for (h in handles) {
+            total = total + h.join();
+            joined = joined + 1;
+        }
+        println(i"  joined {$ joined $}/{$ handles.length() $} started threads");
+    }
+    return (joined, total);
+}
+
+let (j, t) = runBatch([1, 2, 3]);
+println(i"batch ok: {$ j $} threads, total {$ t $}");
+try {
+    runBatch([4, 5, 6, -1, 7]);
+} catch (ValueError as e) {
+    println(i"batch failed: {$ e.message $}");
+}
+@@@END
+@@@ROW ede13392-c9d9-5568-9c66-bfbadfd9f4b9
+@@@LOUP_TOPIC an owning class whose close cascades to its children
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our plugin host, someone tried to put plugin handle objects inside a struct and got a compile error. Explain how ownership of cleanup should be structured instead, and show a host that closes all its plugins when it is closed.
+@@@EXPLANATION
+Structs are pure value types and may not hold class references (`E_STRUCT_CLASS_FIELD`, §1-10.3.1), because copying the struct would alias the objects. Resource-owning aggregates are therefore classes: the `PluginHost` class owns its plugins in a list field, and its `close()` cascades to each plugin's `close()`, newest first. Using the host in `with` gives one deterministic release point for the whole tree (§1-6.6). The program loads three plugins and closes the host.
+@@@CODE
+@mode(host.scripted)
+
+# struct Host { plugins: list[Plugin]; }   // E_STRUCT_CLASS_FIELD: structs cannot hold class references
+
+class Plugin {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+        println(i"load {$ name $}");
+    }
+    pub func close(): void {
+        println(i"unload {$ this.name $}");
+    }
+}
+
+class PluginHost implements Closeable {
+    var plugins: list[Plugin] = [];
+    pub modifier func load(name: string): void {
+        this.plugins.push(Plugin(name));
+    }
+    pub func close(): void {
+        var i = this.plugins.length() - 1;
+        while (i >= 0) {
+            this.plugins[i].close();
+            i = i - 1;
+        }
+    }
+}
+
+with (host = PluginHost()) {
+    safe {
+        host.load("spellcheck");
+        host.load("git-gutter");
+        host.load("minimap");
+    }
+    println("editor running");
+}
+@@@END
+@@@ROW ffd48aad-0d02-5a20-b689-3aa52d5bc3b4
+@@@LOUP_TOPIC a thread-safe idempotent close in a synchronized class
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+A library type of ours can be closed from several threads at shutdown, and we've seen it release its resource twice. How does Loup help debug and prevent that in a `host.native` build?
+@@@EXPLANATION
+An ordinary class cannot be shared with threads at all (`E_NON_SENDABLE_CAPTURE`); a `synchronized class implements Sendable` can, and each of its `modifier` methods runs under the instance's lock (§3-2.4.13). Making `close()` a `modifier` that checks and sets a `closed` flag means the check-and-set cannot interleave between threads, so the release happens exactly once; a counter of release attempts helps when debugging who called it. Reads of `var` fields in a synchronized class must be `modifier` too, so they also run under the lock. The program has four threads call `close()` concurrently.
+@@@CODE
+@mode(host.native)
+
+synchronized class SharedChannel implements Sendable {
+    var closed: bool = false;
+    var attempts: int = 0;
+    var releases: int = 0;
+
+    pub modifier func close(): void {
+        this.attempts = this.attempts + 1;
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        this.releases = this.releases + 1;
+    }
+
+    pub modifier func stats(): string {
+        return i"{$ this.attempts $} close attempts, {$ this.releases $} release";
+    }
+}
+
+func main(): void {
+    let ch = SharedChannel();
+    var threads: list[Thread] = [];
+    for (i in 0..4) {
+        threads.push(Thread.spawn(func(): void {
+            ch.close();
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    println(ch.stats());
+}
+@@@END
+@@@ROW 06cbd123-88fa-5aa7-b37c-b0347c736241
+@@@LOUP_TOPIC an atomic connection limit released in close
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you safely parallelize requests in a `host.native` client library while enforcing a limit of 2 concurrent connections, with each connection's slot given back even if its request fails?
+@@@EXPLANATION
+Keep the limit in a Sendable class with an `Atomic[int]` count (§2-1.8.2): a request acquires a slot with a compare-exchange loop that only succeeds while the count is below the limit, and a `Closeable` permit gives the slot back in `close()`. Using the permit in `with` makes the release happen on every exit path, including exceptions (§1-6.6). Threads that cannot get a slot retry. The program runs five requests on five threads, one of which fails, and prints the final count.
+@@@CODE
+@mode(host.native)
+
+class Limiter implements Sendable {
+    pub let inUse: Atomic[int] = Atomic.new(0);
+    pub let limit: int = 2;
+}
+
+class Permit implements Closeable {
+    let lim: Limiter;
+    new(lim: Limiter) {
+        this.lim = lim;
+        var acquired = false;
+        while (not acquired) {
+            let cur = lim.inUse.load();
+            if (cur < lim.limit) {
+                let (ok, _) = lim.inUse.compareExchange(cur, cur + 1);
+                acquired = ok;
+            }
+        }
+    }
+    pub func close(): void {
+        this.lim.inUse.fetchSub(1);
+    }
+}
+
+func request(lim: Limiter, id: int): string {
+    with (p = Permit(lim)) {
+        if (id == 3) {
+            throw RuntimeError(i"request {$ id $}: HTTP 500");
+        }
+    }
+    return i"request {$ id $}: ok";
+}
+
+func main(): void {
+    let lim = Limiter();
+    var handles: list[ThreadHandle[string]] = [];
+    for (id in 1..6) {
+        handles.push(Thread.spawnWith(func(): string {
+            try {
+                return request(lim, id);
+            } catch (RuntimeError as e) {
+                return e.message;
+            }
+        }));
+    }
+    for (h in handles) {
+        println(h.join());
+    }
+    println(i"slots in use after all requests: {$ lim.inUse.load() $}");
+}
+@@@END
+@@@ROW 0e480dca-044e-5a67-9eb6-11d24281c9af
+@@@LOUP_TOPIC killing a child process handle on every exit path
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement safe cleanup of a child process in a Loup CLI that starts a helper (say, a local test server) for the duration of one command and must stop it even if the command fails?
+@@@EXPLANATION
+Wrap the child in a class that starts it in the constructor and stops it in `close()`, declare `implements Closeable`, and run the command body inside `with` (§1-6.6). The stop happens on success, on an early `return`, and when the body throws, so no orphaned helper survives the CLI. The example simulates the process with a small class so it runs anywhere; a real implementation would hold the process handle obtained through the runtime's process capability. The program runs one passing and one failing command.
+@@@CODE
+@mode(host.scripted)
+
+class HelperProcess implements Closeable {
+    pub let pid: int;
+    new(command: string, pid: int) {
+        this.pid = pid;
+        println(i"started '{$ command $}' as pid {$ pid $}");
+    }
+    pub func close(): void {
+        println(i"stopped pid {$ this.pid $}");
+    }
+}
+
+func runTests(suite: string, pid: int): string {
+    var summary = "";
+    with (server = HelperProcess("testserver --port 9000", pid)) {
+        if (suite == "integration") {
+            throw RuntimeError("integration: 2 tests failed");
+        }
+        summary = i"{$ suite $}: all tests passed against pid {$ server.pid $}";
+    }
+    return summary;
+}
+
+println(runTests("unit", 4101));
+try {
+    println(runTests("integration", 4102));
+} catch (RuntimeError as e) {
+    println(i"error: {$ e.message $}");
+}
+@@@END
+@@@ROW 19a8695b-5e4d-5849-9f09-c0762cee3d4c
+@@@LOUP_TOPIC a header patched at close once the payload length is known
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize a binary container whose header must contain the total payload length, which is only known after all records are written? I'd like the header to be filled in automatically when the writer is closed.
+@@@EXPLANATION
+Let the writer reserve the header slots when it is created, append records as they come, and patch the length into the header in `close()`. With `implements Closeable` and a `with` block, the patch happens exactly once at the end of the block, so callers cannot forget it (§1-6.6). The finished bytes are handed to a callback in `close()` here so the example can print them. The program writes three records and shows the header holding the payload length.
+@@@CODE
+@mode(host.scripted)
+
+class ContainerWriter implements Closeable {
+    var out: list[int] = [0x4C, 0x50, 0, 0];
+    let sink: fn(list[int]): void;
+    new(sink: fn(list[int]): void) {
+        this.sink = sink;
+    }
+    pub modifier func record(data: list[int]): void {
+        this.out.push(data.length());
+        for (b in data) {
+            this.out.push(b);
+        }
+    }
+    pub func close(): void {
+        var finished = this.out;
+        let payload = finished.length() - 4;
+        finished[2] = payload >> 8;
+        finished[3] = payload & 0xFF;
+        let f = this.sink;
+        f(finished);
+    }
+}
+
+with (w = ContainerWriter(func(data: list[int]): void {
+    println(i"header {$ data[0:4] $}, payload {$ data.length() - 4 $} bytes");
+    println(i"full: {$ data $}");
+})) {
+    safe {
+        w.record([1, 2, 3]);
+        w.record([9]);
+        w.record([7, 7]);
+    }
+}
+@@@END
+@@@ROW 1fb58836-c258-5da5-a9b1-598382d9c01a
+@@@LOUP_TOPIC per-thread release reports for debugging leaks
+@@@CHECK run
+@@@INSTRUCTION
+Which worker thread failed to release its resource? That is what I need to find out in a Loup batch job. I'd like each thread to report what it acquired and released, declaratively, and the main thread to point at the culprit.
+@@@EXPLANATION
+Have each thread return a small report value, a tuple of (worker id, acquired, released), instead of mutating shared counters; values cross `join()` safely and the main thread can compare them declaratively. A worker that uses its resource in `with` always reports a release; a worker with a hand-written path that forgets to release shows up immediately in the table. Nothing needs locking, because no state is shared. The program runs four workers, one of which has a buggy early return, and names it.
+@@@CODE
+@mode(host.scripted)
+
+class Lease implements Closeable {
+    pub var released: bool = false;
+    pub modifier func release(): void {
+        this.released = true;
+    }
+    pub modifier func close(): void {
+        this.release();
+    }
+}
+
+func worker(id: int): (int, bool, bool) {
+    let lease = Lease();
+    if (id == 2) {
+        # buggy hand-written path: returns before releasing
+        return (id, true, lease.released);
+    }
+    with (l = lease) {
+        println(i"  worker {$ id $} working");
+    }
+    return (id, true, lease.released);
+}
+
+var handles: list[ThreadHandle[(int, bool, bool)]] = [];
+for (id in 0..4) {
+    handles.push(Thread.spawnWith(func() => worker(id)));
+}
+for (h in handles) {
+    let (id, acquired, released) = h.join();
+    let status = if (acquired and not released) { "LEAK" } else { "ok" };
+    println(i"worker {$ id $}: acquired={$ acquired $} released={$ released $} {$ status $}");
+}
+@@@END
+@@@ROW 2bb83d17-1a6e-51fe-860b-20a0d0d2a74f
+@@@LOUP_TOPIC catching rethrown thread errors while validating cleanup
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you robustly validate a multi-threaded job where any worker may throw: every worker must have released its scratch file, and the main thread must still collect the results of the workers that succeeded?
+@@@EXPLANATION
+Each worker releases its scratch file in `finally` (or `with`), so the release happens before its exception leaves the thread (§1-6.9). On the main thread, `join()` rethrows a worker's exception, so each join goes in its own `try`/`catch`, which lets the loop continue and collect the remaining results. Validation then compares the count of releases with the number of workers; the count is an `Atomic[int]` in a `Sendable` class, so workers on different threads can update it safely (§2-1.8.2). The program runs five workers, one of which fails.
+@@@CODE
+@mode(host.native)
+
+class ScratchTally implements Sendable {
+    pub let released: Atomic[int] = Atomic.new(0);
+}
+
+func worker(tally: ScratchTally, id: int): int {
+    try {
+        if (id % 3 == 0) {
+            throw RuntimeError(i"worker {$ id $}: invalid shard");
+        }
+        return id * 10;
+    } finally {
+        tally.released.fetchAdd(1);
+    }
+}
+
+func main(): void {
+    let tally = ScratchTally();
+    var handles: list[ThreadHandle[int]] = [];
+    for (id in 1..6) {
+        handles.push(Thread.spawnWith(func() => worker(tally, id)));
+    }
+    var results: list[int] = [];
+    var failures: list[string] = [];
+    for (h in handles) {
+        try {
+            results.push(h.join());
+        } catch (RuntimeError as e) {
+            failures.push(e.message);
+        }
+    }
+    println(i"results: {$ results $}");
+    println(i"failures: {$ failures $}");
+    println(i"scratch files released: {$ tally.released.load() $}/{$ handles.length() $}");
+}
+@@@END
+@@@ROW 37277401-b8a0-5908-bbbc-f2cd8d14b7a7
+@@@LOUP_TOPIC rotating output files closed at each rotation and at exit
+@@@CHECK run
+@@@INSTRUCTION
+In production we serialize an event stream into rotating files (at most 3 events per file). How should the writer close each file when it rotates, and the last one when the writer goes away, in a way that stays extensible?
+@@@EXPLANATION
+A `RotatingWriter` owns one current file object; `write` rotates by closing the current file and opening the next when the limit is reached, and the writer's own `close()` closes whatever file is current. Using the writer in `with` guarantees that final close on every exit path (§1-6.6). New policies (size-based, time-based) only change the rotation condition. The program writes eight events and prints every open and close.
+@@@CODE
+@mode(host.scripted)
+
+class EventFile {
+    pub let name: string;
+    pub var count: int = 0;
+    new(name: string) {
+        this.name = name;
+        println(i"open {$ name $}");
+    }
+    pub func close(): void {
+        println(i"close {$ this.name $} ({$ this.count $} events)");
+    }
+}
+
+class RotatingWriter implements Closeable {
+    let maxPerFile: int;
+    var index: int = 0;
+    var current: EventFile;
+    new(maxPerFile: int) {
+        this.maxPerFile = maxPerFile;
+        this.current = EventFile("events-0.log");
+    }
+    pub modifier func write(event: string): void {
+        if (this.current.count == this.maxPerFile) {
+            this.current.close();
+            this.index = this.index + 1;
+            this.current = EventFile(i"events-{$ this.index $}.log");
+        }
+        safe {
+            this.current.count = this.current.count + 1;
+        }
+    }
+    pub func close(): void {
+        this.current.close();
+    }
+}
+
+with (w = RotatingWriter(3)) {
+    safe {
+        for (n in 0..8) {
+            w.write(i"event {$ n $}");
+        }
+    }
+}
+@@@END
+@@@ROW 41d7c35f-71d2-5947-8522-e56e3d2a7d73
+@@@LOUP_TOPIC hoisting a with block out of a hot loop
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a systems tool that opens and closes a device handle once per sample in a 1,000-sample loop? Show the imperative restructuring and how to confirm the open count dropped.
+@@@EXPLANATION
+Opening inside the loop means 1,000 acquire/release pairs. Hoisting the `with` outside the loop keeps one handle for all samples while preserving the guarantee that it is closed on every exit, including an exception thrown halfway through the loop (§1-6.6). Counting constructor calls makes the improvement measurable. The program runs both versions and prints the open counts.
+@@@CODE
+@mode(host.scripted)
+
+var opens = 0;
+
+class Device implements Closeable {
+    new() {
+        opens = opens + 1;
+    }
+    pub func sample(i: int): int {
+        return (i * 7) % 100;
+    }
+    pub func close(): void {}
+}
+
+var sumA = 0;
+for (i in 0..1000) {
+    with (d = Device()) {
+        sumA = sumA + d.sample(i);
+    }
+}
+println(i"per-sample open: {$ opens $} opens, sum {$ sumA $}");
+
+opens = 0;
+var sumB = 0;
+with (d = Device()) {
+    for (i in 0..1000) {
+        sumB = sumB + d.sample(i);
+    }
+}
+println(i"hoisted open:    {$ opens $} open, sum {$ sumB $}");
+@@@END
+@@@ROW 43ae6e93-9741-5d59-8ea1-1a5fc0b4d94e
+@@@LOUP_TOPIC breaking strong cycles explicitly before del
+@@@CHECK run
+@@@INSTRUCTION
+Memory never gets reclaimed in our graph-heavy Loup program on a small device. How should I debug it? Our task graph has nodes that reference each other, and I suspect cycles keep them alive.
+@@@EXPLANATION
+Reference counting cannot reclaim a cycle: if two nodes hold each other strongly, neither count reaches zero after outside references go away (§1-8.1.1). To debug, count edges that still point at live nodes when a graph is torn down. To fix, either declare back-edges `weak` (§1-8.6) or tear the graph down explicitly: clear each node's outgoing references, then `del` the nodes, which also runs their `finalize()` immediately (the class `implements Finalizable`, §1-6.11). The program builds a 3-node cycle, reports the dangling edge count, tears it down and reports again.
+@@@CODE
+@mode(host.scripted)
+
+class TaskNode implements Finalizable {
+    pub let name: string;
+    pub var next: list[TaskNode] = [];
+    new(name: string) {
+        this.name = name;
+    }
+    pub func finalize(): void {
+        println(i"  freed {$ this.name $}");
+    }
+}
+
+func edgeCount(nodes: list[TaskNode]): int {
+    var n = 0;
+    for (node in nodes) {
+        n = n + node.next.length();
+    }
+    return n;
+}
+
+let build = TaskNode("build");
+let test = TaskNode("test");
+let deploy = TaskNode("deploy");
+safe {
+    build.next.push(test);
+    test.next.push(deploy);
+    deploy.next.push(build);
+}
+println(i"edges keeping nodes alive: {$ edgeCount([build, test, deploy]) $}");
+
+safe {
+    build.next = [];
+    test.next = [];
+    deploy.next = [];
+}
+println(i"edges after teardown: {$ edgeCount([build, test, deploy]) $}");
+del build;
+del test;
+del deploy;
+@@@END
+@@@ROW 5e79f2bc-82db-5f14-a58f-9b9144198933
+@@@LOUP_TOPIC keeping only the shared update inside withLock
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+To cut lock hold time in a `host.native` log aggregator where four threads parse lines and add their counts to a shared total, what should change? I want the lock released as early as possible and never leaked.
+@@@EXPLANATION
+Do the parsing outside the lock and hold it only for the shared update: each thread computes its local count first, then calls `withLock` with a closure that adds it, and the lock is released when the closure returns or throws (§2-1.8.2). This shortens hold times to a single addition per thread, and because the lock is scoped to the closure, it cannot be leaked by an early exit. The program runs four threads over their own lines and prints the total.
+@@@CODE
+@mode(host.native)
+
+func countErrors(lines: list[string]): int {
+    var n = 0;
+    for (l in lines) {
+        if (l.contains("ERROR")) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+func main(): void {
+    let total = Mutex.new(0);
+    let shards = [
+        ["INFO a", "ERROR b", "ERROR c"],
+        ["INFO d"],
+        ["ERROR e", "WARN f"],
+        ["ERROR g", "ERROR h", "ERROR i", "INFO j"],
+    ];
+    var threads: list[Thread] = [];
+    for (shard in shards) {
+        threads.push(Thread.spawn(func(): void {
+            let localCount = countErrors(shard);
+            total.withLock(func(g: MutexGuard[int]): void {
+                g.set(g.get() + localCount);
+            });
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    let result = total.withLock(func(g: MutexGuard[int]) => g.get());
+    println(i"errors: {$ result $}, lock held now: {$ total.isLocked() $}");
+}
+@@@END
+@@@ROW 5fedd94c-fac9-57ba-95f8-7a7887e613fe
+@@@LOUP_TOPIC a Scoped wrapper that preserves the body's error over cleanup errors
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle cleanup that can fail in a library resource, so that a failure in cleanup never hides the error that happened in the user's block, but is still reported when the block itself succeeded?
+@@@EXPLANATION
+Use `Scoped[T]`: `scope_exit(error)` knows whether the block failed (§1-11.2). Run the fallible cleanup inside a `try`/`catch` there. If the block already failed, record the cleanup error as secondary and return `false` so the original exception propagates. If the block succeeded, rethrow the cleanup failure, because then it is the only error. This avoids the masking that happens when a plain `close()` throws over a body exception. The program exercises all three combinations.
+@@@CODE
+@mode(host.scripted)
+
+var secondary: list[string] = [];
+
+class Upload implements Scoped[string] {
+    let flushFails: bool;
+    new(flushFails: bool) {
+        this.flushFails = flushFails;
+    }
+    pub func scope_enter(): string {
+        return "upload-session";
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        try {
+            if (this.flushFails) {
+                throw RuntimeError("flush failed");
+            }
+        } catch (RuntimeError as e) {
+            if (error.is_some()) {
+                secondary.push(e.message);
+                return false;
+            }
+            throw e;
+        }
+        return false;
+    }
+}
+
+for ((bodyFails, flushFails) in [(false, true), (true, false), (true, true)]) {
+    try {
+        with (s = Upload(flushFails)) {
+            if (bodyFails) {
+                throw ValueError("payload rejected");
+            }
+        }
+        println("ok");
+    } catch (ValueError as e) {
+        println(i"body error surfaced: {$ e.message $}");
+    } catch (RuntimeError as e) {
+        println(i"cleanup error surfaced: {$ e.message $}");
+    }
+}
+println(i"secondary cleanup errors recorded: {$ secondary $}");
+@@@END
+@@@ROW 6084b2fb-c29a-59a4-8e5a-d2968e84c761
+@@@LOUP_TOPIC returning plain data from threads and cleaning up on the main thread
+@@@CHECK run
+@@@INSTRUCTION
+How do you idiomatically handle the case where a worker thread produces an artifact (a temp file) that the main thread must later clean up, given that Loup won't let the thread hand back an ordinary class instance?
+@@@EXPLANATION
+A thread may only exchange Sendable values with the main thread (§2-1.8.1), so the worker returns the artifact's path as a string, not a file object. The main thread then takes over responsibility: it wraps each returned path in a `Closeable` cleanup object and uses it in `with`, which deletes the file on every exit path (§1-6.6). The ownership hand-off is explicit in the data that crosses `join()`. The program has two workers write temp files and the main thread consume and remove them.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func render(id: int): string {
+    let path = i"render-{$ id $}.tmp";
+    writeText(path, i"frame data for job {$ id $}");
+    return path;
+}
+
+class TempArtifact implements Closeable {
+    pub let path: string;
+    new(path: string) {
+        this.path = path;
+    }
+    pub func close(): void {
+        remove(this.path);
+        println(i"  removed {$ this.path $}");
+    }
+}
+
+var handles: list[ThreadHandle[string]] = [];
+for (id in 1..3) {
+    handles.push(Thread.spawnWith(func() => render(id)));
+}
+for (h in handles) {
+    with (a = TempArtifact(h.join())) {
+        println(i"publishing {$ readText(a.path) $}");
+    }
+}
+println(i"artifacts left: {$ exists("render-1.tmp") or exists("render-2.tmp") $}");
+@@@END
+@@@ROW 6b0f6b37-075e-5c56-a9f8-ed426cd90ee1
+@@@LOUP_TOPIC a Releasable power-domain guard for a peripheral
+@@@LIB_NAME powerdomain
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap powering a sensor peripheral on and off in a firmware module, so the power domain is always switched off after a measurement, using as little state as possible?
+@@@EXPLANATION
+Wrap the measurement in a helper that powers the domain up, runs the reading, and powers it down after the reading returns, whatever it returned; a failed reading is a `SensorError` value, so the power-down line is reached on every path. The only state is the domain's on flag and a cycle count in a `unique class`, and the reading is a `noescape` function, so nothing is allocated or retained per measurement (§3-2.4.1). The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness takes three measurements, one of which fails, and shows the domain off after each.
+@@@LIB
+@mode(portable)
+
+pub enum SensorError { Nack }
+
+pub unique class PowerDomain {
+    pub let domain: int;
+    pub var on: bool = false;
+    pub var cycles: int = 0;
+
+    new(domain: int) {
+        this.domain = domain;
+    }
+
+    pub modifier func up(): void {
+        this.on = true;
+    }
+    pub modifier func down(): void {
+        this.on = false;
+        this.cycles = this.cycles + 1;
+    }
+}
+
+## Powers the domain for exactly one measurement; it is switched off whatever the measurement returns.
+pub func measured(edits pd: PowerDomain, read: noescape fn(): Result[int, SensorError]): Result[int, SensorError] {
+    pd.up();
+    let r = read();
+    pd.down();
+    return r;
+}
+@@@CODE
+@mode(host.scripted)
+
+from powerdomain import (SensorError, PowerDomain, measured);
+
+unique let pd = PowerDomain(2);
+for (trial in 1..4) {
+    let r = measured(edits: pd, func(): Result[int, SensorError] {
+        if (trial == 2) {
+            return Err(SensorError.Nack);
+        }
+        return Ok(400 + trial);
+    });
+    match r {
+        Ok(v) => println(i"humidity reading {$ v $}; PD{$ pd.domain $} on: {$ pd.on $}"),
+        Err(SensorError.Nack) => println(i"measurement failed: sensor NACK; PD{$ pd.domain $} on: {$ pd.on $}"),
+    }
+}
+println(i"power cycles: {$ pd.cycles $}");
+@@@END
+@@@ROW 7a653078-4dd7-5158-9c02-564b4cdc10ac
+@@@LOUP_TOPIC early returns inside with blocks
+@@@CHECK run
+@@@INSTRUCTION
+Quick one: in a Loup CLI command I `return` early from inside a `with` block when there's nothing to do. Is the resource still closed, and is there anything special I have to write?
+@@@EXPLANATION
+Yes, it is closed: `with` runs the exit hook on every way out of the block, including `return` (§1-6.6). Nothing special is needed; here the result is kept in a local and returned after the block, and the early `return` inside the block still closes the repo. The program runs a command that returns early and one that runs fully.
+@@@CODE
+@mode(host.scripted)
+
+class Repo implements Closeable {
+    new() {
+        println("  repo opened");
+    }
+    pub func close(): void {
+        println("  repo closed");
+    }
+}
+
+func prune(branches: list[string]): string {
+    var outcome = "nothing to prune";
+    with (r = Repo()) {
+        if (branches.length() == 0) {
+            return outcome;
+        }
+        outcome = i"pruned {$ branches.length() $} branches";
+    }
+    return outcome;
+}
+
+println(prune([]));
+println(prune(["feature/old", "fix/typo"]));
+@@@END
+@@@ROW 893a670a-b722-5cf2-aca8-fb29239abb3f
+@@@LOUP_TOPIC a synchronized pool whose release is lock-protected
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+During review of a `host.native` connection pool used from many threads, how do you implement checkout and release so the pool's bookkeeping can't be corrupted by concurrent releases, and each worker always releases its connection?
+@@@EXPLANATION
+Make the pool a `synchronized class implements Sendable`: `checkout` and `release` are `modifier` methods, so each runs under the instance lock and the counts cannot be torn by concurrent calls (§3-2.4.13). Each worker releases its connection in `finally`, so the release happens on every path, including a failing query. Reading the counts is also a `modifier`, as a synchronized class requires for reads of `var` fields. The program runs six workers, two of which fail, and checks that all connections are back.
+@@@CODE
+@mode(host.native)
+
+synchronized class ConnPool implements Sendable {
+    var free: int = 3;
+    var peakInUse: int = 0;
+
+    pub modifier func checkout(): bool {
+        if (this.free == 0) {
+            return false;
+        }
+        this.free = this.free - 1;
+        if (3 - this.free > this.peakInUse) {
+            this.peakInUse = 3 - this.free;
+        }
+        return true;
+    }
+
+    pub modifier func release(): void {
+        this.free = this.free + 1;
+    }
+
+    pub modifier func report(): string {
+        return i"free {$ this.free $}/3, peak in use {$ this.peakInUse $}";
+    }
+}
+
+func query(pool: ConnPool, id: int): string {
+    while (not pool.checkout()) {}
+    try {
+        if (id % 3 == 0) {
+            throw RuntimeError(i"query {$ id $}: syntax error");
+        }
+        return i"query {$ id $}: 12 rows";
+    } finally {
+        pool.release();
+    }
+}
+
+func main(): void {
+    let pool = ConnPool();
+    var handles: list[ThreadHandle[string]] = [];
+    for (id in 1..7) {
+        handles.push(Thread.spawnWith(func(): string {
+            try {
+                return query(pool, id);
+            } catch (RuntimeError as e) {
+                return e.message;
+            }
+        }));
+    }
+    for (h in handles) {
+        println(h.join());
+    }
+    println(pool.report());
+}
+@@@END
+@@@ROW 94b1c1e2-6d70-55eb-95a1-c4bcb70f2c6c
+@@@LOUP_TOPIC a leak detector registry for async resources
+@@@CHECK run
+@@@INSTRUCTION
+What is a good way to hunt resource leaks in an extensible async service where new resource types are added often? I'd like every resource to register itself on open and unregister on close, and get a list of whatever is still open at the end of a test run.
+@@@EXPLANATION
+A small module-level registry maps resource names to their kind; a base pattern of "register in the constructor, unregister in `close()`" makes every resource type participate, and new types only follow the same two lines. Resources used with `with` always unregister (§1-6.6); one that is opened and forgotten stays in the registry, so printing the registry at the end of an async run lists the leaks by name. The program runs three async tasks, one of which forgets to close a cursor.
+@@@CODE
+@mode(host.scripted)
+
+var openResources: dict[string, string] = {};
+
+class Tracked implements Closeable {
+    pub let name: string;
+    new(kind: string, name: string) {
+        this.name = name;
+        openResources[name] = kind;
+    }
+    pub func close(): void {
+        openResources.remove(this.name);
+    }
+}
+
+async func syncUsers(): Task[void] {
+    with (c = Tracked("connection", "users-db")) {}
+}
+
+async func syncOrders(): Task[void] {
+    with (c = Tracked("connection", "orders-db")) {
+        let cursor = Tracked("cursor", "orders-cursor#1");
+        # forgot cursor.close()
+    }
+}
+
+async func syncCache(): Task[void] {
+    with (c = Tracked("socket", "redis"), k = Tracked("cursor", "scan-cursor")) {}
+}
+
+await syncUsers();
+await syncOrders();
+await syncCache();
+if (openResources.length() == 0) {
+    println("no leaks");
+} else {
+    for (name in openResources.keys()) {
+        println(i"LEAK: {$ openResources[name] $} '{$ name $}' still open");
+    }
+}
+@@@END
+@@@ROW b5558ad2-f92a-5537-a6ee-3c95fe10caf6
+@@@LOUP_TOPIC E_WITH_NOT_SCOPED and declaring Closeable
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug a library type whose `close()` never seems to be called by `with`? The compiler actually rejected my first attempt with `E_WITH_NOT_SCOPED`, and I "fixed" it by calling `close()` manually. What's the declarative fix?
+@@@EXPLANATION
+Having a method named `close()` is not enough: `with` looks for the `Scoped` protocol, so the compiler reports `E_WITH_NOT_SCOPED` ("type does not implement Scoped[T] — a `with` resource must provide scope_enter() and scope_exit(error) (Closeable and Releasable do)"). The declarative fix is one word in the class header: `implements Closeable`, which supplies `scope_enter` and `scope_exit` driven by `close()` (§1-11.2). After that, remove the manual `close()` calls, since `with` now calls it on every exit path, and a manual call would make it run twice. The program shows the corrected type with the original error quoted in a comment.
+@@@CODE
+@mode(host.scripted)
+
+# class Cache { pub func close(): void { ... } }
+# with (c = Cache()) { ... }
+#   error[E0001]: E_WITH_NOT_SCOPED: type 'Cache' does not implement Scoped[T]
+
+class Cache implements Closeable {
+    pub var entries: int = 0;
+    pub modifier func put(key: string): void {
+        this.entries = this.entries + 1;
+    }
+    pub func close(): void {
+        println(i"cache closed with {$ this.entries $} entries persisted");
+    }
+}
+
+try {
+    with (c = Cache()) {
+        safe {
+            c.put("user:1");
+            c.put("user:2");
+        }
+        throw RuntimeError("disk quota reached");
+    }
+} catch (RuntimeError as e) {
+    println(i"caller sees: {$ e.message $}");
+}
+@@@END

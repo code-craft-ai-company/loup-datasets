@@ -1,0 +1,1634 @@
+@@@ROW bc1bff33-77c9-5b10-9604-8a4740756995
+@@@LOUP_TOPIC thin freestanding wrappers over vendor C ADC calls
+@@@CHECK run
+@@@INSTRUCTION
+Write a zero-cost freestanding snippet that wraps a vendor C `adc_read(channel)` (12-bit raw counts, 3300 mV reference) into `millivolts(channel)` using integer math only, with named channel constants and a range check on the channel.
+@@@EXPLANATION
+The wrapper adds nothing at run time beyond the C call and two integer operations: `raw * 3300 / 4095` converts counts to millivolts without floating point, which many small cores lack, and the channel check is a comparison against a constant. Named `const` channels keep call sites readable and let the compiler fold everything else. `millivolts` takes the read function as a parameter: `adcVendor` is the binding the firmware passes, and the program's `main`, run on the host as the compile check, passes a fake that stands in for the vendor driver with sample raw values (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(freestanding)
+
+extern native "vendor_adc" func adc_read(channel: int32): int32
+
+const CH_BATTERY = 0
+const CH_SOLAR = 1
+const CH_TEMP = 2
+const CHANNELS = 3
+const VREF_MV = 3300
+const FULL_SCALE = 4095
+
+# The binding the firmware passes: one vendor read.
+func adcVendor(channel: int): int {
+    return adc_read(channel as int32) as int
+}
+
+# Stands in for the vendor driver in this run: fixed raw counts per channel.
+func adcFake(channel: int): int {
+    if (channel == CH_BATTERY) { return 2482 }
+    if (channel == CH_SOLAR) { return 4095 }
+    return 0
+}
+
+func countsToMv(raw: int): int {
+    return raw * VREF_MV / FULL_SCALE
+}
+
+func millivolts(read: fn(int): int, channel: int): int {
+    if (channel < 0 or channel >= CHANNELS) {
+        return -1
+    }
+    return countsToMv(read(channel))
+}
+
+func main(): void {
+    println(millivolts(adcFake, CH_BATTERY))
+    println(millivolts(adcFake, CH_SOLAR))
+    println(millivolts(adcFake, CH_TEMP))
+    println(millivolts(adcFake, 7))
+}
+@@@END
+
+@@@ROW bd04a901-1281-552d-be5b-da72e0b0a1cc
+@@@LOUP_TOPIC free-list reuse of C-backed frame objects
+@@@CHECK run
+@@@INSTRUCTION
+Code review on our video-preview pipeline flagged that every frame allocates a new wrapper around a C pixel buffer and finalizes it 16 ms later. Write a performant snippet that keeps a small free list of frame wrappers and reuses them, counting how many C allocations each approach makes for 300 frames.
+@@@EXPLANATION
+Allocating and finalizing a wrapper per frame means one C allocation and one C free per frame. A free list keeps released wrappers (and their C buffers) for reuse: `acquire()` pops one if available, otherwise creates a new one, and `release(f)` pushes it back. With at most two frames in flight, the pool settles at two C allocations for the whole run. `CPixels` is the binding that owns a C pixel buffer; frames and the pool take an allocation function, and this run passes a fake that stands in for the C allocator and counts allocations (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program processes 300 frames both ways.
+@@@CODE
+@mode(host.native)
+
+extern native "pixbuf" func px_alloc(bytes: int64): NativeHandle;
+extern native "pixbuf" func px_free(h: NativeHandle): void;
+
+interface PixelBuffer {
+    func size(): int;
+}
+
+# The binding: one C pixel buffer, freed with its owner.
+class CPixels implements PixelBuffer {
+    let h: NativeHandle;
+    let bytes: int;
+
+    new(bytes: int) {
+        this.bytes = bytes;
+        this.h = px_alloc(bytes as int64);
+    }
+
+    pub func size(): int {
+        return this.bytes;
+    }
+
+    func finalize(): void {
+        px_free(this.h);
+    }
+}
+
+# Stands in for the C allocator in this run, counting allocations.
+var cAllocs: int = 0;
+
+class FakePixels implements PixelBuffer {
+    new() {
+        cAllocs = cAllocs + 1;
+    }
+
+    pub func size(): int {
+        return 1920 * 1080 * 4;
+    }
+}
+
+func newC(): PixelBuffer {
+    return CPixels(1920 * 1080 * 4);
+}
+
+func newFake(): PixelBuffer {
+    return FakePixels();
+}
+
+class Frame {
+    pub let pixels: PixelBuffer;
+    pub var seq: int = 0;
+
+    new(pixels: PixelBuffer) {
+        this.pixels = pixels;
+    }
+}
+
+class FramePool {
+    let alloc: fn(): PixelBuffer;
+    var free: list[Frame] = [];
+
+    new(alloc: fn(): PixelBuffer) {
+        this.alloc = alloc;
+    }
+
+    pub modifier func acquire(): Frame {
+        if (this.free.length() > 0) {
+            let f = this.free[this.free.length() - 1];
+            this.free = this.free.slice(0, this.free.length() - 1);
+            return f;
+        }
+        let make = this.alloc;
+        return Frame(make());
+    }
+
+    pub modifier func release(f: Frame): void {
+        this.free.push(f);
+    }
+}
+
+func main(): void {
+    for (n in 0..300) {
+        let f = Frame(newFake());
+        safe {
+            f.seq = n;
+        }
+    }
+    println(i"new wrapper per frame: {$ cAllocs $} C allocations");
+    cAllocs = 0;
+    let pool = FramePool(newFake);
+    safe {
+        var inFlight: list[Frame] = [];
+        for (n in 0..300) {
+            let f = pool.acquire();
+            f.seq = n;
+            inFlight.push(f);
+            if (inFlight.length() == 2) {
+                pool.release(inFlight[0]);
+                inFlight = inFlight.slice(1, 2);
+            }
+        }
+    }
+    println(i"pooled wrappers: {$ cAllocs $} C allocations");
+}
+@@@END
+
+@@@ROW c3012b5b-6a33-5148-a08c-fe35de529bc6
+@@@LOUP_TOPIC cursor-filled buffer flushed to C when full
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our metrics exporter, the serializer builds one huge `bytes` value for all 10,000 points before calling the C sender. Write a scalable snippet that serializes into a fixed 64-byte `buffer` with a write cursor and flushes to C whenever the next record would not fit.
+@@@EXPLANATION
+A fixed buffer plus a cursor bounds memory regardless of how many points are exported: each record is written at the cursor, and when the next record does not fit, the filled prefix is handed to C and the cursor resets. Records never straddle a flush, so the C side always receives whole records. The flush count grows with the data, but peak memory stays at 64 bytes. `cSend` is the binding over `mx_send`; the exporter takes the send function as a parameter, and this run passes a fake that stands in for the C sender (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program writes 25 six-byte records and reports the flushes and the bytes sent.
+@@@CODE
+@mode(host.native)
+
+const CAP: int = 64;
+const REC: int = 6;
+extern native "mx" func mx_send(buf: buffer[uint8, 64], used: int32): int32;
+
+# The binding: the filled prefix of the buffer goes to C.
+func cSend(buf: buffer[uint8, 64], used: int): int {
+    return mx_send(buf, used as int32) as int;
+}
+
+# Stands in for the C sender in this run, counting flushes and bytes.
+var flushes: int = 0;
+var sent: int = 0;
+
+func fakeSend(buf: buffer[uint8, 64], used: int): int {
+    flushes = flushes + 1;
+    sent = sent + used;
+    return 0;
+}
+
+func exportPoints(send: fn(buffer[uint8, 64], int): int, points: int): void {
+    var buf: buffer[uint8, 64];
+    var cursor = 0;
+    for (p in 0..points) {
+        if (cursor + REC > CAP) {
+            send(buf, cursor);
+            cursor = 0;
+        }
+        let ts = 1000 + p;
+        let value = (p * 37) % 65536;
+        buf[cursor] = (ts & 0xFF) as uint8;
+        buf[cursor + 1] = ((ts >> 8) & 0xFF) as uint8;
+        buf[cursor + 2] = ((ts >> 16) & 0xFF) as uint8;
+        buf[cursor + 3] = ((ts >> 24) & 0xFF) as uint8;
+        buf[cursor + 4] = (value & 0xFF) as uint8;
+        buf[cursor + 5] = ((value >> 8) & 0xFF) as uint8;
+        cursor = cursor + REC;
+    }
+    if (cursor > 0) {
+        send(buf, cursor);
+    }
+}
+
+func main(): void {
+    exportPoints(fakeSend, 25);
+    println(i"records: 25, flushes: {$ flushes $}, bytes sent: {$ sent $}, buffer: {$ CAP $} bytes");
+}
+@@@END
+
+@@@ROW ddc0e82d-6e83-5f41-b9b5-d94b6f772753
+@@@LOUP_TOPIC write-verify-retry around a C EEPROM driver
+@@@CHECK run
+@@@LIB_NAME eestore
+@@@INSTRUCTION
+Write a robust snippet for a calibration store on an embedded board: the C EEPROM driver's page writes occasionally fail silently. Wrap it so each 8-byte page is written, read back, compared via a CRC-8, and attempted up to three times in all before reporting which page failed.
+@@@EXPLANATION
+A silent write failure can only be caught by verification: after each page write, read the page back and compare a CRC-8 (polynomial 0x07) of what was intended with one of what is stored. That logic is firmware, so it lives in a `@mode(portable)` library (§1-2.4.7): a `Page` struct owns a fixed `buffer[int, 8]`, and `writePage` takes the driver's write-and-read-back operation as a function value, so the firmware passes `eeWriteRead`, the binding over the C `ee_write`/`ee_read` calls, and the host harness passes a fake that stands in for the driver (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The retry is bounded, and the failure is a `PageFault` naming the page. The simulated driver corrupts page 1 twice before succeeding and page 3 every time.
+@@@LIB
+@mode(portable)
+
+pub struct Page {
+    pub var bytes: buffer[int, 8];
+}
+
+pub enum PageFault {
+    VerifyFailed(int)
+}
+
+pub func crc8(p: Page): int {
+    var crc = 0;
+    for (i in 0..8) {
+        crc = crc ^ p.bytes[i];
+        for (k in 0..8) {
+            if ((crc & 0x80) != 0) {
+                crc = ((crc << 1) ^ 0x07) & 0xFF;
+            } else {
+                crc = (crc << 1) & 0xFF;
+            }
+        }
+    }
+    return crc;
+}
+
+pub func writePage(index: int, data: Page, writeRead: fn(int, Page): Page): Result[int, PageFault] {
+    let want = crc8(data);
+    for (tryNo in 1..4) {
+        if (crc8(writeRead(index, data)) == want) {
+            return Ok(tryNo);
+        }
+    }
+    return Err(PageFault.VerifyFailed(index));
+}
+@@@CODE
+@mode(host.native)
+
+from eestore import (Page, PageFault, crc8, writePage);
+
+extern native "eeprom" func ee_write(page: int32, data: bytes): int32;
+extern native "eeprom" func ee_read(page: int32): bytes;
+
+# The binding the firmware passes: write the page, then read it back.
+func eeWriteRead(index: int, data: Page): Page {
+    var raw: list[int] = [];
+    for (i in 0..8) {
+        raw.push(data.bytes[i]);
+    }
+    ee_write(index as int32, bytesFromInts(raw));
+    let back = ee_read(index as int32);
+    var b: buffer[int, 8];
+    for (i in 0..8) {
+        b[i] = back[i] as int;
+    }
+    return Page(bytes = b);
+}
+
+# Stands in for the EEPROM driver in this run: corrupts page 1 twice and page 3 always.
+var attemptsSeen: dict[int, int] = {};
+
+func simulatedDriver(index: int, data: Page): Page {
+    let n = (attemptsSeen.get(index) ?? 0) + 1;
+    attemptsSeen[index] = n;
+    var stored = data;
+    if ((index == 1 and n <= 2) or index == 3) {
+        stored.bytes[0] = stored.bytes[0] ^ 0x10;
+    }
+    return stored;
+}
+
+func pageFor(index: int): Page {
+    var b: buffer[int, 8];
+    let vals = [index, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE];
+    for (i in 0..8) {
+        b[i] = vals[i];
+    }
+    return Page(bytes = b);
+}
+
+func main(): void {
+    for (index in 0..4) {
+        let p = pageFor(index);
+        match writePage(index, p, simulatedDriver) {
+            Ok(n) => {
+                println(i"page {$ index $}: ok after {$ n $} attempt(s), crc {$ crc8(p) $}");
+            }
+            Err(PageFault.VerifyFailed(i)) => {
+                println(i"page {$ i $} failed verification 3 times");
+            }
+        }
+    }
+}
+@@@END
+
+@@@ROW e0c8c883-ebb7-5f90-ada4-f42138dd91fe
+@@@LOUP_TOPIC admission control for concurrent C sessions in async code
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic async snippet for a scraping service whose C headless-browser library allows at most two sessions at once. Each job should lease a session slot in a `with` block, refuse with a clear error when both slots are taken, and always return the slot.
+@@@EXPLANATION
+A lease object that takes a slot in its constructor and returns it in `close()` makes the limit structural: `with (lease = SessionLease())` acquires on entry and releases on every exit path, including exceptions that come out of `await`s inside the block. The slot count is an `Atomic[int]`, and taking a slot uses `compareExchange` so two jobs cannot both take the last one. When no slot is free the constructor throws immediately rather than blocking. The program nests three leases to show the third being refused, then runs a job after the others are released.
+@@@CODE
+@mode(host.scripted)
+
+class NoSession : Exception {}
+const MAX_SESSIONS: int = 2;
+let IN_USE: Atomic[int] = Atomic.new(0);
+
+class SessionLease implements Closeable {
+    pub let job: string;
+
+    new(job: string) {
+        this.job = job;
+        let current = IN_USE.load();
+        if (current >= MAX_SESSIONS or not IN_USE.compareExchange(current, current + 1).0) {
+            throw NoSession(i"{$ job $}: all {$ MAX_SESSIONS $} browser sessions busy");
+        }
+        println(i"  {$ job $} leased a session ({$ IN_USE.load() $} in use)");
+    }
+
+    pub func close(): void {
+        IN_USE.fetchSub(1);
+        println(i"  {$ this.job $} returned its session");
+    }
+}
+
+async func scrape(url: string): Task[int] {
+    return url.length() * 100;
+}
+
+with (a = SessionLease("job-a")) {
+    with (b = SessionLease("job-b")) {
+        try {
+            with (c = SessionLease("job-c")) {
+                await scrape("never");
+            }
+        } catch (NoSession as e) {
+            println(i"  refused: {$ e.message $}");
+        }
+        println(i"  job-b scraped {$ await scrape("https://example.org/b") $} bytes");
+    }
+}
+
+with (d = SessionLease("job-d")) {
+    println(i"  job-d scraped {$ await scrape("https://example.org/d") $} bytes");
+}
+
+println(i"sessions in use at the end: {$ IN_USE.load() $}");
+@@@END
+
+@@@ROW e3b01b36-cc67-5f2d-a3db-9ad853f767f6
+@@@LOUP_TOPIC porting a C checksum routine with a reference vector
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked us to replace a call to a C CRC-16/CCITT-FALSE routine with a Loup implementation. Write the low-level snippet (polynomial 0x1021, initial value 0xFFFF, no reflection) and prove it against the standard check value 0x29B1 for "123456789".
+@@@EXPLANATION
+A bitwise CRC is a short loop of shifts and XORs; the only Loup-specific care is to mask with `0xFFFF` after each shift, because Loup's `int` is 64-bit and the C routine relied on `uint16_t` wraparound. The catalogue check value for CRC-16/CCITT-FALSE over the ASCII digits 1–9 is 0x29B1 (10673), which the program compares against; matching it shows the port is bit-exact with the C routine. The program also prints the CRC of a short telemetry frame.
+@@@CODE
+@mode(host.scripted)
+
+func crc16ccitt(data: bytes): int {
+    var crc = 0xFFFF;
+    for (i in 0..data.length()) {
+        crc = crc ^ ((data[i] as int) << 8);
+        for (k in 0..8) {
+            if ((crc & 0x8000) != 0) {
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
+            } else {
+                crc = (crc << 1) & 0xFFFF;
+            }
+        }
+    }
+    return crc;
+}
+
+let check = crc16ccitt(b"123456789");
+println("crc16(\"123456789\") = " + i"{$ check $} (expected {$ 0x29B1 $}): {$ check == 0x29B1 $}");
+println(i"crc16(frame) = {$ crc16ccitt(bytesFromInts([0x02, 0x10, 0x7F, 0x00, 0x33])) $}");
+@@@END
+
+@@@ROW ea60c708-ae5f-5e9b-b678-a08423148dcd
+@@@LOUP_TOPIC validated byte ranges handed to a C sendfile call
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level snippet for a static-file web server: parse an HTTP `Range: bytes=…` header into the `(offset, length)` pair passed to a C `sendfile` wrapper, handling `start-end`, `start-` and `-suffix` forms, and refusing ranges outside the file.
+@@@EXPLANATION
+The C call takes an offset and a length and trusts them, so all validation happens in Loup before the call: parse the three syntactic forms, clamp an open end to the file size, and reject a start past the end (HTTP 416) or an inverted range. Producing a plain `(offset, length)` tuple keeps the C wrapper trivial, and the arithmetic stays in 64-bit `int`, which fits any file size the server handles. `cSend` is the binding over `sf_send`; `serve` takes the send function as a parameter, and this run passes a fake that stands in for it and shows the call (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The numbers are parsed with `parseInt`, so a malformed header is also a 416. The program resolves six headers against a 10,000-byte file.
+@@@CODE
+@mode(host.native)
+
+from system.text import (parseInt);
+
+class RangeNotSatisfiable : Exception {}
+extern native "sendf" func sf_send(fd: int32, sock: int32, offset: int64, len: int64): int64;
+
+# The binding: C trusts offset and length, so it only ever sees resolved ranges.
+func cSend(fd: int, sock: int, r: tuple[int, int]): int {
+    return sf_send(fd as int32, sock as int32, r.0 as int64, r.1 as int64) as int;
+}
+
+# Stands in for the C wrapper in this run: shows the call it would make.
+func fakeSend(fd: int, sock: int, r: tuple[int, int]): int {
+    println(i"sendfile(fd, sock, offset={$ r.0 $}, len={$ r.1 $})");
+    return r.1;
+}
+
+func number(text: string, header: string): int {
+    match parseInt(text) {
+        Ok(n) => {
+            return n;
+        }
+        Err(e) => {
+            throw RangeNotSatisfiable(i"{$ header $}: '{$ text $}' is not a number");
+        }
+    }
+}
+
+func resolve(header: string, size: int): tuple[int, int] {
+    let spec = header.replace("bytes=", "");
+    let parts = spec.split("-");
+    if (parts[0] == "") {
+        let suffix = number(parts[1], header);
+        let n = if (suffix > size) {
+            size
+        } else {
+            suffix
+        };
+        return (size - n, n);
+    }
+    let start = number(parts[0], header);
+    var end = if (parts[1] == "") {
+        size - 1
+    } else {
+        number(parts[1], header)
+    };
+    if (end >= size) {
+        end = size - 1;
+    }
+    if (start >= size or end < start) {
+        throw RangeNotSatisfiable(i"{$ header $} for {$ size $}-byte file");
+    }
+    return (start, end - start + 1);
+}
+
+func serve(send: fn(int, int, tuple[int, int]): int, header: string, size: int): void {
+    try {
+        send(4, 9, resolve(header, size));
+    } catch (RangeNotSatisfiable as e) {
+        println(i"416 ({$ e.message $})");
+    }
+}
+
+func main(): void {
+    for (h in ["bytes=0-99", "bytes=9500-", "bytes=-300", "bytes=9990-20000", "bytes=12000-12010", "bytes=x-5"]) {
+        print(i"{$ h $} -> ");
+        serve(fakeSend, h, 10000);
+    }
+}
+@@@END
+
+@@@ROW f3dc23a7-8f4a-528e-9110-953e91f1ed51
+@@@LOUP_TOPIC reusing one @repr(C) request struct across C calls
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+For a review of our physics-engine bridge: the loop calls a C `phys_query(req)` 10,000 times, constructing a fresh request struct each iteration. Write a performant snippet that keeps one `var` request struct and updates only the fields that change, and explain why that is safe with Loup structs.
+@@@EXPLANATION
+Structs are values in Loup: a `var` struct is a single value that can be updated field by field in place, and passing it to a function (or to C by value) hands over a copy of its current contents, so later updates cannot affect a call that already happened. Reusing one request therefore only skips re-initialising the unchanged fields, which is a small but free saving in a hot loop. `cQuery` is the binding over `phys_query`; the sweep takes the query function as a parameter, and this run passes a fake that stands in for the physics engine (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program updates the ray origin per iteration, keeps the constant fields, and prints two of the requests passed.
+@@@CODE
+@mode(host.native)
+
+@repr(C)
+struct RayQuery {
+    var ox: float32;
+    var oy: float32;
+    var dx: float32;
+    var dy: float32;
+    var maxDist: float32;
+    var layerMask: uint32;
+}
+
+extern native "phys" func phys_query(req: RayQuery): float32;
+
+func describe(q: RayQuery): string {
+    return i"origin ({$ q.ox $}, {$ q.oy $}) dir ({$ q.dx $}, {$ q.dy $}) max {$ q.maxDist $} mask {$ q.layerMask $}";
+}
+
+# The binding: the struct goes to C by value, a copy of its current contents.
+func cQuery(req: RayQuery): float {
+    return phys_query(req) as float;
+}
+
+# Stands in for the physics engine in this run: every ray travels its full distance.
+func fakeQuery(req: RayQuery): float {
+    return req.maxDist as float;
+}
+
+func sweep(query: fn(RayQuery): float): list[RayQuery] {
+    var req = RayQuery(ox = 0.0 as float32, oy = 0.0 as float32, dx = 1.0 as float32, dy = 0.0 as float32,
+                       maxDist = 50.0 as float32, layerMask = 0x3 as uint32);
+    var snapshots: list[RayQuery] = [];
+    var total = 0.0;
+    for (i in 0..10000) {
+        req.ox = (i % 100) as float32;
+        req.oy = (i / 100) as float32;
+        total = total + query(req);
+        if (i == 0 or i == 9999) {
+            snapshots.push(req);
+        }
+    }
+    println(i"summed hit distance: {$ total $}");
+    return snapshots;
+}
+
+func main(): void {
+    for (s in sweep(fakeQuery)) {
+        println(describe(s));
+    }
+    println(i"one struct of {$ size_of[RayQuery]() $} bytes reused for 10000 queries");
+}
+@@@END
+
+@@@ROW 0a236fa6-ee40-5f44-8e34-94633f5abf63
+@@@LOUP_TOPIC Option results instead of nullable pointers
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a port of our C inventory code: `int *find_bin(int *bins, int n, int sku)` returns a pointer into the array or NULL. What's the concise Loup practice for this, given Loup has no pointers? Show it with a lookup that the caller then updates.
+@@@EXPLANATION
+Loup has no pointer types, so "pointer to an element or NULL" becomes two separate ideas: the element's position (an `int` index) and its possible absence (`Option`). Returning `Option[int]` forces the caller to handle "not found" before it can touch anything, which is what NULL checks were meant to do. To modify the element, the caller indexes the list it owns, so all writes stay bounds-checked. The program finds two SKUs, one missing, and decrements the stock of the found one.
+@@@CODE
+@mode(host.scripted)
+
+struct Bin {
+    var sku: int = 0;
+    var qty: int = 0;
+}
+
+func findBin(bins: list[Bin], sku: int): Option[int] {
+    for (i in 0..bins.length()) {
+        if (bins[i].sku == sku) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+var bins = [Bin(sku = 1001, qty = 5), Bin(sku = 2040, qty = 12), Bin(sku = 3300, qty = 0)];
+for (sku in [2040, 9999]) {
+    match findBin(bins, sku) {
+        Some(i) => {
+            bins[i].qty = bins[i].qty - 1;
+            println(i"sku {$ sku $}: picked from bin {$ i $}, {$ bins[i].qty $} left");
+        }
+        None => {
+            println(i"sku {$ sku $}: not stocked");
+        }
+    }
+}
+@@@END
+
+@@@ROW 11b171f6-3635-5954-b684-93891a1d4ef0
+@@@LOUP_TOPIC validated offset tables into one bytes buffer
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI reads a packed archive where a C-generated index gives `(offset, length)` pairs into one big data blob; in C these were turned into pointers. What are the memory-efficient practices for using such an index in Loup, and how should the pairs be validated before use?
+@@@EXPLANATION
+Keep the blob as one `bytes` value and treat each index entry as an `(offset, length)` view into it rather than turning entries into separate copies up front; materialize a slice only when an entry is actually needed. Because the index comes from outside, validate every entry once before using any: non-negative values, `offset + length` within the blob, and (for this format) no overlap with the previous entry. A bad index is then reported as a whole, with the entry number, instead of failing halfway through extraction. The program validates a five-entry index against a 40-byte blob and extracts two entries.
+@@@CODE
+@mode(host.scripted)
+
+class BadIndex : Exception {}
+
+func validate(index: list[tuple[int, int]], size: int): void {
+    var lastEnd = 0;
+    for (k in 0..index.length()) {
+        let e = index[k];
+        if (e.0 < 0 or e.1 < 0) {
+            throw BadIndex(i"entry {$ k $}: negative field");
+        }
+        if (e.0 + e.1 > size) {
+            throw BadIndex(i"entry {$ k $}: ends at {$ e.0 + e.1 $}, blob is {$ size $}");
+        }
+        if (e.0 < lastEnd) {
+            throw BadIndex(i"entry {$ k $}: overlaps previous entry");
+        }
+        lastEnd = e.0 + e.1;
+    }
+}
+
+func entry(blob: bytes, e: tuple[int, int]): string {
+    return blob.substring(e.0, e.0 + e.1).toString();
+}
+
+let blob = b"README.md|LICENSE|src/main.loup|tests/x";
+let good = [(0, 9), (10, 7), (18, 13), (32, 7)];
+validate(good, blob.length());
+println(i"entry 1: {$ entry(blob, good[1]) $}");
+println(i"entry 2: {$ entry(blob, good[2]) $}");
+try {
+    validate([(0, 9), (10, 7), (12, 3), (40, 5)], blob.length());
+} catch (BadIndex as e) {
+    println(i"refused index: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 152a80ba-c72e-5ae6-adf1-3bd27dbaf823
+@@@LOUP_TOPIC opaque cursor objects instead of exposed positions
+@@@CHECK run
+@@@INSTRUCTION
+We're designing a text-buffer library for editor plugins. The C original handed plugins raw `char *` positions into the buffer. What design practices should the Loup library follow instead so that positions stay valid and the API can grow?
+@@@EXPLANATION
+Hand out cursor objects, not raw positions: a `Cursor` class holds a reference to its document and an offset, and every operation goes through methods that keep the offset within bounds. Because the cursor is an object, the library can later add fields (a selection anchor, a line cache) without breaking plugins, and because the offset is private, a plugin cannot point it into the middle of nowhere. Edits made through one cursor are visible to others on the same document because the document is a shared reference (a class). The program moves a cursor by words, inserts text, and shows that moving past the end is clamped.
+@@@CODE
+@mode(host.scripted)
+
+class Document {
+    pub var text: string;
+
+    new(text: string) {
+        this.text = text;
+    }
+}
+
+class Cursor {
+    let doc: Document;
+    var at: int = 0;
+
+    new(doc: Document) {
+        this.doc = doc;
+    }
+
+    pub modifier func moveWords(n: int): void {
+        for (k in 0..n) {
+            let next = this.doc.text.substring(this.at, this.doc.text.length()).indexOf(" ");
+            this.at = if (next < 0) {
+                this.doc.text.length()
+            } else {
+                this.at + next + 1
+            };
+        }
+    }
+
+    pub modifier func insert(s: string): void {
+        let t = this.doc.text;
+        safe {
+            this.doc.text = t.substring(0, this.at) + s + t.substring(this.at, t.length());
+        }
+        this.at = this.at + s.length();
+    }
+
+    pub func position(): int {
+        return this.at;
+    }
+}
+
+let doc = Document("the quick fox jumps");
+let c = Cursor(doc);
+safe {
+    c.moveWords(2);
+    c.insert("brown ");
+    println(i"{$ doc.text $} (cursor at {$ c.position() $})");
+    c.moveWords(10);
+    println(i"after moving past the end: cursor at {$ c.position() $} of {$ doc.text.length() $}");
+}
+@@@END
+
+@@@ROW 279914e1-347d-5b1d-b7a2-9525d607637b
+@@@LOUP_TOPIC index-based arenas instead of pointer-linked nodes
+@@@CHECK run
+@@@INSTRUCTION
+A route planner we're reviewing builds its road graph out of node objects that point at each other, ported from C. At 100k nodes it's slow and hard to reason about. What's the scalable practice in Loup for graph-shaped data that C would build with pointers, and how does traversal look?
+@@@EXPLANATION
+Store nodes in flat lists and refer to them by index: an adjacency list `list[list[int]]` plus per-node data in parallel lists. Indices are plain integers, so there are no reference cycles for ARC to deal with, no per-node object overhead, and every access is bounds-checked. Traversals use a queue of indices and a `visited` list of booleans. Deleting nodes is handled by marking them rather than freeing them, which keeps indices stable. The program builds a small road graph, runs a breadth-first search for hop counts, and prints them.
+@@@CODE
+@mode(host.scripted)
+
+func bfs(adj: list[list[int]], start: int): list[int] {
+    var dist: list[int] = [];
+    for (i in 0..adj.length()) {
+        dist.push(-1);
+    }
+    dist[start] = 0;
+    var queue = [start];
+    var head = 0;
+    while (head < queue.length()) {
+        let u = queue[head];
+        head = head + 1;
+        for (v in adj[u]) {
+            if (dist[v] < 0) {
+                dist[v] = dist[u] + 1;
+                queue.push(v);
+            }
+        }
+    }
+    return dist;
+}
+
+let names = ["Depot", "Mill", "Bridge", "Harbour", "Airport", "Market"];
+var adj: list[list[int]] = [[], [], [], [], [], []];
+for (e in [(0, 1), (1, 2), (2, 3), (0, 5), (5, 3), (3, 4)]) {
+    adj[e.0].push(e.1);
+    adj[e.1].push(e.0);
+}
+
+let d = bfs(adj, 0);
+for (i in 0..names.length()) {
+    println(i"{$ names[i] $}: {$ d[i] $} hop(s)");
+}
+@@@END
+
+@@@ROW 2c992274-0aa2-582a-9007-ad4c430c2b0c
+@@@LOUP_TOPIC buffer[T, _] parameters replacing pointer-plus-length
+@@@CHECK run
+@@@INSTRUCTION
+In our sensor firmware, C functions take `uint32_t *samples, size_t n`. What's the maintainable freestanding Loup practice for functions that must accept sample blocks of different fixed sizes, and how do I keep the explicit count honest?
+@@@EXPLANATION
+A parameter of type `buffer[uint32, _]` accepts a buffer of any compile-time size; the callee receives the caller's extent along with it, so one function serves 4-, 8- or 64-sample blocks (§3-3.17b). Because Loup has no pointers, there is no way to pass "a pointer into the middle" by accident, and the explicit count parameter becomes a promise about how many leading elements are valid, which the callee should never exceed. The program's `main`, run on the host as the compile check, averages a 4-sample block and an 8-sample block through the same function, using only the filled elements of each.
+@@@CODE
+@mode(freestanding)
+
+func average(samples: buffer[uint32, _], count: int): uint32 {
+    if (count <= 0) {
+        return 0u32
+    }
+    var sum = 0u32
+    for (var i = 0; i < count; i = i + 1) {
+        sum = sum + samples[i]
+    }
+    return sum / (count as uint32)
+}
+
+func main(): void {
+    onstack var shortBlock: buffer[uint32, 4];
+    onstack var longBlock: buffer[uint32, 8];
+    for (var i = 0; i < 4; i = i + 1) {
+        shortBlock[i] = (100 + i * 10) as uint32
+    }
+    for (var i = 0; i < 6; i = i + 1) {
+        longBlock[i] = (2000 + i) as uint32
+    }
+    println(average(shortBlock, 4))
+    println(average(longBlock, 6))
+}
+@@@END
+
+@@@ROW 3bfdf3b8-344f-5daa-a0b6-00d7195a8381
+@@@LOUP_TOPIC ARC-managed linked structures with Option links
+@@@CHECK run
+@@@INSTRUCTION
+Implementing a job queue for a library, I'd write a singly linked list with `next` pointers in C. What are the practices for linked structures in Loup, where links are references counted by ARC, and how do I keep it efficient as the queue grows?
+@@@EXPLANATION
+A link is a field holding `Option[Node]` (`Node?`): `None` is the end, and the reference keeps the next node alive under ARC, so there is no manual free and no dangling `next`. Keep a `tail` reference too, so `push` is O(1) instead of walking the list, and drop the head reference on `pop` so the node is released when nothing else holds it. Back links (a `prev`) would create cycles and must be `weak` (§1-8.6). The program pushes five jobs and pops three, showing the queue length and order.
+@@@CODE
+@mode(host.scripted)
+
+class Job {
+    pub let name: string;
+    pub var next: Job? = None;
+
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+class JobQueue {
+    var head: Job? = None;
+    var tail: Job? = None;
+    pub var length: int = 0;
+
+    pub modifier func push(name: string): void {
+        let j = Job(name);
+        match this.tail {
+            Some(t) => {
+                safe {
+                    t.next = Some(j);
+                }
+            }
+            None => {
+                this.head = Some(j);
+            }
+        }
+        this.tail = Some(j);
+        this.length = this.length + 1;
+    }
+
+    pub modifier func pop(): Option[string] {
+        match this.head {
+            Some(h) => {
+                this.head = h.next;
+                if (this.head.is_none()) {
+                    this.tail = None;
+                }
+                this.length = this.length - 1;
+                return Some(h.name);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+}
+
+let q = JobQueue();
+safe {
+    for (n in ["resize", "thumb", "upload", "notify", "audit"]) {
+        q.push(n);
+    }
+    for (k in 0..3) {
+        println(i"run {$ q.pop().unwrap() $}");
+    }
+}
+
+println(i"remaining: {$ q.length $}");
+@@@END
+
+@@@ROW 4953f14c-4d2b-5409-b105-d38a27058637
+@@@LOUP_TOPIC index ranges into shared immutable data for async tasks
+@@@CHECK run
+@@@INSTRUCTION
+An async analytics job splits a 1,000-element price series across tasks, and the C version gave each worker a pointer into the array. What's the scalable practice in Loup for handing tasks "their part" of shared data?
+@@@EXPLANATION
+Give each task a `(from, to)` range, not a sub-list or a pointer: the series itself is one immutable module-level `let`, every task reads its own range of it, and nothing is copied or mutated. Ranges are two integers, so they cross into `spawnBlocking` closures freely (they are `Sendable`), and bounds checks on every index keep a wrong range from reading outside the series. The results are combined after the tasks are awaited. The program computes the maximum drawdown per range on four tasks and the overall maximum.
+@@@CODE
+@mode(host.scripted)
+
+func makeSeries(): list[int] {
+    var s: list[int] = [];
+    for (i in 0..1000) {
+        s.push(10000 + ((i * 7919) % 613) - (i % 97) * 3);
+    }
+    return s;
+}
+
+let SERIES = makeSeries();
+
+func maxDrawdown(lo: int, to: int): int {
+    var peak = SERIES[lo];
+    var worst = 0;
+    for (i in lo..to) {
+        if (SERIES[i] > peak) {
+            peak = SERIES[i];
+        }
+        if (peak - SERIES[i] > worst) {
+            worst = peak - SERIES[i];
+        }
+    }
+    return worst;
+}
+
+async func analyze(parts: int): Task[void] {
+    let size = SERIES.length() / parts;
+    var tasks: list[Task[int]] = [];
+    for (p in 0..parts) {
+        let lo = p * size;
+        let to = if (p == parts - 1) {
+            SERIES.length()
+        } else {
+            lo + size
+        };
+        tasks.push(spawnBlocking(func() => maxDrawdown(lo, to)));
+    }
+    var overall = 0;
+    var p = 0;
+    for (t in tasks) {
+        let d = await t;
+        println(i"range {$ p $}: max drawdown {$ d $}");
+        if (d > overall) {
+            overall = d;
+        }
+        p = p + 1;
+    }
+    println(i"largest within a range: {$ overall $}");
+}
+
+await analyze(4);
+@@@END
+
+@@@ROW 534ff3b9-1f2f-54de-9bc8-4a6b1a1504cd
+@@@LOUP_TOPIC edits parameters instead of pointer out-parameters
+@@@CHECK run
+@@@INSTRUCTION
+On a tiny data logger, C code normalizes a reading vector in place through a `float *` parameter to avoid a second copy. What's the safe Loup practice for in-place updates without pointers, and how does the call site show that the data will change?
+@@@EXPLANATION
+Declare the parameter `edits` (§3-2.4.9): the function then works on the caller's value in place, and the call site must say `edits:` too, so a reader sees at the call that the vector will change. Without a verb a parameter is a read-only borrow, and attempting to modify it is a compile error (`E_READS_MUTATION`), which is the safety net C pointers lack. No second vector is allocated. The program normalizes readings in place and also updates one field of a struct inside a list through `edits:` on the element.
+@@@CODE
+@mode(host.scripted)
+
+struct Channel {
+    var name: string = "";
+    var offset: float = 0.0;
+}
+
+func normalize(edits v: list[float]): void {
+    var peak = 0.0;
+    for (x in v) {
+        if (x > peak) {
+            peak = x;
+        }
+    }
+    if (peak == 0.0) {
+        return;
+    }
+    for (i in 0..v.length()) {
+        v[i] = v[i] / peak;
+    }
+}
+
+func calibrate(edits c: Channel, measuredZero: float): void {
+    c.offset = -measuredZero;
+}
+
+var readings = [3.2, 8.0, 4.0, 6.4];
+normalize(edits: readings);
+println(i"normalized in place: {$ readings $}");
+var channels = [Channel(name = "ch0"), Channel(name = "ch1")];
+calibrate(edits: channels[1], 0.35);
+let second = channels[1];
+let first = channels[0];
+println(i"{$ second.name $} offset {$ second.offset $}, {$ first.name $} offset {$ first.offset $}");
+@@@END
+
+@@@ROW 6377380d-e4e8-59ff-831a-734fdf8a218f
+@@@LOUP_TOPIC Option instead of null for possibly-missing objects in async code
+@@@CHECK run
+@@@INSTRUCTION
+Our async customer-portal backend wraps a C directory lookup that returns NULL for unknown customers. What practices keep that "maybe null" safe once it crosses into async Loup code, so no task ever dereferences a missing customer?
+@@@EXPLANATION
+Translate NULL into `None` at the wrapper, once: the async function returns `Option[Customer]`, and Loup has no null that could slip past, so every caller must `match` (or use `??`) before touching a customer's fields. The check happens where the C result is first seen, not scattered through the tasks that use it. The program looks up three ids asynchronously, one unknown, and each caller handles the `None` explicitly.
+@@@CODE
+@mode(host.scripted)
+
+struct Customer {
+    var id: int = 0;
+    var name: string = "";
+    var tier: string = "";
+}
+
+# Stand-in for: extern native "dir" func dir_find(id: int64): NativeHandle  (NULL when unknown)
+func findBlocking(id: int): Option[Customer] {
+    if (id == 42) {
+        return Some(Customer(id = 42, name = "Okafor Ltd", tier = "gold"));
+    }
+    if (id == 7) {
+        return Some(Customer(id = 7, name = "Lindqvist AB", tier = "basic"));
+    }
+    return None;
+}
+
+async func lookup(id: int): Task[Option[Customer]] {
+    return await spawnBlocking(func() => findBlocking(id));
+}
+
+async func greet(id: int): Task[string] {
+    let found = await lookup(id);
+    return match found {
+        Some(c) => i"welcome back, {$ c.name $} ({$ c.tier $})",
+        None => i"no customer {$ id $}; showing sign-up page",
+    };
+}
+
+for (customerId in [42, 1000, 7]) {
+    println(await greet(customerId));
+}
+@@@END
+
+@@@ROW 94808b6b-9b7a-5730-b9e8-e24ed911843d
+@@@LOUP_TOPIC serializing shared references by id
+@@@CHECK run
+@@@INSTRUCTION
+Our web API serializes a bill of materials where two assemblies share the same part object, as two C pointers to one struct did in the old service. Serializing naively duplicates the shared part. What's the practice for serializing shared references in Loup, written imperatively?
+@@@EXPLANATION
+Without pointer values to compare, identity has to be explicit: give each shared object an id and serialize it once in a table, with references written as ids. During serialization, a set of already-emitted ids decides whether a part is written in full or only referenced; for class instances, `==` without a user-defined equality compares identity, which the program uses to show the two assemblies really share one object. The output, built as nested `dict[string, Any]` values and written with `system.json`'s `stringify` (which does the quoting), is a parts table plus assemblies that list part ids, so the shared part appears once.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+class Part {
+    pub let id: string;
+    pub let grams: int;
+
+    new(id: string, grams: int) {
+        this.id = id;
+        this.grams = grams;
+    }
+}
+
+class Assembly {
+    pub let name: string;
+    pub let parts: list[Part];
+
+    new(name: string, parts: list[Part]) {
+        this.name = name;
+        this.parts = parts;
+    }
+}
+
+let bolt = Part("M6-bolt", 12);
+let arm = Assembly("arm", [bolt, Part("bracket", 140)]);
+let base = Assembly("base", [bolt, Part("plate", 900)]);
+println(i"same bolt object in both: {$ arm.parts[0] == base.parts[0] $}");
+var emitted: set[string] = set[string]();
+var partsTable: list[Any] = [];
+var assemblies: list[Any] = [];
+for (a in [arm, base]) {
+    var refs: list[Any] = [];
+    for (p in a.parts) {
+        if (not emitted.contains(p.id)) {
+            emitted.add(p.id);
+            let row: dict[string, Any] = {"id": p.id, "g": p.grams};
+            partsTable.push(row);
+        }
+        refs.push(p.id);
+    }
+    let entry: dict[string, Any] = {"name": a.name, "parts": refs};
+    assemblies.push(entry);
+}
+
+let doc: dict[string, Any] = {"parts": partsTable, "assemblies": assemblies};
+println(stringify(doc));
+@@@END
+
+@@@ROW b5baa8dd-9e21-5827-8443-a8e3ae6731ff
+@@@LOUP_TOPIC sharing references across threads through Sendable types
+@@@CHECK run
+@@@INSTRUCTION
+In review, someone proposed passing a `Catalog` object (an ordinary class) to worker threads "like we passed the C struct pointer". What's the thread-safe practice in Loup for giving threads access to shared objects, and what does the reviewer-approved version look like?
+@@@EXPLANATION
+In C, any thread can dereference any pointer; in Loup, a class instance may only be captured by a thread closure if its type is `Sendable`, and ordinary classes are not, so the proposal fails with `E_NON_SENDABLE_CAPTURE`. The approved options are: hand threads value copies of the data they need (lists, dicts and structs of `Sendable` values cross as copies), or make the shared object a `synchronized class implements Sendable`, so every access is serialized. The program shows both: price lookups from a value snapshot, and stock updates through a synchronized catalog.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class StockLedger implements Sendable {
+    var stock: dict[string, int] = {"lamp": 10, "desk": 4};
+
+    pub modifier func take(item: string, n: int): bool {
+        let have = this.stock.get(item) ?? 0;
+        if (have < n) {
+            return false;
+        }
+        this.stock[item] = have - n;
+        return true;
+    }
+
+    pub modifier func left(item: string): int {
+        return this.stock.get(item) ?? 0;
+    }
+}
+
+func quote(prices: dict[string, int], item: string, n: int): int {
+    return (prices.get(item) ?? 0) * n; # works on its own copy
+}
+
+func order(ledger: StockLedger, prices: dict[string, int], item: string, n: int): string {
+    var ok = false;
+    safe {
+        ok = ledger.take(item, n);
+    }
+    return if (ok) {
+        i"{$ n $} x {$ item $} = {$ quote(prices, item, n) $}"
+    } else {
+        i"{$ item $}: insufficient stock"
+    };
+}
+
+let prices: dict[string, int] = {"lamp": 35, "desk": 210};
+let ledger = StockLedger();
+var hs: list[ThreadHandle[string]] = [];
+for (o in [("lamp", 4), ("desk", 3), ("desk", 2), ("lamp", 5)]) {
+    hs.push(Thread.spawnWith(func() => order(ledger, prices, o.0, o.1)));
+}
+
+for (h in hs) {
+    println(h.join());
+}
+
+safe {
+    println(i"left: lamp {$ ledger.left("lamp") $}, desk {$ ledger.left("desk") $}");
+}
+@@@END
+
+@@@ROW c5df6c86-fa0b-5e54-8e4d-2661b6237ccd
+@@@LOUP_TOPIC weak back-references in linked history structures
+@@@CHECK run
+@@@INSTRUCTION
+I'm building undo/redo for a CLI text editor; the C version used a doubly linked list with `prev` and `next` pointers. What's the robust practice in Loup for the backward link so the history doesn't leak, and how does the orchestration of undo and redo look?
+@@@EXPLANATION
+Under ARC, two objects that point at each other strongly keep each other alive, so a doubly linked list with two strong links leaks. The forward link (`next`) owns the following state and is strong; the backward link (`prev`) is declared `weak var prev: State?` and does not keep its target alive (§1-8.6). Undo follows `prev`, redo follows `next`. The program records three edits, undoes twice, and redoes once.
+@@@CODE
+@mode(host.scripted)
+
+class State {
+    pub let text: string;
+    pub var next: State? = None;
+    pub weak var prev: State?;
+
+    new(text: string) {
+        this.text = text;
+    }
+}
+
+class History {
+    pub var current: State;
+
+    new(initial: string) {
+        this.current = State(initial);
+    }
+
+    pub modifier func edit(text: string): void {
+        let s = State(text);
+        safe {
+            s.prev = Some(this.current);
+            this.current.next = Some(s);
+        }
+        this.current = s;
+    }
+
+    pub modifier func undo(): void {
+        match this.current.prev {
+            Some(p) => {
+                this.current = p;
+            }
+            None => {}
+        }
+    }
+
+    pub modifier func redo(): void {
+        match this.current.next {
+            Some(n) => {
+                this.current = n;
+            }
+            None => {}
+        }
+    }
+}
+
+let h = History("");
+safe {
+    h.edit("hello");
+    h.edit("hello world");
+    h.edit("hello, world!");
+    h.undo();
+    h.undo();
+    println(i"after 2 undos: '{$ h.current.text $}'");
+    h.redo();
+    println(i"after redo: '{$ h.current.text $}'");
+}
+@@@END
+
+@@@ROW c89460fc-9b1e-5b7c-9b45-a53567dc21cf
+@@@LOUP_TOPIC edits borrows of collection elements instead of field pointers
+@@@CHECK run
+@@@INSTRUCTION
+In production our ledger code (ported from C) used `&accounts[i].balance` to let helper functions adjust one account's balance. Implement the safe Loup practice for "a helper that changes one element of a collection", for a nightly interest run.
+@@@EXPLANATION
+Loup has no address-of operator; instead an element can be passed to an `edits` parameter, `applyInterest(edits: accounts[i], …)`, which borrows that element in place for the call (§3-2.4.9). The helper may change the struct's fields, the change lands in the list, and the borrow ends when the call returns, so no reference to the element can outlive it or survive a later resize of the list. Because `accounts[i]` is index-checked, a bad index fails before the helper runs. The program applies interest to three accounts and skips a frozen one.
+@@@CODE
+@mode(host.scripted)
+
+struct Account {
+    var id: string = "";
+    var cents: int = 0;
+    var frozen: bool = false;
+}
+
+func applyInterest(edits a: Account, basisPoints: int): int {
+    if (a.frozen) {
+        return 0;
+    }
+    let interest = a.cents * basisPoints / 10000;
+    a.cents = a.cents + interest;
+    return interest;
+}
+
+var accounts = [Account(id = "AC-1", cents = 250000), Account(id = "AC-2", cents = 1200, frozen = true),
+                Account(id = "AC-3", cents = 9999900)];
+var paid = 0;
+for (i in 0..accounts.length()) {
+    paid = paid + applyInterest(edits: accounts[i], 35);
+}
+for (a in accounts) {
+    println(i"{$ a.id $}: {$ a.cents $}{$ if (a.frozen) { " (frozen)" } else { "" } $}");
+}
+println(i"interest paid: {$ paid $} cents");
+@@@END
+
+@@@ROW edf789d0-813e-5cfe-88d7-53589275d226
+@@@LOUP_TOPIC index views into request bytes for header parsing
+@@@CHECK run
+@@@INSTRUCTION
+For our web gateway's hot path, the old C parser kept `const char *` pointers to each header's name and value inside the request buffer. What's the zero-copy-ish Loup practice: store index pairs into the request `bytes` and materialize strings only for the headers the router actually reads.
+@@@EXPLANATION
+Parse once into a list of index pairs, `(nameStart, nameEnd, valueStart, valueEnd)`, pointing into the request's `bytes`; that list is small, and no header text is copied during parsing. A lookup compares the wanted name against the slice bounds and only then builds a string for the value. The pairs are plain integers, so they cannot outlive or alias the buffer in any unsafe way, and every access through them is bounds-checked. The program parses a five-header request and materializes only `Host` and `Content-Length`, counting the strings created.
+@@@CODE
+@mode(host.scripted)
+
+var materialized: int = 0;
+
+func parseHeaders(req: bytes): list[tuple[int, int, int, int]] {
+    var spans: list[tuple[int, int, int, int]] = [];
+    var lineStart = 0;
+    for (i in 0..req.length()) {
+        if ((req[i] as int) == 10) {
+            var colon = -1;
+            for (j in lineStart..i) {
+                if (colon < 0 and (req[j] as int) == 58) {
+                    colon = j;
+                }
+            }
+            if (colon > 0) {
+                spans.push((lineStart, colon, colon + 2, i - 1));
+            }
+            lineStart = i + 1;
+        }
+    }
+    return spans;
+}
+
+func header(req: bytes, spans: list[tuple[int, int, int, int]], name: string): Option[string] {
+    for (s in spans) {
+        if (s.1 - s.0 == name.length() and req.substring(s.0, s.1).toString() == name) {
+            materialized = materialized + 1;
+            return Some(req.substring(s.2, s.3).toString());
+        }
+    }
+    return None;
+}
+
+let request = b"Host: api.shop.test\r\nUser-Agent: curl/8\r\nAccept: */*\r\nContent-Length: 42\r\nX-Trace: abc123\r\n";
+let spans = parseHeaders(request);
+println(i"headers indexed: {$ spans.length() $}");
+println(i"Host = {$ header(request, spans, "Host") ?? "-" $}");
+println(i"Content-Length = {$ header(request, spans, "Content-Length") ?? "-" $}");
+println(i"strings materialized: {$ materialized $}");
+@@@END
+
+@@@ROW 0cd99d64-f4a4-507f-9ee3-5aa1ad28df75
+@@@LOUP_TOPIC NativeHandle vs integer ids vs class references
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Compare three ways a Loup program can refer to objects that live outside it, here 50,000 sound samples held by a C audio engine on a memory-limited console: a `NativeHandle` per sample, an integer id per sample, and a Loup class wrapper per sample. Which scales, and what does each cost?
+@@@EXPLANATION
+A `NativeHandle` is the C pointer itself, opaque and pointer-sized; it can only travel back into `extern native` calls and carries no ownership, so it is cheap but easy to misuse if passed around freely. An integer id is just as small, can be stored in lists and dictionaries, compared and printed, and lets the Loup side keep validity checks (generation numbers) in its own table, which scales well to tens of thousands of objects. A class wrapper per sample adds a reference-counted object, which buys automatic release in `finalize()` but costs an object per sample. The usual answer for many small objects is ids in bulk and wrapper objects only for the few long-lived ones. The program estimates the per-sample footprint of each approach.
+@@@CODE
+@mode(host.native)
+
+extern native "audeng" func snd_load(path: string): NativeHandle;
+extern native "audeng" func snd_play(h: NativeHandle): void;
+extern native "audeng" func snd_play_id(id: int32): void;
+const SAMPLES: int = 50000;
+const POINTER_BYTES: int = 8;
+const OBJECT_OVERHEAD: int = 32; # rough per-object header + count, for comparison only
+
+class SampleRef {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+    }
+    func finalize(): void {} # native: snd_unload(id)
+}
+
+func main(): void {
+    println(i"NativeHandle per sample: {$ SAMPLES * POINTER_BYTES $} bytes, no ownership");
+    println(i"int32 id per sample:     {$ SAMPLES * (size_of[int32]() as int) $} bytes, checkable in Loup");
+    println(i"class wrapper per sample: ~{$ SAMPLES * (OBJECT_OVERHEAD + 8) $} bytes, automatic release");
+    let few = [SampleRef(1), SampleRef(2)];
+    println(i"long-lived wrappers in use: {$ few.length() $}");
+}
+@@@END
+
+@@@ROW 1578a869-3b2e-5fe9-a652-8bfe05de1864
+@@@LOUP_TOPIC strong vs weak references vs indices for shared caches
+@@@CHECK run
+@@@INSTRUCTION
+We're debugging memory growth in an async avatar service: tasks keep references into a shared image cache. Compare holding a strong reference, a `weak` reference, and just a cache key, and explain what each one means for when cached images can be freed.
+@@@EXPLANATION
+A strong reference keeps the image alive as long as any task holds it, so a long-running task can pin images the cache already evicted; that is the usual source of growth. A `weak` reference does not keep its target alive and is always an `Option`; once the image is freed it reads as `None` (§1-8.6), so a task holding one must handle the evicted case. A key is the most predictable: tasks hold the key and re-fetch from the cache, which is the single owner and can evict and release freely. The program counts live images under the strong-reference pattern versus the key pattern after the cache evicts.
+@@@CODE
+@mode(host.scripted)
+
+var liveImages: int = 0;
+
+class Avatar {
+    pub let user: string;
+
+    new(user: string) {
+        this.user = user;
+        liveImages = liveImages + 1;
+    }
+
+    func finalize(): void {
+        liveImages = liveImages - 1;
+    }
+}
+
+class Holder {
+    pub weak var cached: Avatar? = None;
+}
+
+async func render(a: Avatar): Task[string] {
+    return i"<img alt={$ a.user $}>";
+}
+
+async func strongPattern(): Task[void] {
+    var cache: dict[string, Avatar] = {"ann": Avatar("ann")};
+    let pinned = cache["ann"]; # task keeps a strong reference
+    cache.remove("ann"); # cache evicts
+    println(i"strong: evicted, live images = {$ liveImages $} ({$ await render(pinned) $})");
+}
+
+async func keyPattern(): Task[void] {
+    var cache: dict[string, Avatar] = {"bo": Avatar("bo")};
+    let key = "bo"; # task keeps only the key
+    println(await render(cache[key]));
+    let gone = cache[key];
+    cache.remove(key);
+    del gone;
+    println(i"key: evicted, live images = {$ liveImages $}, lookup now {$ cache.contains(key) $}");
+}
+
+await strongPattern();
+liveImages = 0;
+await keyPattern();
+let h = Holder();
+println(i"weak field starts empty: {$ h.cached.is_none() $}");
+@@@END
+
+@@@ROW 2ad2cef2-b5a4-5bcf-9a6b-c46e403106f7
+@@@LOUP_TOPIC Option vs sentinel index vs exception for missing elements
+@@@CHECK run
+@@@INSTRUCTION
+For a library function `indexOfTicker(symbols, sym)` replacing C code that returned NULL, compare three Loup signatures: returning `Option[int]`, returning `-1`, and throwing. Validate each against the same inputs and show which one a caller can misuse silently.
+@@@EXPLANATION
+`Option[int]` encodes absence in the type, so the caller cannot use the result as an index without first handling `None`. A `-1` sentinel is what C programmers expect, but nothing stops a caller from indexing with it, and because a negative list index counts from the end (§1-5.1), `PRICES[-1]` silently reads the last element: a wrong answer, not an error. An exception makes absence loud but is heavy for a case that is expected, like a user typing an unknown symbol. The program runs the three versions over the same lookups and shows the sentinel misuse producing a wrong price.
+@@@CODE
+@mode(host.scripted)
+
+class UnknownTicker : Exception {}
+let SYMBOLS = ["AAPL", "MSFT", "NVDA"];
+let PRICES = [189, 412, 905];
+
+func asOption(sym: string): Option[int] {
+    let i = SYMBOLS.indexOf(sym);
+    return if (i < 0) {
+        None
+    } else {
+        Some(i)
+    };
+}
+
+func asSentinel(sym: string): int {
+    return SYMBOLS.indexOf(sym);
+}
+
+func asThrow(sym: string): int {
+    let i = SYMBOLS.indexOf(sym);
+    if (i < 0) {
+        throw UnknownTicker(sym);
+    }
+    return i;
+}
+
+for (sym in ["MSFT", "TSLA"]) {
+    let shown = match asOption(sym) {
+        Some(i) => PRICES[i].to_string(),
+        None => "unknown",
+    };
+    println(i"option   {$ sym $}: {$ shown $}");
+    let s = asSentinel(sym);
+    try {
+        println(i"sentinel {$ sym $}: price {$ PRICES[s] $}  <- used without checking");
+    } catch (IndexError as e) {
+        println(i"sentinel {$ sym $}: IndexError");
+    }
+    try {
+        println(i"throw    {$ sym $}: {$ PRICES[asThrow(sym)] $}");
+    } catch (UnknownTicker as e) {
+        println(i"throw    {$ sym $}: UnknownTicker");
+    }
+}
+@@@END
+
+@@@ROW 312863e4-e3ec-5073-90c3-43d52f68ba9c
+@@@LOUP_TOPIC buffer overlays vs bytes vs @repr(C) structs for serialized memory
+@@@CHECK run
+@@@INSTRUCTION
+Compare, for a systems-level serializer, the three Loup ways to look at raw record memory: a freestanding `buffer` overlay on an address, a hosted `bytes` value, and a `@repr(C)` struct. Which can run where, which checks happen, and how do you decode a 6-byte record with each?
+@@@EXPLANATION
+A freestanding overlay (`var r: buffer[uint8, 6] = addr` inside an `unsafe("overlay: …")` region) reads memory at a raw address with no copy and no ownership; it exists only in `@mode(freestanding)`, needs an `@unsafe` acknowledgment, and does not run under `loup run`. A `bytes` value works in every mode: it owns its data, every index is checked in hosted modes, and decoding is explicit shifts. A `@repr(C)` struct gives named, typed fields with C layout, which is ideal at an `extern native` boundary but says nothing about byte order on the wire. The program, a freestanding file, keeps the overlay decoder as uncalled, compiled code and runs the buffer-based decoder plus a `@repr(C)` size check.
+@@@CODE
+@mode(freestanding)
+
+@repr(C)
+struct Rec {
+    var kind: uint16;
+    var value: uint32;
+}
+
+func decodeAt(addr: uint): uint32 {
+    unsafe("overlay: addr points at a 6-byte record inside the DMA receive page") {
+        var r: buffer[uint8, 6] = addr
+        return (r[2] as uint32) | ((r[3] as uint32) << 8u32) | ((r[4] as uint32) << 16u32) | ((r[5] as uint32) << 24u32)
+    }
+    return 0u32
+}
+
+func decodeCopy(r: buffer[uint8, 6]): uint32 {
+    return (r[2] as uint32) | ((r[3] as uint32) << 8u32) | ((r[4] as uint32) << 16u32) | ((r[5] as uint32) << 24u32)
+}
+
+func main(): void {
+    onstack var rec: buffer[uint8, 6];
+    rec[0] = 1u8
+    rec[2] = 0x10u8
+    rec[3] = 0x27u8
+    println(decodeCopy(rec))
+    println(size_of[Rec]())
+}
+@@@END
+
+@@@ROW 45d36ae6-daff-5d1c-a7b1-4f481898ac9d
+@@@LOUP_TOPIC copies vs synchronized references vs index ranges for parallel work
+@@@CHECK run
+@@@INSTRUCTION
+On a box with tight RAM, we need to parallelize scoring of 300 records across three threads. Compare giving each thread a copy of its slice, giving all threads a synchronized shared object, and giving each thread an index range into one immutable list, in terms of memory and safety.
+@@@EXPLANATION
+Copies are the simplest and need no coordination, but they duplicate the data, which is exactly what tight RAM cannot afford. A `synchronized class` shared by all threads avoids copies but serializes every access through its lock, so the threads mostly wait. An index range into one immutable module-level list costs two integers per thread, needs no lock because nothing is written, and every access is still bounds-checked; that is the right default when the data is read-only. The program runs the range-based version and prints the element counts each strategy would hold in memory.
+@@@CODE
+@mode(host.scripted)
+
+func build(): list[int] {
+    var r: list[int] = [];
+    for (i in 0..300) {
+        r.push((i * 61) % 1000);
+    }
+    return r;
+}
+
+let RECORDS = build();
+
+func score(lo: int, to: int): int {
+    var best = 0;
+    for (i in lo..to) {
+        let s = RECORDS[i] * 3 % 997;
+        if (s > best) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (t in 0..3) {
+    hs.push(Thread.spawnWith(func() => score(t * 100, (t + 1) * 100)));
+}
+
+var results: list[int] = [];
+for (h in hs) {
+    results.push(h.join());
+}
+
+println(i"best score per range: {$ results $}");
+let n = RECORDS.length();
+println(i"elements held: copies {$ n * 2 $}, synchronized {$ n $} (locked), ranges {$ n $} + 6 ints");
+@@@END
+
+@@@ROW 5219d995-ab64-5684-9f9c-30eb02290cb4
+@@@LOUP_TOPIC raw address intrinsics vs typed buffers in freestanding
+@@@CHECK run
+@@@INSTRUCTION
+Our bootloader in freestanding Loup uses `bufGetU32(base, i)` and `bufSetU32(base, i, v)` on a raw `uint` address everywhere. Compare that with a typed `buffer[uint32, N]`, and show the refactoring for a 16-word boot parameter block.
+@@@EXPLANATION
+The raw intrinsics take any integer address and any index, so nothing checks either; a package can at least force them into `@unsafe` regions with `[freestanding] rawpoke = "unsafe-only"` (§3-3.4.2). A typed `buffer[uint32, 16]` carries its size in the type: a constant index out of range is a compile error (`E_BUFFER_INDEX_RANGE`), a parameter must match the size exactly, and `bounds = "trap"` can check run-time indices. Refactoring therefore replaces the address-plus-index pairs with a buffer parameter and named index constants, keeping raw access only where an address is genuinely computed at run time. The program's `main`, run on the host as the compile check, fills a block with the typed version; the raw original is kept in comments for comparison.
+@@@CODE
+@mode(freestanding)
+
+# Before:
+#   bufSetU32(params, 0, 0xB007u64)      # magic
+#   bufSetU32(params, 3, kernelSize)     # which word was the size again?
+const W_MAGIC = 0
+const W_VERSION = 1
+const W_KERNEL_SIZE = 3
+const W_CHECKSUM = 15
+
+func fillParams(p: buffer[uint32, 16], kernelSize: uint32): void {
+    p[W_MAGIC] = 0xB007u32
+    p[W_VERSION] = 2u32
+    p[W_KERNEL_SIZE] = kernelSize
+    var sum = 0u32
+    for (var i = 0; i < 15; i = i + 1) {
+        sum = sum ^ p[i]
+    }
+    p[W_CHECKSUM] = sum
+}
+
+func main(): void {
+    onstack var params: buffer[uint32, 16];
+    fillParams(params, 524288u32)
+    println(params[W_MAGIC])
+    println(params[W_KERNEL_SIZE])
+    println(params[W_CHECKSUM])
+}
+@@@END
+
+@@@ROW 70656477-82c7-5443-86fe-19ba17181b7a
+@@@LOUP_TOPIC reads, edits and takes parameter verbs compared
+@@@CHECK run
+@@@INSTRUCTION
+With a 4 MB RAM ceiling, I process a 200k-sample waveform in stages before splitting work across threads. In C each stage took `const short *` or `short *`. Compare Loup's `reads` (default), `edits` and `takes` parameters for passing the waveform between stages: who may change it, whether it's copied, and what the call site looks like.
+@@@EXPLANATION
+A parameter with no verb is a `reads` borrow: the callee sees the caller's data in place and may not modify it (`E_READS_MUTATION`), which corresponds to `const short *`. An `edits` parameter is also in place but writable, and the call site must write `edits:`, which corresponds to a mutable pointer whose use is visible at the call. A `takes` parameter moves the value into the callee; the caller writes `takes:` and may not use its binding again (`E_USE_AFTER_TAKE`), which suits handing the finished waveform to the stage that splits it for the workers. None of the three copies the data. The program runs one stage of each kind on a short waveform.
+@@@CODE
+@mode(host.scripted)
+
+func peak(samples: list[int]): int {
+    # reads (default)
+    var p = 0;
+    for (s in samples) {
+        let a = if (s < 0) {
+            -s
+        } else {
+            s
+        };
+        if (a > p) {
+            p = a;
+        }
+    }
+    return p;
+}
+
+func applyGain(edits samples: list[int], num: int, den: int): void {
+    for (i in 0..samples.length()) {
+        samples[i] = samples[i] * num / den;
+    }
+}
+
+func splitForWorkers(takes samples: list[int], parts: int): list[int] {
+    var sizes: list[int] = [];
+    let per = samples.length() / parts;
+    for (p in 0..parts) {
+        sizes.push(if (p == parts - 1) {
+            samples.length() - per * p
+        } else {
+            per
+        });
+    }
+    return sizes;
+}
+
+var wave = [120, -340, 800, -1600, 50, 900, -20];
+println(i"reads: peak {$ peak(wave) $}");
+applyGain(edits: wave, 3, 2);
+println(i"edits: after gain {$ wave $}");
+let sizes = splitForWorkers(takes: wave, 3);
+println(i"takes: worker chunk sizes {$ sizes $} (wave can no longer be used here)");
+@@@END
+
+@@@ROW 82ac8a3d-7b42-56cb-b552-62365aa33ae2
+@@@LOUP_TOPIC reference aliasing of classes vs value copies of structs
+@@@CHECK run
+@@@INSTRUCTION
+Debugging session from a code review: after porting C code that copied a `struct config` by assignment, changing one config in Loup unexpectedly changed another. Compare how Loup classes and structs behave on assignment, which one aliases like a pointer, and how to get the copy C gave us.
+@@@EXPLANATION
+Class instances are references: `let b = a` makes `b` another name for the same object, much like copying a pointer in C, so a change through `b` is visible through `a`. Structs (and collections) are values: assignment copies them, which is what `struct config c2 = c1;` did in C. The ported code had turned the C struct into a Loup class, so assignments started aliasing. The fix is either to declare the type as a `struct`, or to make the copy explicit with a method that builds a new object. The program reproduces the surprise with a class and shows both fixes.
+@@@CODE
+@mode(host.scripted)
+
+class ConfigClass {
+    pub var retries: int = 3;
+    pub var host: string = "primary";
+    pub func copy(): ConfigClass {
+        let c = ConfigClass();
+        safe {
+            c.retries = this.retries;
+            c.host = this.host;
+        }
+        return c;
+    }
+}
+
+struct ConfigStruct {
+    var retries: int = 3;
+    var host: string = "primary";
+}
+
+let a = ConfigClass();
+let b = a;
+safe { b.host = "backup"; }
+println(i"class: a.host = {$ a.host $} (aliased, same object: {$ a == b $})");
+
+var s1 = ConfigStruct();
+var s2 = s1;
+s2.host = "backup";
+println(i"struct: s1.host = {$ s1.host $}, s2.host = {$ s2.host $}");
+
+let c = ConfigClass();
+let d = c.copy();
+safe { d.retries = 9; }
+println(i"explicit copy: c.retries = {$ c.retries $}, d.retries = {$ d.retries $}");
+@@@END

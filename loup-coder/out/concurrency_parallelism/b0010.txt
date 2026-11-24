@@ -1,0 +1,1768 @@
+@@@ROW d8269a0c-2f3f-52dd-bbbe-38285deb68a8
+@@@LOUP_TOPIC refactoring package internals from shared objects to messages
+@@@CHECK run
+@@@INSTRUCTION
+Our graph-layout package currently lets layout threads mutate one shared `Graph` object directly, guarded by convention only. Describe how moving to message passing changes the memory-safety picture, and refactor the force-calculation step so each thread sends position updates instead.
+@@@EXPLANATION
+With a shared mutable `Graph`, nothing but convention stops two threads from writing the same node; in Loup the compiler would refuse to share such a class with threads at all, because it is not `Sendable` (§2-1.8.1). After the refactor each thread receives a read-only copy of the positions it needs (a `list[int]`, copied as a `Sendable` value) and sends `Move` structs to a `synchronized` mailbox; only the layout loop applies them to the graph it owns. The internal message type is private to the package, so it can evolve (add a `Pin` message later) without touching callers, which is what makes the design extensible. The program runs one layout step for four nodes split over two threads.
+@@@CODE
+@mode(host.scripted)
+
+struct Move {
+    node: int;
+    dx: int;
+}
+
+synchronized class MoveBox implements Sendable {
+    var moves: list[Move] = [];
+
+    pub modifier func send(m: Move): void {
+        this.moves.push(m);
+    }
+
+    pub modifier func drain(): list[Move] {
+        let out = this.moves;
+        this.moves = [];
+        return out;
+    }
+}
+
+func forces(xs: list[int], nodes: list[int], box: MoveBox): void {
+    for (n in nodes) {
+        var push = 0;
+        for (other in 0..xs.length()) {
+            if (other != n) {
+                let d = xs[n] - xs[other];
+                if (d > 0 and d < 10) {
+                    push = push + 2;
+                }
+                if (d < 0 and d > -10) {
+                    push = push - 2;
+                }
+            }
+        }
+        box.send(Move(node = n, dx = push));
+    }
+}
+
+var positions = [0, 4, 6, 30];
+let box = MoveBox();
+let snapshot = positions;
+let a = Thread.spawn(func(): void {
+    forces(snapshot, [0, 1], box);
+});
+let b = Thread.spawn(func(): void {
+    forces(snapshot, [2, 3], box);
+});
+a.join();
+b.join();
+for (m in box.drain()) {
+    positions[m.node] = positions[m.node] + m.dx;
+}
+
+println(i"positions after one step: {$ positions $}");
+@@@END
+
+@@@ROW e39a2346-b75e-58d2-88e9-48a86ee771bb
+@@@LOUP_TOPIC compile-time Sendable checks with no run-time cost
+@@@CHECK run
+@@@INSTRUCTION
+We rate millions of telecom call-detail records per hour and want to parallelise across threads without paying for safety at run time. How do Loup's concurrency memory-safety guarantees relate to cost, and which parts of a parallel rating job are checked at compile time versus enforced while running?
+@@@EXPLANATION
+The checks that rule out data races on captured values are static: the compiler verifies that every value a thread closure captures is `Sendable` (§2-1.8.1), so no lock or copy check runs per call for that guarantee. Struct records such as `Cdr` are implicitly `Sendable` because their fields are, and each thread works on its own slice, returning a subtotal through `join()`, so the rating loop itself is plain code with no synchronisation. Run-time cost appears only where you ask for it: a `synchronized` method takes a lock, an `Atomic` does an atomic instruction. This program uses none of them; it splits the records into per-thread slices and combines the totals.
+@@@CODE
+@mode(host.scripted)
+
+struct Cdr {
+    caller: string;
+    seconds: int;
+    roaming: bool;
+}
+
+func rate(c: Cdr): int {
+    let minutes = (c.seconds + 59) / 60;
+    if (c.roaming) {
+        return minutes * 45;
+    }
+    return minutes * 9;
+}
+
+func rateSlice(cdrs: list[Cdr]): int {
+    var cents = 0;
+    for (c in cdrs) {
+        cents = cents + rate(c);
+    }
+    return cents;
+}
+
+let records = [
+    Cdr(caller = "+3161", seconds = 125, roaming = false),
+    Cdr(caller = "+3162", seconds = 30, roaming = true),
+    Cdr(caller = "+3163", seconds = 600, roaming = false),
+    Cdr(caller = "+3164", seconds = 61, roaming = true),
+    Cdr(caller = "+3165", seconds = 3599, roaming = false),
+    Cdr(caller = "+3166", seconds = 10, roaming = false),
+];
+
+var handles: list[ThreadHandle[int]] = [];
+var start = 0;
+while (start < records.length()) {
+    let part = records.slice(start, start + 2);
+    handles.push(Thread.spawnWith(func(): int { return rateSlice(part); }));
+    start = start + 2;
+}
+var total = 0;
+for (h in handles) {
+    total = total + h.join();
+}
+println(i"rated {$ records.length() $} CDRs in {$ handles.length() $} threads: {$ total $} cents");
+@@@END
+
+@@@ROW ede1d4e8-81f1-51da-a3ec-f0e0b4b241af
+@@@LOUP_TOPIC closed mailboxes failing loudly in async code
+@@@CHECK run
+@@@INSTRUCTION
+A podcast feed refresher's async tasks keep sending episodes into a queue after the indexer has shut it down, and nothing ever complained. Concisely: how does Loup's fail-loudly model relate to memory safety here, and how do I make that bug visible while debugging?
+@@@EXPLANATION
+Loup will not corrupt memory when a task sends to a queue that is no longer consumed: the list stays a valid, reference-counted object, so the failure mode is silent data loss, not a crash. The fix is to model "shut down" explicitly: a `close()` that flips a flag, and a `send` that throws on a closed queue, so the late producer fails at the exact line that is wrong. Loup's errors propagate as exceptions unless caught, so the failure shows up in the task's `await` with a clear message (§2-1.1). The program closes the queue, lets one feed task send late, and catches the error with its context.
+@@@CODE
+@mode(host.scripted)
+
+class QueueClosed : Exception {}
+
+var episodes: list[string] = [];
+var closed = false;
+
+func send(ep: string): void {
+    if (closed) {
+        throw QueueClosed(i"late episode '{$ ep $}' after indexer shutdown");
+    }
+    episodes.push(ep);
+}
+
+async func refreshFeed(feed: string, count: int): Task[int] {
+    for (i in 1..count + 1) {
+        send(i"{$ feed $} #{$ i $}");
+    }
+    return count;
+}
+
+await refreshFeed("loupcast", 2);
+await refreshFeed("dev-radio", 1);
+closed = true;
+println(i"indexed: {$ episodes $}");
+try {
+    await refreshFeed("night-owl", 1);
+} catch (QueueClosed as e) {
+    println(i"debug: {$ e.message $}");
+}
+@@@END
+
+@@@ROW f6eaca73-a305-5473-9640-db2b963f85c0
+@@@LOUP_TOPIC unsubscribe ids versus ARC-kept subscribers
+@@@CHECK run
+@@@INSTRUCTION
+In a notifier-chain simulator (think kernel notifier chains), a module unregisters its handler, yet it still receives events. Describe how ARC's guarantee that objects stay alive relates to this bug, and debug it so unsubscription is explicit and safe.
+@@@EXPLANATION
+Under ARC an object lives as long as something refers to it (§3-2.4), so the notifier can never call a freed handler: that is the memory-safety guarantee. The flip side is that "the module dropped its own variable" does not remove the handler; the chain still holds a reference and keeps delivering. The fix is to make unsubscription an explicit operation on the chain: `register` returns an id, `unregister(id)` removes the entry, and delivery iterates only over registered ids. The chain is a `synchronized` class so registration from other threads stays consistent (§3-2.4.13), and `Handler` has only `let` fields, so it can be `Sendable` and stored there (§2-1.8.1). The program shows the leaky drop-the-variable approach and then the explicit unregister.
+@@@CODE
+@mode(host.scripted)
+
+class Handler implements Sendable {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+synchronized class NotifierChain implements Sendable {
+    var handlers: dict[int, Handler] = {};
+    var nextId: int = 1;
+
+    pub modifier func register(h: Handler): int {
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        this.handlers[id] = h;
+        return id;
+    }
+
+    pub modifier func unregister(id: int): void {
+        this.handlers.remove(id);
+    }
+
+    pub modifier func notify(event: string): list[string] {
+        var got: list[string] = [];
+        for (id in this.handlers.keys()) {
+            got.push(i"{$ this.handlers[id].name $} <- {$ event $}");
+        }
+        return got;
+    }
+}
+
+let chain = NotifierChain();
+var usb: Option[Handler] = Some(Handler("usb-core"));
+let usbId = match usb {
+    Some(h) => chain.register(h),
+    None => 0,
+};
+chain.register(Handler("netdev"));
+
+usb = None;
+println(i"after dropping the variable: {$ chain.notify("reboot") $}");
+chain.unregister(usbId);
+println(i"after unregister(id):        {$ chain.notify("reboot") $}");
+@@@END
+
+@@@ROW 0187ecb7-9e1f-5500-bfbf-b816d06210bc
+@@@LOUP_TOPIC compile-unit threads reporting to a link step
+@@@CHECK run
+@@@INSTRUCTION
+Write a small build-driver example: one thread per source file "compiles" it and sends an object-file record to the linker's mailbox, and the link step only runs when every unit has reported, failing if any unit had an error.
+@@@EXPLANATION
+Each compile thread sends a `Unit` record (name, object size, and an `Option` error message) into a `synchronized` linker mailbox, so units report in whatever order they finish (§3-2.4.13). Joining all compile threads before linking is the orchestration barrier: once every handle has been joined, every report is in the mailbox. The link step then checks for errors first and refuses to link a partial program, which is how a real build driver behaves. The program compiles four units, one of which fails, and then reruns with the error fixed.
+@@@CODE
+@mode(host.scripted)
+
+struct Unit {
+    name: string;
+    objBytes: int;
+    error: Option[string];
+}
+
+synchronized class LinkerInbox implements Sendable {
+    var units: list[Unit] = [];
+
+    pub modifier func report(u: Unit): void {
+        this.units.push(u);
+    }
+
+    pub modifier func all(): list[Unit] {
+        return this.units;
+    }
+}
+
+func compileUnit(src: string): Unit {
+    if (src.contains("syntax error")) {
+        return Unit(name = src, objBytes = 0, error = Some(i"{$ src $}: expected ';'"));
+    }
+    return Unit(name = src, objBytes = src.length() * 64, error = None);
+}
+
+func build(sources: list[string]): string {
+    let inbox = LinkerInbox();
+    var compilers: list[Thread] = [];
+    for (s in sources) {
+        compilers.push(Thread.spawn(func(): void {
+            inbox.report(compileUnit(s));
+        }));
+    }
+    for (c in compilers) {
+        c.join();
+    }
+    var size = 0;
+    for (u in inbox.all()) {
+        match u.error {
+            Some(why) => {
+                return i"link skipped: {$ why $}";
+            }
+            None => {
+                size = size + u.objBytes;
+            }
+        }
+    }
+    return i"linked {$ inbox.all().length() $} units into app ({$ size $} bytes)";
+}
+
+println(build(["lexer.loup", "parser.loup", "syntax error.loup", "main.loup"]));
+println(build(["lexer.loup", "parser.loup", "codegen.loup", "main.loup"]));
+@@@END
+
+@@@ROW 0fcf2db3-e4fa-5fd6-a5f2-10993ec58730
+@@@LOUP_TOPIC ping-pong double buffer between a renderer and a display
+@@@CHECK run
+@@@INSTRUCTION
+For an 8×8 LED matrix with only enough RAM for two frames, wrap a ping-pong double buffer so the renderer thread fills the back frame while the display shows the front one, and a single `swap()` publishes the new frame. Keep it as small as possible.
+@@@EXPLANATION
+A double buffer is a two-slot mailbox where the "message" is a whole frame: the renderer writes into the back slot, and `swap()` exchanges the slot indices so the display reads the finished frame. Wrapping both slots and the index in one `synchronized class ... implements Sendable` makes `writeBack`, `swap` and `front` each happen under the instance lock, so the display never sees a half-swapped state (§3-2.4.13). Memory is fixed at exactly two frames. Frames here are rows encoded as ints to stay compact. The program renders and shows three frames.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class FrameBuffers implements Sendable {
+    var frames: list[list[int]] = [[0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]];
+    var frontIdx: int = 0;
+
+    pub modifier func writeBack(rows: list[int]): void {
+        this.frames[1 - this.frontIdx] = rows;
+    }
+
+    pub modifier func swap(): void {
+        this.frontIdx = 1 - this.frontIdx;
+    }
+
+    pub modifier func front(): list[int] {
+        return this.frames[this.frontIdx];
+    }
+}
+
+func diagonal(shift: int): list[int] {
+    var rows: list[int] = [];
+    for (r in 0..8) {
+        var bits = 1;
+        for (k in 0..(r + shift) % 8) {
+            bits = bits * 2;
+        }
+        rows.push(bits);
+    }
+    return rows;
+}
+
+let fb = FrameBuffers();
+for (n in 0..3) {
+    let renderer = Thread.spawn(func(): void {
+        fb.writeBack(diagonal(n));
+        fb.swap();
+    });
+    renderer.join();
+    println(i"frame {$ n $}: {$ fb.front() $}");
+}
+@@@END
+
+@@@ROW 16ca8e01-b4f9-509e-8605-05094d0cf366
+@@@LOUP_TOPIC serialising audit events safely before queueing
+@@@CHECK run
+@@@INSTRUCTION
+Login handlers on our identity server must emit JSON-lines audit events through a shared queue to the log shipper. Give an example of serialising each event before it is queued, so a username containing quotes can't break the JSON line.
+@@@EXPLANATION
+Serialising in the producer turns each event into an immutable string before it enters the queue, so the shipper only ever moves finished lines and never needs the event types. Each event is a `dict[string, Any]` serialised with `system.json`'s `stringify`, which escapes quotes and backslashes and keeps hostile usernames like `bob"admin` inside their string field. The queue is a `synchronized` `Sendable` class shared by the handler threads (§2-1.8.1, §3-2.4.13). The program logs three logins, one with a quote in the name.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+func auditLine(user: string, ok: bool, ip: string): string {
+    let event: dict[string, Any] = {"event": "login", "user": user, "ok": ok, "ip": ip};
+    return stringify(event);
+}
+
+synchronized class AuditQueue implements Sendable {
+    var lines: list[string] = [];
+
+    pub modifier func send(line: string): void {
+        this.lines.push(line);
+    }
+
+    pub modifier func ship(): list[string] {
+        let out = this.lines;
+        this.lines = [];
+        return out;
+    }
+}
+
+let q = AuditQueue();
+let attempts = [("alice", "10.0.0.4"), ("bob\"admin", "203.0.113.9"), ("carol", "10.0.0.7")];
+var handlers: list[Thread] = [];
+for ((user, ip) in attempts) {
+    handlers.push(Thread.spawn(func(): void {
+        q.send(auditLine(user, not user.contains("\""), ip));
+    }));
+}
+
+for (h in handlers) {
+    h.join();
+}
+
+for (line in q.ship()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 17a3516e-2ee3-53dd-ace2-b8429ca2e596
+@@@LOUP_TOPIC actor-style objects from a synchronized inbox
+@@@CHECK run
+@@@INSTRUCTION
+I'd like each shopping cart in our web shop to behave like an actor: requests are messages, and only the cart processes them, one at a time. Design the actor-style cart around a `synchronized` class and show request threads talking to it.
+@@@EXPLANATION
+An actor is an object whose state is touched only by its own message handler. A `synchronized class` can enforce the same discipline: its only public operations are `tell(msg)`, which enqueues, and `process()`, which handles everything pending, and its state is touched only inside `process`. Because both methods are `modifier`s, they run under the instance lock (§3-2.4.13), so the cart handles messages strictly one at a time and request threads never see its internals. Messages are an `enum`, so `process` must handle every kind. The program sends adds and a remove from two request threads and lets the cart process them.
+@@@CODE
+@mode(host.scripted)
+
+enum CartMsg {
+    Add(string),
+    Remove(string),
+    Checkout,
+}
+
+synchronized class CartActor implements Sendable {
+    var mailbox: list[CartMsg] = [];
+    var items: list[string] = [];
+    var log: list[string] = [];
+
+    pub modifier func tell(m: CartMsg): void {
+        this.mailbox.push(m);
+    }
+
+    pub modifier func process(): list[string] {
+        for (m in this.mailbox) {
+            match m {
+                CartMsg.Add(sku) => {
+                    this.items.push(sku);
+                    this.log.push(i"added {$ sku $}");
+                },
+                CartMsg.Remove(sku) => {
+                    this.items = this.items.filter(func(s: string) => s != sku);
+                    this.log.push(i"removed {$ sku $}");
+                },
+                CartMsg.Checkout => this.log.push(i"checkout with {$ this.items $}"),
+            }
+        }
+        this.mailbox = [];
+        return this.log;
+    }
+}
+
+let cart = CartActor();
+let tab1 = Thread.spawn(func(): void {
+    cart.tell(CartMsg.Add("socks"));
+    cart.tell(CartMsg.Add("scarf"));
+});
+let tab2 = Thread.spawn(func(): void {
+    cart.tell(CartMsg.Remove("socks"));
+    cart.tell(CartMsg.Checkout);
+});
+tab1.join();
+tab2.join();
+for (line in cart.process()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 1a9a5947-63e6-530d-8823-d77080517014
+@@@LOUP_TOPIC pluggable message handlers via an interface
+@@@CHECK run
+@@@INSTRUCTION
+A logging package receives log records from application threads and dispatches each to "appenders" (console, file, alert). Users must be able to add their own appenders. Provide an example of handling the record messages extensibly.
+@@@EXPLANATION
+The package defines an `Appender` interface with `handle(record)` and a `minLevel()`, keeps a list of registered appenders, and the dispatcher hands each queued record to every appender whose level accepts it. A user extends the package by implementing the interface, with no change to the dispatcher. Application threads only enqueue records in a `synchronized` mailbox (§3-2.4.13); dispatch happens in one place, so appenders do not have to be thread-safe themselves. The program registers two built-in appenders and a user-defined one, and dispatches four records.
+@@@CODE
+@mode(host.scripted)
+
+struct LogRecord {
+    level: int;
+    text: string;
+}
+
+interface Appender {
+    func minLevel(): int;
+    func handle(r: LogRecord): string;
+}
+
+class ConsoleAppender implements Appender {
+    pub func minLevel(): int {
+        return 1;
+    }
+
+    pub func handle(r: LogRecord): string {
+        return i"console: {$ r.text $}";
+    }
+}
+
+class AlertAppender implements Appender {
+    pub func minLevel(): int {
+        return 3;
+    }
+
+    pub func handle(r: LogRecord): string {
+        return i"PAGE ON-CALL: {$ r.text $}";
+    }
+}
+
+# A user-supplied appender: the package needs no change.
+class MetricsAppender implements Appender {
+    pub func minLevel(): int {
+        return 2;
+    }
+
+    pub func handle(r: LogRecord): string {
+        return i"metrics: warn_or_worse+1 ({$ r.level $})";
+    }
+}
+
+synchronized class RecordBox implements Sendable {
+    var records: list[LogRecord] = [];
+
+    pub modifier func send(r: LogRecord): void {
+        this.records.push(r);
+    }
+
+    pub modifier func drain(): list[LogRecord] {
+        let out = this.records;
+        this.records = [];
+        return out;
+    }
+}
+
+let box = RecordBox();
+let appenders: list[Appender] = [ConsoleAppender(), AlertAppender(), MetricsAppender()];
+let app = Thread.spawn(func(): void {
+    box.send(LogRecord(level = 1, text = "started"));
+    box.send(LogRecord(level = 2, text = "slow query 900ms"));
+    box.send(LogRecord(level = 3, text = "db unreachable"));
+    box.send(LogRecord(level = 0, text = "debug noise"));
+});
+app.join();
+for (r in box.drain()) {
+    for (a in appenders) {
+        if (r.level >= a.minLevel()) {
+            println(a.handle(r));
+        }
+    }
+}
+@@@END
+
+@@@ROW 1e5416a9-bf7d-5c0f-8dc8-e84f96e6a0a7
+@@@LOUP_TOPIC per-file counting threads with early skipping
+@@@CHECK run
+@@@INSTRUCTION
+Build a `findtodo` CLI example in an imperative style: one thread per source file counts `TODO` markers and sends `(file, count)` to a results mailbox, skipping binary files up front so no thread is spent on them, then prints the files sorted by count.
+@@@EXPLANATION
+The cheapest work is work you never start: filtering out binary files before spawning saves a thread per skipped file. Each spawned thread scans its file and sends one small result struct to a `synchronized` mailbox (§3-2.4.13); results arrive in any order, so the main thread sorts them afterwards with a comparator, which is the deterministic presentation step. Files are captured as strings, which are `Sendable` (§2-1.8.1). The program scans four files, skipping one image.
+@@@CODE
+@mode(host.scripted)
+
+struct TodoCount {
+    file: string;
+    count: int;
+}
+
+synchronized class Results implements Sendable {
+    var rows: list[TodoCount] = [];
+    pub modifier func send(r: TodoCount): void {
+        this.rows.push(r);
+    }
+    pub modifier func all(): list[TodoCount] {
+        return this.rows;
+    }
+}
+
+func countTodos(text: string): int {
+    var n = 0;
+    for (line in text.split("\n")) {
+        if (line.contains("TODO")) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+let files: dict[string, string] = {
+    "main.loup": "func main() {\n  # TODO: args\n}\n# TODO: tests",
+    "util.loup": "# TODO: rename\nfunc x() {}",
+    "logo.png": "\x89PNG...",
+    "README.md": "No todos here",
+};
+
+let results = Results();
+var workers: list[Thread] = [];
+var skipped = 0;
+for (name in files.keys()) {
+    if (name.endsWith(".png")) {
+        skipped = skipped + 1;
+        continue;
+    }
+    let text = files[name];
+    workers.push(Thread.spawn(func(): void { results.send(TodoCount(file = name, count = countTodos(text))); }));
+}
+for (w in workers) {
+    w.join();
+}
+
+var rows = results.all();
+rows.sort(func(a: TodoCount, b: TodoCount) => b.count - a.count);
+for (r in rows) {
+    println(i"{$ r.count $}  {$ r.file $}");
+}
+println(i"({$ workers.length() $} files scanned, {$ skipped $} binary skipped)");
+@@@END
+
+@@@ROW 24859306-4ef0-5620-ba77-a9414cf0129f
+@@@LOUP_TOPIC tenant-tagged results from parallel report threads
+@@@CHECK run
+@@@INSTRUCTION
+Our school-scheduling SaaS regenerates timetables for every school at midnight. Demonstrate parallelising that per school, with each thread sending a tenant-tagged result to a shared mailbox, and keeping the code easy to maintain when a generator fails for one school.
+@@@EXPLANATION
+Each school's generation runs on its own thread and always sends exactly one tagged `Result`, success or failure, to a `synchronized` mailbox (§3-2.4.13); catching inside the thread keeps one school's failure from leaving a hole in the report. Because every result carries its tenant id, the summary can be assembled and checked for completeness (one result per school) regardless of arrival order. Generation logic is a pure function, separate from the orchestration. The program schedules three schools, one with an impossible constraint.
+@@@CODE
+@mode(host.scripted)
+
+class InfeasibleTimetable : Exception {}
+
+struct TenantResult {
+    school: string;
+    outcome: Result[string, string];
+}
+
+synchronized class NightlyReport implements Sendable {
+    var results: list[TenantResult] = [];
+
+    pub modifier func send(r: TenantResult): void {
+        this.results.push(r);
+    }
+
+    pub modifier func all(): list[TenantResult] {
+        return this.results;
+    }
+}
+
+func generate(lessons: int, slots: int): string {
+    if (lessons > slots) {
+        throw InfeasibleTimetable(i"{$ lessons $} lessons do not fit in {$ slots $} slots");
+    }
+    return i"{$ lessons $} lessons placed, {$ slots - lessons $} free slots";
+}
+
+let schools: dict[string, (int, int)] = {"north-high": (28, 35), "lakeside": (40, 35), "st-mary": (20, 30)};
+let report = NightlyReport();
+var threads: list[Thread] = [];
+for (s in schools.keys()) {
+    let (lessons, slots) = schools[s];
+    threads.push(Thread.spawn(func(): void {
+        try {
+            report.send(TenantResult(school = s, outcome = Ok(generate(lessons, slots))));
+        } catch (InfeasibleTimetable as e) {
+            report.send(TenantResult(school = s, outcome = Err(e.message)));
+        }
+    }));
+}
+
+for (t in threads) {
+    t.join();
+}
+
+for (r in report.all()) {
+    match r.outcome {
+        Ok(detail) => {
+            println(i"OK   {$ r.school $}: {$ detail $}");
+        }
+        Err(why) => {
+            println(i"FAIL {$ r.school $}: {$ why $}");
+        }
+    }
+}
+
+println(i"complete: {$ report.all().length() == schools.length() $}");
+@@@END
+
+@@@ROW 2d2a1f95-081a-55e3-bfc4-861af85903cf
+@@@LOUP_TOPIC async generator pipeline stages in a CLI
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+A `fetch-datasets` CLI downloads archives, unpacks them, and indexes their files. Show a high-level orchestration where each stage is an async generator feeding the next, so the first file is indexed before the last archive is downloaded.
+@@@EXPLANATION
+Chaining async generators gives a streaming pipeline with no explicit queues: `downloads()` yields archive names, `unpack(...)` consumes them with `for await` and yields file names, and the CLI's main loop indexes each file as it arrives (§2-1.4). Each stage only runs when the next one asks for a value, so work flows through one item at a time and the trace below interleaves the stages. Each stage is a small, separately readable function, which is what keeps the orchestration high-level.
+@@@CODE
+@mode(host.scripted)
+
+async gen func downloads(urls: list[string]): AsyncIterable[string] {
+    for (u in urls) {
+        let parts = u.split("/");
+        let archive = parts[parts.length() - 1];
+        println(i"download {$ archive $}");
+        yield archive;
+    }
+}
+
+async gen func unpack(urls: list[string]): AsyncIterable[string] {
+    for await (archive in downloads(urls)) {
+        let base = archive.replace(".zip", "");
+        for (part in ["train.csv", "test.csv"]) {
+            println(i"  unpack {$ base $}/{$ part $}");
+            yield base + "/" + part;
+        }
+    }
+}
+
+async func main(): Task[void] {
+    var indexed = 0;
+    for await (file in unpack(["https://data.example/iris.zip", "https://data.example/wine.zip"])) {
+        indexed = indexed + 1;
+        println(i"    index #{$ indexed $}: {$ file $}");
+    }
+    println(i"indexed {$ indexed $} files");
+}
+
+await main();
+@@@END
+
+@@@ROW 2ecb5719-ec83-5800-84e5-622bcfc3f0d3
+@@@LOUP_TOPIC interned ids in high-volume event messages
+@@@CHECK run
+@@@INSTRUCTION
+For a clickstream collector that receives page-view events from many request threads, design the event message to be memory-efficient: the same few hundred URLs repeat constantly, so the queue should hold small integer ids rather than copies of URL strings.
+@@@EXPLANATION
+Interning maps each distinct URL to a small integer once, so each queued event is a single integer packing the user and page ids (`user * 1000 + pageId`) instead of a string, and the URL text exists exactly once in the intern table. The intern table and the event queue live in one `synchronized class ... implements Sendable`, so assigning a new id and enqueuing the event happen under the same lock and two threads can never give one URL two ids (§3-2.4.13). The aggregator resolves ids back to URLs only when it reports. The program records eight views of three pages from two request threads.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Clickstream implements Sendable {
+    var ids: dict[string, int] = {};
+    var urls: list[string] = [];
+    var events: list[int] = [];
+
+    pub modifier func view(user: int, url: string): void {
+        let id = match this.ids.get(url) {
+            Some(known) => known,
+            None => {
+                let fresh = this.urls.length();
+                this.ids[url] = fresh;
+                this.urls.push(url);
+                fresh
+            },
+        };
+        this.events.push(user * 1000 + id);
+    }
+
+    pub modifier func report(): list[string] {
+        var counts: list[int] = [];
+        for (u in this.urls) {
+            counts.push(0);
+        }
+        for (e in this.events) {
+            let page = e % 1000;
+            counts[page] = counts[page] + 1;
+        }
+        var out: list[string] = [];
+        for (i in 0..this.urls.length()) {
+            out.push(i"{$ this.urls[i] $}: {$ counts[i] $} views");
+        }
+        out.push(i"{$ this.events.length() $} events stored as ints, {$ this.urls.length() $} URL strings kept");
+        return out;
+    }
+}
+
+let cs = Clickstream();
+let web1 = Thread.spawn(func(): void {
+    for (u in ["/", "/pricing", "/", "/docs/start"]) {
+        cs.view(17, u);
+    }
+});
+let web2 = Thread.spawn(func(): void {
+    for (u in ["/pricing", "/", "/pricing", "/"]) {
+        cs.view(42, u);
+    }
+});
+web1.join();
+web2.join();
+for (line in cs.report()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 50cf651c-0dc7-5f16-a07b-1c633165f6a5
+@@@LOUP_TOPIC readiness messages coordinating device threads
+@@@CHECK run
+@@@LIB_NAME espresso
+@@@INSTRUCTION
+An espresso machine's controller coordinates a grinder, a boiler and a pump, each managed by its own thread. Illustrate orchestrating a brew where each device reports "ready" or a fault through a status mailbox and the coordinator only starts the pump when grinder and boiler are both ready.
+@@@EXPLANATION
+Each device thread performs its preparation and sends a `DeviceStatus` message to the coordinator's mailbox; the coordinator decides from the collected messages, never by reading device internals. The status mailbox is a `synchronized` `Sendable` class (§2-1.8.1, §3-2.4.13), and a fault message blocks the brew with a reason. The readiness rule (90 °C minimum) is the boiler firmware's, so it sits in a `@mode(portable)` library, `espresso`, that this hosted harness imports (§1-2.4.7); the threads and mailbox model the device tasks around it. The program brews once successfully and once with a cold boiler.
+@@@LIB
+@mode(portable)
+
+pub const BREW_MIN_C: int = 90;
+
+pub func boilerReady(tempC: int): bool {
+    return tempC >= BREW_MIN_C;
+}
+@@@CODE
+@mode(host.scripted)
+
+from espresso import (boilerReady);
+
+struct DeviceStatus {
+    device: string;
+    ready: bool;
+    note: string;
+}
+
+synchronized class StatusBus implements Sendable {
+    var statuses: list[DeviceStatus] = [];
+    pub modifier func report(s: DeviceStatus): void {
+        this.statuses.push(s);
+    }
+    pub modifier func all(): list[DeviceStatus] {
+        return this.statuses;
+    }
+}
+
+func brew(boilerTempC: int): string {
+    let bus = StatusBus();
+    let grinder = Thread.spawn(func(): void {
+        bus.report(DeviceStatus(device = "grinder", ready = true, note = "18 g ground"));
+    });
+    let boiler = Thread.spawn(func(): void {
+        let ok = boilerReady(boilerTempC);
+        bus.report(DeviceStatus(device = "boiler", ready = ok, note = i"{$ boilerTempC $} C"));
+    });
+    grinder.join();
+    boiler.join();
+    for (s in bus.all()) {
+        if (not s.ready) {
+            return i"brew blocked: {$ s.device $} not ready ({$ s.note $})";
+        }
+    }
+    let pump = Thread.spawnWith(func(): string { return "pump: 9 bar for 27 s"; });
+    return i"brewing -> {$ pump.join() $}";
+}
+
+println(brew(93));
+println(brew(71));
+@@@END
+
+@@@ROW 56438db8-f253-562b-b779-07ea1c0cdcb1
+@@@LOUP_TOPIC stress-validating a mailbox's thread-safety
+@@@CHECK run
+@@@INSTRUCTION
+I maintain a metrics package and claim its `MetricSink` is thread-safe. Give an example harness that validates the claim: many threads each send many samples, and the harness checks that the received count and sum are exactly what was sent.
+@@@EXPLANATION
+A stress harness pairs a known workload with exact expectations: `threads × perThread` samples with a predictable sum. The sink's `record` is a `modifier` on a `synchronized` class, so each append and running-total update happens under the lock (§3-2.4.13); if it were not, lost updates would show up as a smaller count or sum on a parallel native build. The harness throws `AssertionError` on any mismatch rather than printing a warning, so it can sit in a test suite.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class MetricSink implements Sendable {
+    var count: int = 0;
+    var sum: int = 0;
+
+    pub modifier func record(v: int): void {
+        this.count = this.count + 1;
+        this.sum = this.sum + v;
+    }
+
+    pub modifier func totals(): (int, int) {
+        return (this.count, this.sum);
+    }
+}
+
+func stress(threads: int, perThread: int): void {
+    let sink = MetricSink();
+    var ts: list[Thread] = [];
+    for (t in 0..threads) {
+        ts.push(Thread.spawn(func(): void {
+            for (i in 0..perThread) {
+                sink.record(t + 1);
+            }
+        }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+    let (count, sum) = sink.totals();
+    let expectedCount = threads * perThread;
+    let expectedSum = perThread * threads * (threads + 1) / 2;
+    if (count != expectedCount or sum != expectedSum) {
+        throw AssertionError(
+            i"expected count {$ expectedCount $} sum {$ expectedSum $}, got count {$ count $} sum {$ sum $}"
+        );
+    }
+    println(i"{$ threads $} threads x {$ perThread $}: count {$ count $}, sum {$ sum $} OK");
+}
+
+stress(4, 250);
+stress(8, 125);
+@@@END
+
+@@@ROW 57565e69-2df1-5ab0-9857-52aa5097c134
+@@@LOUP_TOPIC de-duplicating mailbox for idempotent jobs
+@@@CHECK run
+@@@INSTRUCTION
+Our search service gets "reindex document X" requests from many editors, and the same document is often requested ten times before the indexer runs. Show an optimised mailbox that keeps at most one pending request per document while preserving first-request order.
+@@@EXPLANATION
+Reindexing is idempotent, so duplicates of a pending request are pure waste. A de-duplicating mailbox keeps an ordered list of pending ids plus a `set[string]` for membership; `send` ignores an id that is already pending and counts it, and `drain` clears both. Membership check and append happen together inside one `modifier` (§3-2.4.13), so two editors cannot both enqueue the same id. Once drained, a new request for the same document is accepted again, because the document might have changed since. The program sends nine requests for four documents.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class ReindexQueue implements Sendable {
+    var order: list[string] = [];
+    var pending: set[string] = set[string]();
+    var skipped: int = 0;
+
+    pub modifier func send(docId: string): void {
+        if (this.pending.contains(docId)) {
+            this.skipped = this.skipped + 1;
+            return;
+        }
+        this.pending.add(docId);
+        this.order.push(docId);
+    }
+
+    pub modifier func drain(): list[string] {
+        let out = this.order;
+        this.order = [];
+        this.pending = set[string]();
+        return out;
+    }
+
+    pub modifier func skippedCount(): int {
+        return this.skipped;
+    }
+}
+
+let q = ReindexQueue();
+let editors = [["doc-7", "doc-2", "doc-7"], ["doc-2", "doc-9", "doc-7"], ["doc-4", "doc-9", "doc-2"]];
+var ts: list[Thread] = [];
+for (reqs in editors) {
+    ts.push(Thread.spawn(func(): void {
+        for (d in reqs) {
+            q.send(d);
+        }
+    }));
+}
+
+for (t in ts) {
+    t.join();
+}
+
+println(i"indexer run 1: {$ q.drain() $} ({$ q.skippedCount() $} duplicates skipped)");
+q.send("doc-7");
+println(i"indexer run 2: {$ q.drain() $}");
+@@@END
+
+@@@ROW 6edb2daa-f125-55bd-9819-c6ac08064fb6
+@@@LOUP_TOPIC choosing join results over a mailbox when only final answers matter
+@@@CHECK run
+@@@INSTRUCTION
+A code-review suggestion for our lab-sample analyser: "you don't need the mailbox here." Each tray thread analyses its samples and sends results to a shared box, but nothing reads the box until all trays are done. Rewrite it the simpler way and show both side by side.
+@@@EXPLANATION
+A mailbox earns its keep when a consumer must see results while producers are still running. If the consumer only reads after every producer has finished, `Thread.spawnWith` already delivers each producer's result exactly once through `join()` (§2-1.8.3), so the `synchronized` box, its lock trips and its class definition are pure overhead. The rewrite also gives results in tray order for free, whereas mailbox order is arrival order. Keep the mailbox version for live dashboards or streaming consumers. The program computes the same flagged samples both ways.
+@@@CODE
+@mode(host.scripted)
+
+let TRAYS = [[5, 12, 7], [30, 4], [9, 41, 2, 18]];
+let LIMIT = 15;
+
+func flagged(tray: list[int]): list[int] {
+    return tray.filter(func(v: int) => v > LIMIT);
+}
+
+synchronized class ResultBox implements Sendable {
+    var flags: list[int] = [];
+
+    pub modifier func send(vs: list[int]): void {
+        for (v in vs) {
+            this.flags.push(v);
+        }
+    }
+
+    pub modifier func all(): list[int] {
+        return this.flags;
+    }
+}
+
+# Before: a mailbox nobody reads until the end.
+let box = ResultBox();
+var ts: list[Thread] = [];
+for (tray in TRAYS) {
+    ts.push(Thread.spawn(func(): void {
+        box.send(flagged(tray));
+    }));
+}
+
+for (t in ts) {
+    t.join();
+}
+
+println(i"mailbox version: {$ box.all() $}");
+# After: results come back through join(), in tray order.
+let handles = TRAYS.map(func(tray: list[int]) => Thread.spawnWith(func(): list[int] {
+    return flagged(tray);
+}));
+var all: list[int] = [];
+for (h in handles) {
+    for (v in h.join()) {
+        all.push(v);
+    }
+}
+
+println(i"join version:    {$ all $}");
+@@@END
+
+@@@ROW 7b6be848-c1e6-5e10-856a-461f6c31635f
+@@@LOUP_TOPIC cooperative cancellation with an Atomic flag
+@@@CHECK run
+@@@INSTRUCTION
+A `bulk-rename` CLI renames files on several threads and reports each rename to a progress mailbox. If a rename collides with an existing name, every thread should stop promptly and the CLI should report what was done. Demonstrate thread-safe cancellation for that case.
+@@@EXPLANATION
+Cancellation in Loup is cooperative: there is no way to kill a thread, so workers check a shared `Atomic[int]` flag between items and stop when it is set (§2-1.8.2). The thread that hits the collision sets the flag with `store(1)` and reports the reason; other workers see it at their next check; on a parallel build, how far they get before that check varies from run to run. Progress reports go to a `synchronized` mailbox so the CLI can print exactly what was renamed before the stop (§3-2.4.13). The program renames three batches, with a collision in the second.
+@@@CODE
+@mode(host.scripted)
+
+let cancelled = Atomic.new(0);
+
+synchronized class Progress implements Sendable {
+    var lines: list[string] = [];
+
+    pub modifier func send(line: string): void {
+        this.lines.push(line);
+    }
+
+    pub modifier func all(): list[string] {
+        return this.lines;
+    }
+}
+
+let existing = ["IMG_0003.jpg"];
+let progress = Progress();
+
+func renameBatch(names: list[string]): void {
+    for (n in names) {
+        if (cancelled.load() == 1) {
+            progress.send(i"skip {$ n $} (cancelled)");
+            return;
+        }
+        let target = n.replace("photo-", "IMG_000");
+        if (existing.contains(target)) {
+            cancelled.store(1);
+            progress.send(i"CONFLICT {$ n $} -> {$ target $} exists; cancelling");
+            return;
+        }
+        progress.send(i"renamed {$ n $} -> {$ target $}");
+    }
+}
+
+var ts: list[Thread] = [];
+for (batch in [["photo-1.jpg", "photo-2.jpg"], ["photo-3.jpg", "photo-4.jpg"], ["photo-5.jpg"]]) {
+    ts.push(Thread.spawn(func(): void {
+        renameBatch(batch);
+    }));
+}
+
+for (t in ts) {
+    t.join();
+}
+
+for (l in progress.all()) {
+    println(l);
+}
+
+println(i"cancelled: {$ cancelled.load() == 1 $}");
+@@@END
+
+@@@ROW 7c61dc17-7e73-5e4c-983e-daa42d57cedd
+@@@LOUP_TOPIC bounded polling of a mailbox instead of spinning forever
+@@@CHECK run
+@@@INSTRUCTION
+In our mapping package, `waitForFix()` loops on the GPS mailbox until a position arrives, which hangs forever when the receiver is unplugged. Give an example of a robust version that polls a bounded number of times with a back-off and reports a clear timeout instead.
+@@@EXPLANATION
+An unbounded wait is only safe if a message is guaranteed to arrive; in a library that is never true, so the poll needs a budget. The robust form polls `tryReceive()` up to `maxPolls` times, sleeping a growing interval between attempts with `Thread.sleep(ms)` (§2-1.8.3), and throws a `TimeoutError` that names what it waited for. That also makes the code safe where threads run at their spawn point, because nothing waits on a thread that has not run yet. The program waits once with a fix already queued and once with an unplugged receiver.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class GpsBox implements Sendable {
+    var fixes: list[string] = [];
+
+    pub modifier func send(fix: string): void {
+        this.fixes.push(fix);
+    }
+
+    pub modifier func tryReceive(): Option[string] {
+        if (this.fixes.length() == 0) {
+            return None;
+        }
+        let f = this.fixes[0];
+        this.fixes = this.fixes.slice(1, this.fixes.length());
+        return Some(f);
+    }
+}
+
+pub func waitForFix(box: GpsBox, maxPolls: int): string {
+    var delayMs = 1;
+    for (pollNo in 1..maxPolls + 1) {
+        match box.tryReceive() {
+            Some(f) => {
+                return i"{$ f $} (poll {$ pollNo $})";
+            },
+            None => {
+                Thread.sleep(delayMs);
+                delayMs = delayMs * 2;
+            },
+        }
+    }
+    throw TimeoutError(i"no GPS fix after {$ maxPolls $} polls");
+}
+
+let plugged = GpsBox();
+let receiver = Thread.spawn(func(): void {
+    plugged.send("52.3702N 4.8952E");
+});
+receiver.join();
+println(waitForFix(plugged, 5));
+let unplugged = GpsBox();
+try {
+    println(waitForFix(unplugged, 4));
+} catch (TimeoutError as e) {
+    println(i"timeout: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 8c8803f5-eff2-51ff-abe3-08b1906d1a69
+@@@LOUP_TOPIC a channel-like Pipe class with send, tryRecv and close
+@@@CHECK run
+@@@INSTRUCTION
+For a game-engine package I'd like a reusable channel-like `EventPipe`: `send`, non-blocking `tryRecv`, `close`, and `isClosed`, usable from any thread, with `tryRecv` distinguishing "empty for now" from "closed and drained". Implement it idiomatically and show it carrying input events.
+@@@EXPLANATION
+The key design point is a three-state receive result: an enum `Recv` with `Got(event)`, `Empty` and `Closed`, which `match` forces callers to handle; a plain `Option` could not tell "try later" from "done". All methods are `modifier`s on a `synchronized class ... implements Sendable`, so state transitions are serialised and the pipe can be captured by threads (§2-1.8.1, §3-2.4.13). A send after close throws. The program pumps three input events through the pipe and drains it to the end.
+@@@CODE
+@mode(host.scripted)
+
+enum Recv {
+    Got(string),
+    Empty,
+    Closed,
+}
+
+synchronized class EventPipe implements Sendable {
+    var buf: list[string] = [];
+    var closed: bool = false;
+
+    pub modifier func send(ev: string): void {
+        if (this.closed) {
+            throw RuntimeError(i"send on closed pipe: {$ ev $}");
+        }
+        this.buf.push(ev);
+    }
+
+    pub modifier func tryRecv(): Recv {
+        if (this.buf.length() > 0) {
+            let ev = this.buf[0];
+            this.buf = this.buf.slice(1, this.buf.length());
+            return Recv.Got(ev);
+        }
+        if (this.closed) {
+            return Recv.Closed;
+        }
+        return Recv.Empty;
+    }
+
+    pub modifier func close(): void {
+        this.closed = true;
+    }
+
+    pub modifier func isClosed(): bool {
+        return this.closed;
+    }
+}
+
+let pipe = EventPipe();
+match pipe.tryRecv() {
+    Recv.Got(ev) => println(ev),
+    Recv.Empty => println("nothing yet"),
+    Recv.Closed => println("closed"),
+}
+
+let input = Thread.spawn(func(): void {
+    pipe.send("key W down");
+    pipe.send("mouse 120,44");
+    pipe.send("key W up");
+    pipe.close();
+});
+input.join();
+var running = true;
+while (running) {
+    match pipe.tryRecv() {
+        Recv.Got(ev) => println(i"game loop: {$ ev $}"),
+        Recv.Empty => println("empty, try next frame"),
+        Recv.Closed => {
+            running = false;
+        },
+    }
+}
+
+println(i"pipe closed: {$ pipe.isClosed() $}");
+@@@END
+
+@@@ROW 90ff7b4f-ed85-5cae-a64e-602c3529e32b
+@@@LOUP_TOPIC a single writer task serialising log output from many tasks
+@@@CHECK run
+@@@INSTRUCTION
+Several async tasks in our order service want to append to the same audit log file, and lines must never interleave or reorder within one task. Show an example where tasks enqueue lines and a single writer task serialises them to the log in one place.
+@@@EXPLANATION
+With one writer, ordering and atomicity of each line follow from the structure: tasks only append complete lines to a queue, and only the writer task turns them into file content. Because every producer here is an async task on one event loop, enqueueing in an `atomic {}` block is enough to make each append indivisible without a lock (§2-1.7); the writer then flushes in batches. The file write uses `io.fs`, and the program reads the log back to show the result. The writer is the only code that knows the file path, which also keeps the log format maintainable.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeText, appendText, readText);
+
+var pendingLines: list[string] = [];
+
+async func logLine(task: string, text: string): Task[void] {
+    atomic {
+        pendingLines.push(i"[{$ task $}] {$ text $}");
+    }
+}
+
+async func placeOrder(id: string): Task[void] {
+    await logLine(id, "validated");
+    await logLine(id, "charged");
+    await logLine(id, "queued for shipping");
+}
+
+async func writerFlush(path: string): Task[int] {
+    var batch: list[string] = [];
+    atomic {
+        batch = pendingLines;
+        pendingLines = [];
+    }
+    for (l in batch) {
+        appendText(path, l + "\n");
+    }
+    return batch.length();
+}
+
+let LOG = "./audit_90ff7b4f.log";
+writeText(LOG, "");
+await placeOrder("ord-1");
+await placeOrder("ord-2");
+println(i"writer flushed {$ await writerFlush(LOG) $} lines");
+print(readText(LOG));
+@@@END
+
+@@@ROW 96223edb-501e-5f0c-896c-acb84b4286a2
+@@@LOUP_TOPIC checksum-validated frames from a UART reader thread
+@@@CHECK run
+@@@LIB_NAME pitchframe
+@@@INSTRUCTION
+Provide a high-level example for a wind turbine's pitch controller: a UART reader thread receives blade-angle frames `angle:checksum`, and only frames whose checksum validates may reach the control loop's mailbox. Corrupt frames should be counted, not forwarded.
+@@@EXPLANATION
+Validation belongs at the producer side of the mailbox: the UART thread parses each frame, recomputes the checksum and sends only valid readings as integers, while corrupt frames bump a counter. The control loop then works with clean typed values and never needs parsing or error handling for line noise. The digit and checksum rules are shared with the turbine's pitch firmware, so they are a `@mode(portable)` library, `pitchframe`, that reads the text with `byteLength()` and `byteAt(i)`, the read-only string operations the portable subset allows (§1-2.4.7); splitting at the colon stays in the hosted reader. The reading mailbox and the counter live in one `synchronized` class (§3-2.4.13), and the reader returns nothing, so all of its output is observable through the mailbox. The program reads five frames, two of which are corrupt.
+@@@LIB
+@mode(portable)
+
+pub func digitValue(text: string): Option[int] {
+    let n = text.byteLength();
+    if (n == 0) {
+        return None;
+    }
+    var value = 0;
+    for (i in 0..n) {
+        let b = text.byteAt(i);
+        if (b < 48 or b > 57) {
+            return None;
+        }
+        value = value * 10 + (b - 48);
+    }
+    return Some(value);
+}
+
+pub func checksum(digits: string): int {
+    var sum = 0;
+    for (i in 0..digits.byteLength()) {
+        sum = sum + (digits.byteAt(i) - 48);
+    }
+    return sum % 16;
+}
+
+pub func frameAngle(angleText: string, sumText: string): Option[int] {
+    match digitValue(angleText) {
+        None => {
+            return None;
+        },
+        Some(angle) => {
+            if (digitValue(sumText) == Some(checksum(angleText))) {
+                return Some(angle);
+            }
+            return None;
+        },
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from pitchframe import (frameAngle);
+
+synchronized class PitchInbox implements Sendable {
+    var angles: list[int] = [];
+    var corrupt: int = 0;
+    pub modifier func send(angle: int): void {
+        this.angles.push(angle);
+    }
+    pub modifier func rejectFrame(): void {
+        this.corrupt = this.corrupt + 1;
+    }
+    pub modifier func readings(): list[int] {
+        return this.angles;
+    }
+    pub modifier func corruptCount(): int {
+        return this.corrupt;
+    }
+}
+
+func readUart(frames: list[string], inbox: PitchInbox): void {
+    for (f in frames) {
+        let parts = f.split(":");
+        var angle: Option[int] = None;
+        if (parts.length() == 2) {
+            angle = frameAngle(parts[0], parts[1]);
+        }
+        match angle {
+            Some(a) => inbox.send(a),
+            None => inbox.rejectFrame(),
+        }
+    }
+}
+
+let inbox = PitchInbox();
+let uart = Thread.spawn(func(): void { readUart(["125:8", "130:4", "13X:4", "128:11", "999"], inbox); });
+uart.join();
+for (a in inbox.readings()) {
+    println(i"control loop: pitch {$ a / 10 $}.{$ a % 10 $} deg");
+}
+println(i"corrupt frames dropped: {$ inbox.corruptCount() $}");
+@@@END
+
+@@@ROW a0d35ad8-8325-5853-95f5-7e9f838b4aa8
+@@@LOUP_TOPIC building serialised messages efficiently with join
+@@@CHECK run
+@@@INSTRUCTION
+A CSV-export package has worker threads that each serialise a chunk of rows into one message for the writer. Their serialisation does `out = out + row + "\n"` per row, which gets slow for big chunks. Demonstrate a faster serialisation and explain why it helps.
+@@@EXPLANATION
+Repeated `a = a + b` on strings builds a new string each time, so a chunk of `n` rows copies roughly `n²/2` characters. Collecting the formatted rows in a list and calling `join("\n")` once builds the result in a single pass. Each worker then sends one finished chunk string to the writer's mailbox, so the writer does no formatting and messages stay few and large (one per chunk, §3-2.4.13 for the mailbox). The program compares the work done by both serialisers on the same chunk by counting copied characters, and then exports two chunks the fast way.
+@@@CODE
+@mode(host.scripted)
+
+func formatRow(id: int): string {
+    return i"{$ id $},sku-{$ id * 7 $},{$ id % 5 $}";
+}
+
+func slowChunk(ids: list[int]): (int, int) {
+    var out = "";
+    var copied = 0;
+    for (id in ids) {
+        out = out + formatRow(id) + "\n";
+        copied = copied + out.length();
+    }
+    return (out.length(), copied);
+}
+
+func fastChunk(ids: list[int]): string {
+    return ids.map(func(id: int) => formatRow(id)).join("\n") + "\n";
+}
+
+synchronized class ChunkWriter implements Sendable {
+    var chunks: list[string] = [];
+
+    pub modifier func send(c: string): void {
+        this.chunks.push(c);
+    }
+
+    pub modifier func file(): string {
+        return this.chunks.join("");
+    }
+}
+
+var big: list[int] = [];
+for (i in 0..200) {
+    big.push(i);
+}
+
+let (slowLength, slowCopied) = slowChunk(big);
+let fast = fastChunk(big);
+println(i"slow: {$ slowLength $} chars, ~{$ slowCopied $} chars copied");
+println(i"fast: {$ fast.length() $} chars, built once");
+let writer = ChunkWriter();
+let w1 = Thread.spawn(func(): void {
+    writer.send(fastChunk([1, 2]));
+});
+let w2 = Thread.spawn(func(): void {
+    writer.send(fastChunk([3]));
+});
+w1.join();
+w2.join();
+print(writer.file());
+@@@END
+
+@@@ROW a66ad448-285f-53bb-aeff-c9947b375904
+@@@LOUP_TOPIC validated message construction before sending
+@@@CHECK run
+@@@INSTRUCTION
+In a payments package, every `Transfer` message placed on the settlement queue must have a positive amount in a supported currency. Show a safe way to make invalid transfers impossible to enqueue, rather than validating them later in the consumer.
+@@@EXPLANATION
+Route construction through a factory function that returns `Option[Transfer]`: it returns `Some` only for valid input, so callers must handle the `None` case before they have anything to send. The queue's `send` accepts only `Transfer` values, so the consumer can rely on every message being valid and needs no defensive checks. The struct's fields are immutable, so a valid transfer cannot be altered into an invalid one after the check. The queue is a `synchronized` `Sendable` class so producer threads can share it (§2-1.8.1, §3-2.4.13). The program tries four transfers, two of which never reach the queue.
+@@@CODE
+@mode(host.scripted)
+
+let CURRENCIES = ["EUR", "USD", "GBP"];
+
+struct Transfer {
+    src: string;
+    dst: string;
+    cents: int;
+    currency: string;
+}
+
+func makeTransfer(src: string, dst: string, cents: int, currency: string): Option[Transfer] {
+    if (cents <= 0 or not CURRENCIES.contains(currency) or src == dst) {
+        return None;
+    }
+    return Some(Transfer(src = src, dst = dst, cents = cents, currency = currency));
+}
+
+synchronized class SettlementQueue implements Sendable {
+    var items: list[Transfer] = [];
+    pub modifier func send(t: Transfer): void {
+        this.items.push(t);
+    }
+    pub modifier func all(): list[Transfer] {
+        return this.items;
+    }
+}
+
+let q = SettlementQueue();
+let requests = [
+    ("NL01", "DE02", 2500, "EUR"),
+    ("NL01", "US09", -5, "USD"),
+    ("FR03", "FR03", 100, "EUR"),
+    ("GB07", "IE04", 999, "GBP")
+];
+let teller = Thread.spawn(func(): void {
+    for ((src, dst, cents, currency) in requests) {
+        match makeTransfer(src, dst, cents, currency) {
+            Some(t) => q.send(t),
+            None => println(i"refused before queueing: {$ cents $} {$ currency $} {$ src $} -> {$ dst $}"),
+        }
+    }
+});
+teller.join();
+for (t in q.all()) {
+    println(i"settle {$ t.cents $} {$ t.currency $} {$ t.src $} -> {$ t.dst $}");
+}
+@@@END
+
+@@@ROW a955f791-6261-56cb-ae71-da367032c9d8
+@@@LOUP_TOPIC verbose debug-trace mailbox in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+A `syncdir` CLI copies files on worker threads. Show a concise way for the threads to emit debug traces that the CLI prints only with `--verbose`, without the threads checking the flag or printing themselves.
+@@@EXPLANATION
+Threads send trace lines to a `synchronized` debug mailbox unconditionally (§3-2.4.13); the CLI decides afterwards whether to print them. That keeps workers ignorant of presentation options and keeps output from different threads from interleaving mid-line, since only the main thread prints. Each trace carries the worker name so the output is useful when debugging. The program runs the same copy twice, once quiet and once with `--verbose`.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Trace implements Sendable {
+    var lines: list[string] = [];
+
+    pub modifier func send(l: string): void {
+        this.lines.push(l);
+    }
+
+    pub modifier func all(): list[string] {
+        return this.lines;
+    }
+}
+
+func syncdir(files: list[string], args: list[string]): void {
+    let trace = Trace();
+    var hs: list[ThreadHandle[int]] = [];
+    var w = 0;
+    for (f in files) {
+        let name = i"worker-{$ w $}";
+        hs.push(Thread.spawnWith(func(): int {
+            trace.send(i"{$ name $}: stat {$ f $}");
+            trace.send(i"{$ name $}: copy {$ f $} ({$ f.length() * 100 $} B)");
+            return f.length() * 100;
+        }));
+        w = w + 1;
+    }
+    var bytes = 0;
+    for (h in hs) {
+        bytes = bytes + h.join();
+    }
+    if (args.contains("--verbose")) {
+        for (l in trace.all()) {
+            println(i"  debug {$ l $}");
+        }
+    }
+    println(i"synced {$ files.length() $} files, {$ bytes $} bytes");
+}
+
+syncdir(["notes.txt", "photo.jpg"], []);
+syncdir(["notes.txt", "photo.jpg"], ["--verbose"]);
+@@@END
+
+@@@ROW a9892160-a1bb-57bf-86e6-135b0412f15a
+@@@LOUP_TOPIC closing a mailbox when the last producer finishes
+@@@CHECK run
+@@@INSTRUCTION
+For a sitemap crawler, several section threads produce URLs into one mailbox, and the mailbox must close automatically when the last producer finishes (the equivalent of "all senders dropped"). Demonstrate a maintainable way to manage that producer lifecycle.
+@@@EXPLANATION
+Count live producers explicitly: the mailbox tracks how many producers have registered, each producer calls `done()` when it finishes, and the call that brings the count to zero also closes the box. Doing the decrement and the close inside one `modifier` on a `synchronized` class means two producers finishing at once cannot both think they were last, or neither (§3-2.4.13). Registering every producer before starting any of them avoids closing early when the first producer finishes before the second is registered. Wrapping the producer body in `try`/`finally` guarantees `done()` even if crawling a section throws. The program crawls three sections, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class UrlBox implements Sendable {
+    var urls: list[string] = [];
+    var producers: int = 0;
+    var closed: bool = false;
+
+    pub modifier func register(): void {
+        this.producers = this.producers + 1;
+    }
+
+    pub modifier func send(u: string): void {
+        this.urls.push(u);
+    }
+
+    pub modifier func done(): void {
+        this.producers = this.producers - 1;
+        if (this.producers == 0) {
+            this.closed = true;
+        }
+    }
+
+    pub modifier func state(): string {
+        return i"{$ this.urls.length() $} urls, live producers {$ this.producers $}, closed {$ this.closed $}";
+    }
+}
+
+func crawl(section: string, box: UrlBox): void {
+    try {
+        if (section == "/broken") {
+            throw RuntimeError("sitemap section unreachable");
+        }
+        for (i in 1..3) {
+            box.send(i"{$ section $}/page-{$ i $}");
+        }
+    } finally {
+        box.done();
+    }
+}
+
+let box = UrlBox();
+let sections = ["/blog", "/broken", "/docs"];
+for (s in sections) {
+    box.register();
+}
+
+var threads: list[Thread] = [];
+for (s in sections) {
+    threads.push(Thread.spawn(func(): void {
+        crawl(s, box);
+    }));
+}
+
+for (t in threads) {
+    try {
+        t.join();
+    } catch (RuntimeError as e) {
+        println(i"producer failed: {$ e.message $}");
+    }
+}
+
+println(i"final: {$ box.state() $}");
+@@@END
+
+@@@ROW bf25052e-24c3-5b87-88e0-6900d330b96d
+@@@LOUP_TOPIC from a lossy single-value Mutex[int] to a fault-code queue
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a motor controller, I found fault codes passed from the monitor thread to the supervisor through one `Mutex[int]` that the monitor overwrites. Two faults in quick succession lose the first one. Refactor it at a low level so every fault code is delivered, and show the before and after.
+@@@EXPLANATION
+A single `Mutex[int]` is a one-slot mailbox with overwrite semantics: the lock makes each write safe, but a second write replaces the first before anyone reads it. That is fine for "latest value" state and wrong for events. The program reports an over-current followed by an over-temperature fault through both designs. The refactor keeps the codes in a `synchronized` queue so each `report` appends and the supervisor drains them in order, which turns the overwrite slot into a real event mailbox (§3-2.4.13).
+@@@CODE
+@mode(host.scripted)
+
+let OVERCURRENT = 0x21;
+let OVERTEMP = 0x34;
+
+# Before: one slot, overwritten.
+let lastFault = Mutex.new(0);
+let monitorOld = Thread.spawn(func(): void {
+    lastFault.withLock(func(g: MutexGuard[int]) => g.set(OVERCURRENT));
+    lastFault.withLock(func(g: MutexGuard[int]) => g.set(OVERTEMP));
+});
+monitorOld.join();
+println(i"before: supervisor sees [{$ lastFault.withLock(func(g: MutexGuard[int]) => g.get()) $}]");
+
+# After: every fault is queued.
+synchronized class FaultQueue implements Sendable {
+    var codes: list[int] = [];
+    pub modifier func report(code: int): void {
+        this.codes.push(code);
+    }
+    pub modifier func drain(): list[int] {
+        let out = this.codes;
+        this.codes = [];
+        return out;
+    }
+}
+
+let faults = FaultQueue();
+let monitor = Thread.spawn(func(): void {
+    faults.report(OVERCURRENT);
+    faults.report(OVERTEMP);
+});
+monitor.join();
+println(i"after:  supervisor sees {$ faults.drain() $}");
+@@@END
+
+@@@ROW c2c9050a-989a-5f32-b1c1-e1822658c224
+@@@LOUP_TOPIC drop-oldest bounded mailbox for recorders
+@@@CHECK run
+@@@INSTRUCTION
+A drone's flight-data recorder must keep only the last 5 events in RAM: when full, the oldest event is discarded, never the newest. Demonstrate a maintainable bounded mailbox with that drop-oldest policy and validate that it really keeps the latest five in order.
+@@@EXPLANATION
+For a recorder the newest data is the most valuable, so the full-buffer policy is "evict the oldest", the opposite of a backpressure queue that rejects new messages. The mailbox appends and, if the length exceeds the capacity, removes the head, both inside one `modifier` so the bound holds after every call (§3-2.4.13). A `dropped` counter makes the eviction observable. The validation step compares the contents after a long run with the expected last five events, throwing `AssertionError` on a mismatch. The program records twelve events from two threads.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class BlackBox implements Sendable {
+    let capacity: int;
+    var events: list[string] = [];
+    var dropped: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func record(e: string): void {
+        this.events.push(e);
+        if (this.events.length() > this.capacity) {
+            this.events = this.events.slice(1, this.events.length());
+            this.dropped = this.dropped + 1;
+        }
+    }
+
+    pub modifier func snapshot(): list[string] {
+        return this.events;
+    }
+
+    pub modifier func droppedCount(): int {
+        return this.dropped;
+    }
+}
+
+let box = BlackBox(5);
+let imu = Thread.spawn(func(): void {
+    for (t in 1..7) {
+        box.record(i"t{$ t $} imu");
+    }
+});
+imu.join();
+let gps = Thread.spawn(func(): void {
+    for (t in 7..13) {
+        box.record(i"t{$ t $} gps");
+    }
+});
+gps.join();
+let kept = box.snapshot();
+let expected = ["t8 gps", "t9 gps", "t10 gps", "t11 gps", "t12 gps"];
+if (kept.join(",") != expected.join(",")) {
+    throw AssertionError(i"recorder kept {$ kept $}");
+}
+
+println(i"kept {$ kept $}, dropped {$ box.droppedCount() $} older events");
+@@@END
+
+@@@ROW c88ad03b-05b0-5716-9d6a-ec31ff6533ed
+@@@LOUP_TOPIC map-reduce over log shards with partial-result messages
+@@@CHECK run
+@@@INSTRUCTION
+Give an example of an extensible map-reduce helper for a log-analytics package: the caller supplies a `mapper` that turns a log line into a key, the helper runs one thread per shard producing partial counts, and a reducer merges the partial dictionaries. Use it to count log levels across three shards.
+@@@EXPLANATION
+The helper takes the mapper as a function value `fn(string): string`, so callers extend it by passing a different function, not by changing the helper. Each shard thread builds a private `dict[string, int]` and returns it through `join()`, which is the message from mapper to reducer (§2-1.8.3); dictionaries of `Sendable` values are themselves `Sendable`, so nothing is shared while mapping (§2-1.8.1). The reducer merges partials on the calling thread, so it needs no lock. The program counts levels, then reuses the helper with a different mapper to count services.
+@@@CODE
+@mode(host.scripted)
+
+func countShard(lines: list[string], mapper: fn(string): string): dict[string, int] {
+    var partial: dict[string, int] = {};
+    for (l in lines) {
+        let k = mapper(l);
+        partial[k] = (partial.get(k) ?? 0) + 1;
+    }
+    return partial;
+}
+
+pub func mapReduce(shards: list[list[string]], mapper: fn(string): string): dict[string, int] {
+    var handles: list[ThreadHandle[dict[string, int]]] = [];
+    for (s in shards) {
+        handles.push(Thread.spawnWith(func(): dict[string, int] { return countShard(s, mapper); }));
+    }
+    var total: dict[string, int] = {};
+    for (h in handles) {
+        let part = h.join();
+        for (k in part.keys()) {
+            total[k] = (total.get(k) ?? 0) + part[k];
+        }
+    }
+    return total;
+}
+
+func levelOf(line: string): string {
+    return line.split(" ")[0];
+}
+
+func serviceOf(line: string): string {
+    return line.split(" ")[1];
+}
+
+let shards = [
+    ["INFO api started", "WARN db slow", "INFO api ok"],
+    ["ERROR db timeout", "INFO web ok"],
+    ["WARN web retry", "ERROR api crash", "INFO db ok"],
+];
+let byLevel = mapReduce(shards, levelOf);
+for (k in byLevel.keys()) {
+    println(i"{$ k $}: {$ byLevel[k] $}");
+}
+let byService = mapReduce(shards, serviceOf);
+for (k in byService.keys()) {
+    println(i"service {$ k $}: {$ byService[k] $}");
+}
+@@@END
+
+@@@ROW cad6d75e-da34-58ba-89e8-c5bb21d726e6
+@@@LOUP_TOPIC sharing one immutable dataset by ARC reference across threads
+@@@CHECK run
+@@@INSTRUCTION
+For a star-catalogue tool, each analysis thread needs read access to the whole catalogue but works on a different magnitude band. Instead of putting a copy of the catalogue into every thread's message, demonstrate a memory-efficient design where threads share one immutable catalogue object and only receive their band boundaries.
+@@@EXPLANATION
+Wrap the dataset in a class with only `let` fields and declare it `Sendable`; it is then immutable and may be captured by any number of threads (§2-1.8.1). Class instances are passed by ARC reference (§3-2.4), so every thread sees the same single catalogue rather than a copy; the per-thread "message" shrinks to two integers (the band). Each thread returns its count through `join()`. Mutable shared data would need a lock; immutable shared data needs nothing. The program counts stars in three magnitude bands.
+@@@CODE
+@mode(host.scripted)
+
+class StarCatalogue implements Sendable {
+    pub let names: list[string];
+    pub let magnitudesX10: list[int];
+
+    new(names: list[string], mags: list[int]) {
+        this.names = names;
+        this.magnitudesX10 = mags;
+    }
+
+    pub func inBand(lo: int, hi: int): list[string] {
+        var out: list[string] = [];
+        for (i in 0..this.names.length()) {
+            let m = this.magnitudesX10[i];
+            if (m >= lo and m < hi) {
+                out.push(this.names[i]);
+            }
+        }
+        return out;
+    }
+}
+
+let catalogue = StarCatalogue(
+    ["Sirius", "Vega", "Polaris", "Rigel", "Mizar", "Alcor", "Deneb"],
+    [-14, 0, 20, 1, 22, 40, 12],
+);
+
+let bands = [(-20, 10), (10, 30), (30, 60)];
+var handles: list[ThreadHandle[list[string]]] = [];
+for ((lo, hi) in bands) {
+    handles.push(Thread.spawnWith(func(): list[string] { return catalogue.inBand(lo, hi); }));
+}
+var i = 0;
+for (h in handles) {
+    let (lo, hi) = bands[i];
+    println(i"magnitude {$ lo $}..{$ hi $} (x10): {$ h.join() $}");
+    i = i + 1;
+}
+@@@END

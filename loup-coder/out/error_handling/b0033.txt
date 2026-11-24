@@ -1,0 +1,1440 @@
+@@@ROW c5c87134-c17a-5ff8-8056-e0b6c3c8c234
+@@@LOUP_TOPIC Result[T, E] as a value-level failure channel
+@@@CHECK run
+@@@INSTRUCTION
+How does returning `Result` instead of throwing keep a binary packet encoder cheap? I'm serializing sensor frames into byte lists for a systems daemon, and an oversized frame must be rejected without unwinding or building a stack trace.
+@@@EXPLANATION
+`Result[T, E]` is an ordinary enum value: `Ok(bytes)` or `Err(reason)`. Returning it is a normal function return, so a rejected frame costs one small value and no stack unwinding, whereas a thrown exception object also captures its `stackTrace` when it is constructed (§1-18.1). The encoder below returns `Result[list[int], EncodeError]` where the error is a payload enum holding only integers, so even the failure path formats no text. The caller decides what to do with each frame through `match`, and the success path never pays for the failure path.
+@@@CODE
+@mode(host.scripted)
+
+enum EncodeError {
+    TooLong(len: int, max: int),
+    ValueOutOfByte(index: int, value: int),
+}
+
+const MAX_PAYLOAD = 6;
+
+## Length-prefixed frame: [len, b0, b1, ...].
+func encodeFrame(values: list[int]): Result[list[int], EncodeError] {
+    if (values.length() > MAX_PAYLOAD) {
+        return Err(EncodeError.TooLong(len = values.length(), max = MAX_PAYLOAD));
+    }
+    var out = [values.length()];
+    for (i in 0..values.length()) {
+        let v = values[i];
+        if (v < 0 or v > 255) {
+            return Err(EncodeError.ValueOutOfByte(index = i, value = v));
+        }
+        out.push(v);
+    }
+    return Ok(out);
+}
+
+let frames = [[1, 2, 3], [9, 300], [1, 1, 1, 1, 1, 1, 1, 1]];
+for (f in frames) {
+    match encodeFrame(f) {
+        Ok(bytes) => println(i"wire {$ bytes $}"),
+        Err(TooLong(n, m)) => println(i"dropped: {$ n $} values, limit {$ m $}"),
+        Err(ValueOutOfByte(i, v)) => println(i"dropped: value {$ v $} at {$ i $} does not fit a byte"),
+    }
+}
+@@@END
+@@@ROW d8baf8fe-6d08-5e14-b04f-3e0a44c79387
+@@@LOUP_TOPIC Result returned from async tasks
+@@@CHECK run
+@@@INSTRUCTION
+In an async invoice-sync job, explain why having each `async func` return `Task[Result[...]]` (wrapping lower-level failures with `map_err`) keeps the code maintainable compared with letting exceptions fly out of every await.
+@@@EXPLANATION
+An `async func` can return any type, including a `Result`, so `await` hands the caller a value it must look at rather than a hidden exception path. Wrapping each lower-level error with `map_err` at the layer boundary keeps every function's signature honest about how it fails: the sync job sees `SyncError` and never the raw HTTP status type. When a new failure is added, the type checker points at every `match` that needs updating, which is what keeps it maintainable. The program awaits three invoice uploads, one of which fails at the transport layer and arrives wrapped with the invoice number.
+@@@CODE
+@mode(host.scripted)
+
+struct HttpStatus {
+    code: int;
+}
+
+struct SyncError {
+    invoice: string;
+    detail: string;
+}
+
+async func post(path: string): Task[Result[int, HttpStatus]] {
+    if (path.contains("INV-7")) {
+        return Err(HttpStatus(code = 502));
+    }
+    return Ok(201);
+}
+
+async func syncInvoice(id: string): Task[Result[int, SyncError]] {
+    let raw = await post(i"/ledger/{$ id $}");
+    return raw.map_err(func(s: HttpStatus): SyncError {
+        return SyncError(invoice = id, detail = i"ledger answered {$ s.code $}");
+    });
+}
+
+for (id in ["INV-5", "INV-7", "INV-9"]) {
+    match await syncInvoice(id) {
+        Ok(code) => println(i"{$ id $} synced ({$ code $})"),
+        Err(e) => println(i"{$ e.invoice $} not synced: {$ e.detail $}"),
+    }
+}
+@@@END
+@@@ROW fd09c1ae-7184-5614-8411-2c6757969b37
+@@@LOUP_TOPIC Result for per-request parsing failures
+@@@CHECK run
+@@@INSTRUCTION
+Our HTTP front end parses tens of thousands of request lines per second. Explain how parsing the request line into a `Result` (rather than throwing on garbage) helps a server handle malformed traffic at a low level, and demonstrate it on a handful of raw request lines.
+@@@EXPLANATION
+Malformed traffic is normal for a public server, so it belongs in the return type rather than in the exception path. `parseRequestLine` returns `Result[Request, int]` where the error is the HTTP status to answer with; the hot loop does one `match` per line and writes either a dispatch or an error response, with no try/catch frame and no stack trace captured per bad request. Keeping exceptions for real faults (a bug, a lost socket) means a flood of junk cannot turn into a flood of expensive exception objects. The program classifies five raw lines.
+@@@CODE
+@mode(host.scripted)
+
+struct Request {
+    method: string;
+    path: string;
+}
+
+func parseRequestLine(line: string): Result[Request, int] {
+    let parts = line.split(" ");
+    if (parts.length() != 3) {
+        return Err(400);
+    }
+    if (not parts[2].startsWith("HTTP/1.")) {
+        return Err(505);
+    }
+    let m = parts[0];
+    if (m != "GET" and m != "POST" and m != "PUT") {
+        return Err(405);
+    }
+    if (not parts[1].startsWith("/")) {
+        return Err(400);
+    }
+    return Ok(Request(method = m, path = parts[1]));
+}
+
+let raw = ["GET /health HTTP/1.1", "BREW /pot HTTP/1.1", "GET /x HTTP/2.0", "garbage", "POST /orders HTTP/1.0"];
+for (line in raw) {
+    match parseRequestLine(line) {
+        Ok(r) => println(i"dispatch {$ r.method $} {$ r.path $}"),
+        Err(status) => println(i"respond {$ status $} to '{$ line $}'"),
+    }
+}
+@@@END
+@@@ROW 08ebe25b-64f2-5942-8a18-65a0c73cb235
+@@@LOUP_TOPIC validation chains returning Result
+@@@CHECK run
+@@@INSTRUCTION
+How do I validate the headers of an incoming upload request (Content-Length present, numeric, under 10 MB; Content-Type allowed) as a chain of small Loup functions that each return a Result, stopping at the first failure?
+@@@EXPLANATION
+Write each check as its own function returning `Result[T, string]`, then combine them in a function that also returns a `Result` and uses `?` after each call (§1-5.7): the first `Err` ends the chain and becomes the function's return value. `parseInt` from `system.text` already returns `Result[int, string]`, so it slots straight into the chain. Header lookup uses `dict.get`, which gives an `Option`; convert it to a `Result` with a `match` rather than applying `?` to the `Option`. The program validates four header sets.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+const MAX_BYTES = 10485760;
+
+func header(h: dict[string, string], name: string): Result[string, string] {
+    return match h.get(name) {
+        Some(v) => Ok(v),
+        None => Err(i"missing header {$ name $}"),
+    };
+}
+
+func checkLength(text: string): Result[int, string] {
+    let n = parseInt(text)?;
+    if (n > MAX_BYTES) {
+        return Err(i"body of {$ n $} bytes exceeds limit");
+    }
+    return Ok(n);
+}
+
+func checkType(t: string): Result[string, string] {
+    if (t == "image/png" or t == "application/pdf") {
+        return Ok(t);
+    }
+    return Err(i"content type {$ t $} not accepted");
+}
+
+func validateUpload(h: dict[string, string]): Result[int, string] {
+    let len = checkLength(header(h, "Content-Length")?)?;
+    checkType(header(h, "Content-Type")?)?;
+    return Ok(len);
+}
+
+let uploads = [
+    {"Content-Length": "2048", "Content-Type": "image/png"},
+    {"Content-Type": "image/png"},
+    {"Content-Length": "99999999", "Content-Type": "application/pdf"},
+    {"Content-Length": "512", "Content-Type": "text/html"},
+];
+for (h in uploads) {
+    println(repr(validateUpload(h)));
+}
+@@@END
+@@@ROW 1349e823-2771-5d7e-b20b-4bdc1dc34961
+@@@LOUP_TOPIC Result values returned from worker threads
+@@@CHECK run
+@@@INSTRUCTION
+I fan a genome-annotation job out over threads, one chromosome each. How do I collect each thread's `Result` so that one bad chromosome file doesn't stop the others, and the main thread ends up with both the successful counts and a list of failures?
+@@@EXPLANATION
+Have every thread return `Result[int, string]` from its closure, start them all with `Thread.spawnWith`, and only then `join()` each handle. Because failures travel as values, a failing chromosome does not throw out of `join()` and the loop keeps collecting; `Result` and `string` are `Sendable`, so they cross the thread boundary without sharing any object. Partitioning the results into totals and failures happens on the main thread after every join, which scales to any number of workers without locks. The program annotates four chromosomes, one with a truncated record.
+@@@CODE
+@mode(host.scripted)
+
+func annotate(name: string, records: list[string]): Result[int, string] {
+    var genes = 0;
+    for (r in records) {
+        if (r.length() < 3) {
+            return Err(i"{$ name $}: truncated record '{$ r $}'");
+        }
+        if (r.startsWith("ATG")) {
+            genes = genes + 1;
+        }
+    }
+    return Ok(genes);
+}
+
+let chromosomes = [
+    ("chr1", ["ATGCC", "TTAGC", "ATGAA"]),
+    ("chr2", ["ATGTT"]),
+    ("chr3", ["ATGGG", "AT"]),
+    ("chrX", ["CCATG", "ATGCA"]),
+];
+
+var handles: list[ThreadHandle[Result[int, string]]] = [];
+for (c in chromosomes) {
+    let (name, records) = c;
+    handles.push(Thread.spawnWith(func() => annotate(name, records)));
+}
+
+var total = 0;
+var failures: list[string] = [];
+for (h in handles) {
+    match h.join() {
+        Ok(n) => { total = total + n; },
+        Err(e) => failures.push(e),
+    }
+}
+println(i"genes found: {$ total $}");
+println(i"failed: {$ failures $}");
+@@@END
+@@@ROW 2d5b13d3-30f5-5f14-be93-6394e941c133
+@@@LOUP_TOPIC refactoring exceptions into Result for expected failures
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this production coupon lookup, which throws on the very common "expired" case, so that expected outcomes come back as a Result and only real faults throw:
+
+```
+func applyCoupon(code: string, total: int): int {
+    let c = coupons[code];
+    if (c.expired) { throw ValueError("expired"); }
+    return total - c.off;
+}
+```
+@@@EXPLANATION
+The original mixes two kinds of failure: a missing code raises `KeyError` from the subscript and an expired one raises `ValueError`, and both build exception objects with stack traces on a path customers hit all the time. The refactor uses `coupons.get(code)` (an `Option`) and returns `Result[int, CouponError]`, so "unknown" and "expired" are plain values the checkout page renders. A genuinely broken coupon (a discount larger than the order) is a data bug, so it still throws. Callers switch from `try`/`catch` to an exhaustive `match`.
+@@@CODE
+@mode(host.scripted)
+
+struct Coupon {
+    off: int;
+    expired: bool;
+}
+
+enum CouponError {
+    Unknown(code: string),
+    Expired(code: string),
+}
+
+let coupons = {
+    "SPRING": Coupon(off = 500, expired = false),
+    "XMAS": Coupon(off = 1000, expired = true),
+    "BROKEN": Coupon(off = 99999, expired = false)
+};
+
+func applyCoupon(code: string, total: int): Result[int, CouponError] {
+    let c = match coupons.get(code) {
+        Some(found) => found,
+        None => { return Err(CouponError.Unknown(code = code)); },
+    };
+    if (c.expired) {
+        return Err(CouponError.Expired(code = code));
+    }
+    if (c.off > total) {
+        throw RuntimeError(i"coupon {$ code $} discounts more than the order total");
+    }
+    return Ok(total - c.off);
+}
+
+for (code in ["SPRING", "XMAS", "NOPE", "BROKEN"]) {
+    try {
+        match applyCoupon(code, 4200) {
+            Ok(t) => println(i"{$ code $}: pay {$ t $}"),
+            Err(Unknown(c)) => println(i"{$ c $}: no such coupon"),
+            Err(Expired(c)) => println(i"{$ c $}: coupon has expired"),
+        }
+    } catch (RuntimeError as e) {
+        println(i"alert ops: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 4099be92-0411-5697-ba55-6cbac7713fb8
+@@@LOUP_TOPIC designing Result-returning APIs with typed errors
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a small block-device allocator API for a userland filesystem tool. How should `allocate(blocks)` and `free(start)` report failure so a caller can't accidentally use a block index that wasn't actually allocated?
+@@@EXPLANATION
+Make the index reachable only through the success case: `allocate` returns `Result[int, AllocError]`, so the caller gets an `int` only by matching `Ok` (or by an explicit `unwrap`, which fails loudly). There is no sentinel like `-1` that could be mistaken for a block number. `free` returns `Result[int, AllocError]` too, rejecting a double free or an unknown start instead of corrupting the map. The allocator keeps its state in a class whose mutating methods are `modifier` and are called inside `safe { }` (§3-2.4.11), so mutation is visible at the call site as well.
+@@@CODE
+@mode(host.scripted)
+
+enum AllocError {
+    NoSpace(requested: int, available: int),
+    NotAllocated(start: int),
+}
+
+class BlockMap {
+    var used: dict[int, int] = {};
+    var next: int = 0;
+    pub let capacity: int;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func allocate(blocks: int): Result[int, AllocError] {
+        let available = this.capacity - this.next;
+        if (blocks > available) {
+            return Err(AllocError.NoSpace(requested = blocks, available = available));
+        }
+        let start = this.next;
+        this.used[start] = blocks;
+        this.next = this.next + blocks;
+        return Ok(start);
+    }
+
+    pub modifier func free(start: int): Result[int, AllocError] {
+        match this.used.get(start) {
+            None => return Err(AllocError.NotAllocated(start = start)),
+            Some(n) => {
+                this.used.remove(start);
+                return Ok(n);
+            },
+        }
+    }
+}
+
+let map = BlockMap(16);
+safe {
+    println(repr(map.allocate(10)));
+    println(repr(map.allocate(8)));
+    println(repr(map.free(0)));
+    println(repr(map.free(0)));
+}
+@@@END
+@@@ROW 4b05a9cd-0406-568a-bee5-2524757e3f48
+@@@LOUP_TOPIC aggregating Result values from parallel work
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a PR that parallelizes thumbnail-size checks with spawnBlocking, I see each worker's error is printed and dropped inside the closure. How should the work be parallelized so every failure reaches the caller as a Result instead?
+@@@EXPLANATION
+Side effects inside a worker closure are easy to lose and impossible to test. A more robust shape is for the closure to compute and return a `Result` and nothing else, so `await spawnBlocking(...)` hands the value back to the caller, which owns reporting. The caller can then decide policy in one place: here it collects every error and fails the batch if any exist, rather than letting a worker silently decide. Only `Sendable` values (ints, strings, lists, structs) are captured, as `spawnBlocking` requires (§2-1.9.3). Every check is started before any is awaited, so the checks can run side by side on the blocking pool.
+@@@CODE
+@mode(host.scripted)
+
+func checkSize(name: string, width: int, height: int): Result[string, string] {
+    if (width <= 0 or height <= 0) {
+        return Err(i"{$ name $}: invalid dimensions {$ width $}x{$ height $}");
+    }
+    if (width * height > 4000000) {
+        return Err(i"{$ name $}: {$ width * height $} pixels exceeds 4MP");
+    }
+    return Ok(i"{$ name $} -> {$ width / 8 $}x{$ height / 8 $}");
+}
+
+let images = [("cat.jpg", 1600, 1200), ("pano.jpg", 9000, 2000), ("blank.png", 0, 400)];
+
+var tasks: list[Task[Result[string, string]]] = [];
+for (img in images) {
+    let (name, w, h) = img;
+    tasks.push(spawnBlocking(func() => checkSize(name, w, h)));
+}
+
+var ok: list[string] = [];
+var errors: list[string] = [];
+for (t in tasks) {
+    match await t {
+        Ok(t) => ok.push(t),
+        Err(e) => errors.push(e),
+    }
+}
+
+println(i"thumbnails: {$ ok $}");
+if (errors.length() > 0) {
+    println(i"batch rejected with {$ errors.length() $} errors:");
+    for (e in errors) {
+        println(i"  {$ e $}");
+    }
+}
+@@@END
+@@@ROW 5149a1ee-61cf-54af-8535-cc22d1e5ecd5
+@@@LOUP_TOPIC Result combinators map and and_then
+@@@CHECK run
+@@@INSTRUCTION
+How can I tidy up a production pricing function that has four nested `match` blocks on Result values? Show the same logic using `map`, `and_then` and `unwrap_or` so the happy path reads top to bottom.
+@@@EXPLANATION
+`Result` has combinators: `map` transforms the `Ok` value and passes an `Err` through untouched, `and_then` chains another fallible step, `map_err` rewrites the error, and `unwrap_or` supplies a fallback at the very end. Each step runs only if the previous one succeeded, which is exactly what the nested matches did by hand. The program prices four SKUs through one pipeline expression.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let catalog = {"A-1": "1999", "B-2": "abc", "C-3": "-5"};
+
+func rawPrice(sku: string): Result[string, string] {
+    return match catalog.get(sku) {
+        Some(p) => Ok(p),
+        None => Err(i"unknown sku {$ sku $}"),
+    };
+}
+
+func positive(cents: int): Result[int, string] {
+    if (cents <= 0) {
+        return Err(i"non-positive price {$ cents $}");
+    }
+    return Ok(cents);
+}
+
+func priceWithTax(sku: string): Result[int, string] {
+    return rawPrice(sku)
+        .and_then(func(text: string): Result[int, string] { return parseInt(text); })
+        .and_then(func(c: int): Result[int, string] { return positive(c); })
+        .map(func(c: int): int { return c * 120 / 100; });
+}
+
+for (sku in ["A-1", "B-2", "C-3", "Z-9"]) {
+    let r = priceWithTax(sku);
+    println(i"{$ sku $}: {$ repr(r) $} -> shown as {$ r.unwrap_or(0) $}");
+}
+@@@END
+@@@ROW 5bb6bfb5-c9f5-50b2-992e-f6b837bc4b48
+@@@LOUP_TOPIC streaming Result handling without intermediate collections
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-capped log shipper, I currently parse every line into a `list[Result[int, string]]` and then loop again to sum the good ones. How do I restructure this so no intermediate list of Results is built at all?
+@@@EXPLANATION
+Consume each `Result` as soon as it is produced. Inside one loop, `match` the parse result and either fold the value into the running total or count the error; the only state kept is two integers and the first error message for reporting. The two-pass version holds one `Result` per line in memory at once, which is the part that grows with input. The program processes the same lines both ways only to show the outputs agree, then reports the stream totals.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func latencyOf(line: string): Result[int, string] {
+    let parts = line.split(" ms=");
+    if (parts.length() != 2) {
+        return Err(i"no latency field in '{$ line $}'");
+    }
+    return parseInt(parts[1]);
+}
+
+let lines = ["GET / ms=12", "GET /a ms=40", "bad line", "POST /b ms=x9", "GET /c ms=8"];
+
+# Single pass: nothing per line survives the iteration.
+var sum = 0;
+var bad = 0;
+var firstError: Option[string] = None;
+for (line in lines) {
+    match latencyOf(line) {
+        Ok(ms) => { sum = sum + ms; },
+        Err(e) => {
+            bad = bad + 1;
+            if (firstError.is_none()) {
+                firstError = Some(e);
+            }
+        },
+    }
+}
+println(i"sum={$ sum $} bad={$ bad $} first error: {$ firstError.unwrap_or("none") $}");
+
+# Two-pass version for comparison: builds a list of every Result first.
+let all = lines.map(func(l: string): Result[int, string] { return latencyOf(l); });
+var sum2 = 0;
+for (r in all) {
+    sum2 = sum2 + r.unwrap_or(0);
+}
+println(i"two-pass sum={$ sum2 $} after holding {$ all.length() $} results");
+@@@END
+@@@ROW 704fa7df-0e38-5861-ad24-4513d98e4ade
+@@@LOUP_TOPIC debugging Result errors with context fields
+@@@CHECK run
+@@@INSTRUCTION
+A production batch importer only logs `Err("invalid integer: ")` and we can't find the offending record. How do I debug this by enriching the Result's error with the record number and field name, without adding cost to records that parse fine?
+@@@EXPLANATION
+The low-level error from `parseInt` knows only the text it saw. Add context at the layer that knows where the text came from, using `map_err`: it runs only on the `Err` path, so successful records pay nothing extra. A small `FieldError` struct holds the record index, field name and the original message, which makes the log line actionable. The fix here was an empty `qty` field, which `parseInt` reports as `invalid integer: ` with nothing after the colon.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct FieldError {
+    record: int;
+    field: string;
+    cause: string;
+}
+
+func parseField(record: int, field: string, text: string): Result[int, FieldError] {
+    return parseInt(text).map_err(func(e: string): FieldError {
+        return FieldError(record = record, field = field, cause = e);
+    });
+}
+
+func importRecord(n: int, csv: string): Result[int, FieldError] {
+    let cols = csv.split(",");
+    let qty = parseField(n, "qty", cols[1])?;
+    let price = parseField(n, "price", cols[2])?;
+    return Ok(qty * price);
+}
+
+let records = ["bolt,10,25", "nut,,12", "washer,4,3"];
+for (k in 0..records.length()) {
+    let n = k + 1;
+    match importRecord(n, records[k]) {
+        Ok(v) => println(i"record {$ n $}: value {$ v $}"),
+        Err(e) => println(i"record {$ e.record $} field '{$ e.field $}': {$ e.cause $}"),
+    }
+}
+@@@END
+@@@ROW 78902a4b-9f63-5029-ab94-2da656ad4070
+@@@LOUP_TOPIC managing Result state across retries
+@@@CHECK run
+@@@INSTRUCTION
+Write a retry helper for a production feature-flag client: it takes a fetch closure returning Result[string, string], retries up to three times, and returns the last Err if every attempt fails. Each attempt's error should be kept for the final report.
+@@@EXPLANATION
+A retry loop manages `Result` values as plain data: call the closure, return immediately on `Ok`, otherwise remember the `Err` and try again. Because the closure type is `fn(): Result[string, string]`, the helper works for any fallible fetch without knowing what it does. Collecting the error strings costs nothing on a first-try success, and the final `Err` carries the full history so the operator sees every failure, not just the last one. The program simulates a flaky endpoint that succeeds on the third call and one that never recovers.
+@@@CODE
+@mode(host.scripted)
+
+class FlakyEndpoint {
+    var calls: int = 0;
+    pub let healthyAfter: int;
+
+    new(healthyAfter: int) {
+        this.healthyAfter = healthyAfter;
+    }
+
+    pub modifier func fetch(): Result[string, string] {
+        this.calls = this.calls + 1;
+        if (this.calls < this.healthyAfter) {
+            return Err(i"timeout on call {$ this.calls $}");
+        }
+        return Ok("dark_mode=on");
+    }
+}
+
+func withRetries(attempts: int, fetch: fn(): Result[string, string]): Result[string, string] {
+    var errors: list[string] = [];
+    for (n in 0..attempts) {
+        match fetch() {
+            Ok(v) => return Ok(v),
+            Err(e) => errors.push(e),
+        }
+    }
+    return Err(i"gave up after {$ attempts $} attempts: {$ errors $}");
+}
+
+let flaky = FlakyEndpoint(3);
+let dead = FlakyEndpoint(99);
+safe {
+    println(repr(withRetries(3, func(): Result[string, string] { return flaky.fetch(); })));
+    println(repr(withRetries(3, func(): Result[string, string] { return dead.fetch(); })));
+}
+@@@END
+@@@ROW 85f23220-379e-5adb-99a6-84e18978ce9d
+@@@LOUP_TOPIC inspecting Result values with repr and is_ok/is_err
+@@@CHECK run
+@@@INSTRUCTION
+What's the idiomatic way to dump Result values while chasing a bug in a production tax calculator? I keep printing them with string interpolation: an `Ok` shows only its payload, so `Ok("0")` and `Ok(0)` look identical, and an `Err` blows up the print.
+@@@EXPLANATION
+Interpolating a `Result` is the wrong tool for debugging: `i"{$ r $}"` renders an `Ok` as its bare payload, and rendering an `Err` raises a `RenderError` ("rendered an `Err` value") so an error can never be printed by accident as if it were data (§1-16.4). `repr(value)` prints the value in its source-like form instead, so strings keep their quotes and the variant is visible: `Ok("0")` versus `Ok(0)`, `Err("...")`. `is_ok()` and `is_err()` give booleans for quick assertions or counters, and `unwrap_err()` pulls the error out once you know it is there. For a log line, print `repr` of the whole `Result` next to its input. The program shows the ambiguity that interpolation hides and the `repr` view that resolves it.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func taxCents(income: string): Result[int, string] {
+    let n = parseInt(income)?;
+    if (n < 0) {
+        return Err("income cannot be negative");
+    }
+    return Ok(n * 22 / 100);
+}
+
+func taxText(income: string): Result[string, string] {
+    return taxCents(income).map(func(c: int): string { return str(c); });
+}
+
+for (input in ["0", "50000", "-3", "fifty"]) {
+    let asInt = taxCents(input);
+    let asText = taxText(input);
+    println(i"input {$ input $}");
+    try {
+        println(i"  interpolated: {$ asInt $} / {$ asText $}");
+    } catch (RenderError as e) {
+        println(i"  interpolated: refused ({$ e.message $})");
+    }
+    println(i"  repr:         {$ repr(asInt) $} / {$ repr(asText) $}");
+    if (asInt.is_err()) {
+        println(i"  error text:   {$ asInt.unwrap_err() $}");
+    }
+}
+@@@END
+@@@ROW baf12451-4021-58fa-bb77-a082fd577609
+@@@LOUP_TOPIC first-error short-circuiting over large inputs
+@@@CHECK run
+@@@INSTRUCTION
+I need to validate a list of up to a million meter readings and stop at the first bad one, returning Result[int, string] with the total. How do I do this so the work and memory stay proportional to what has been read so far, not the size of the input?
+@@@EXPLANATION
+Iterate once and `return Err(...)` from inside the loop the moment a reading fails; the function never looks at the rest of the list and never allocates a per-item result. On success the only state is a running total. This scales because a bad file costs only as much as its prefix, and the error message carries the index so the operator can find it. The program builds a 5,000-element list with one bad reading near the start and shows how many readings were inspected.
+@@@CODE
+@mode(host.scripted)
+
+func totalReadings(readings: list[int]): Result[int, string] {
+    var total = 0;
+    for (index in 0..readings.length()) {
+        let kwh = readings[index];
+        if (kwh < 0) {
+            return Err(
+                i"reading {$ index $} is negative ({$ kwh $}); inspected {$ index + 1 $} of {$ readings.length() $}"
+            );
+        }
+        total = total + kwh;
+    }
+    return Ok(total);
+}
+
+var good: list[int] = [];
+for (i in 0..5000) {
+    good.push(i % 7);
+}
+println(repr(totalReadings(good)));
+
+var bad = good;
+bad[12] = -40;
+println(repr(totalReadings(bad)));
+@@@END
+@@@ROW bc03d347-71f2-5d60-8c56-355c2bd3d9e2
+@@@LOUP_TOPIC Result errors mapped to CLI exit statuses
+@@@CHECK run
+@@@INSTRUCTION
+My `dotenv-check` CLI returns Result everywhere, but when it fails the user only sees "Err(...)". How do I debug and present failures properly: one function that turns each error variant into a message plus an exit status, kept in one place so it stays maintainable?
+@@@EXPLANATION
+Keep the error as a typed enum all the way to the entry point and convert it exactly once. A `report` function matches every variant to a `(status, message)` pair, so the user gets a readable line and scripts get a meaningful exit code; because the `match` is exhaustive, adding a variant forces you to decide its status. Printing `repr(result)` is useful while debugging but should never be the user-facing output. The program runs the checker on three sample files and shows what each would print and exit with.
+@@@CODE
+@mode(host.scripted)
+
+enum EnvError {
+    MissingKey(key: string),
+    MalformedLine(line: int),
+}
+
+func check(lines: list[string], required: list[string]): Result[int, EnvError] {
+    var keys: list[string] = [];
+    for (k in 0..lines.length()) {
+        let kv = lines[k].split("=");
+        if (kv.length() != 2) {
+            return Err(EnvError.MalformedLine(line = k + 1));
+        }
+        keys.push(kv[0]);
+    }
+    for (k in required) {
+        if (not keys.contains(k)) {
+            return Err(EnvError.MissingKey(key = k));
+        }
+    }
+    return Ok(keys.length());
+}
+
+func report(e: EnvError): (int, string) {
+    return match e {
+        MissingKey(k) => (3, i"required variable {$ k $} is not set"),
+        MalformedLine(n) => (4, i"line {$ n $} is not KEY=VALUE"),
+    };
+}
+
+let files = [["DB_URL=x", "PORT=80"], ["DB_URL=x"], ["DB_URL=x", "oops"]];
+for (f in files) {
+    let result = check(f, ["DB_URL", "PORT"]);
+    println(i"debug: {$ repr(result) $}");
+    match result {
+        Ok(n) => println(i"  ok, {$ n $} variables (exit 0)"),
+        Err(e) => {
+            let (status, msg) = report(e);
+            println(i"  dotenv-check: {$ msg $} (exit {$ status $})");
+        },
+    }
+}
+@@@END
+@@@ROW e5f68fb8-1b47-5b30-8001-036f4e72675f
+@@@LOUP_TOPIC typed Result errors instead of string errors
+@@@CHECK run
+@@@INSTRUCTION
+In code review someone flagged `func withdraw(...): Result[int, string]` in our banking module as unsafe because callers compare error strings. How would you redesign the signature with a proper error enum, and what does the caller code look like afterwards?
+@@@EXPLANATION
+A string error type pushes the contract into prose: a caller checking `if (e == "insufficient funds")` silently breaks when someone rewords the message. An enum error (`WithdrawError`) makes each failure a distinct, typed variant with the data the caller needs, and the compiler checks every `match` for exhaustiveness (§1-9.4). The success type stays `int` (the new balance), so only the error side of the signature changes. The program shows a caller acting on the shortfall amount, which it could never extract reliably from a string.
+@@@CODE
+@mode(host.scripted)
+
+enum WithdrawError {
+    Insufficient(shortBy: int),
+    AccountFrozen,
+    OverDailyLimit(limit: int),
+}
+
+func withdraw(balance: int, amount: int, frozen: bool, withdrawnToday: int): Result[int, WithdrawError] {
+    if (frozen) {
+        return Err(WithdrawError.AccountFrozen);
+    }
+    if (withdrawnToday + amount > 1000) {
+        return Err(WithdrawError.OverDailyLimit(limit = 1000));
+    }
+    if (amount > balance) {
+        return Err(WithdrawError.Insufficient(shortBy = amount - balance));
+    }
+    return Ok(balance - amount);
+}
+
+let cases = [(500, 200, false, 0), (500, 650, false, 0), (500, 50, true, 0), (5000, 400, false, 800)];
+for (c in cases) {
+    let (bal, amt, frozen, today) = c;
+    match withdraw(bal, amt, frozen, today) {
+        Ok(newBal) => println(i"dispensed {$ amt $}, balance {$ newBal $}"),
+        Err(Insufficient(s)) => println(i"offer overdraft of {$ s $}"),
+        Err(AccountFrozen) => println("refer customer to branch"),
+        Err(OverDailyLimit(l)) => println(i"daily limit {$ l $} reached, try tomorrow"),
+    }
+}
+@@@END
+@@@ROW f7694001-be1a-5705-954f-479974985540
+@@@LOUP_TOPIC unit-variant error enums inside Result
+@@@LIB_NAME keypad
+@@@CHECK run
+@@@INSTRUCTION
+On a microcontroller-class device that decodes 4-digit keypad PIN entries, how do I make the error side of `Result` as cheap as possible — no strings, no payloads where they aren't needed?
+@@@EXPLANATION
+Use a unit-only enum for the error: `Result[int, PinError]` where every variant is just a tag (`TooShort; NonDigit; Locked;`). Building such an `Err` formats nothing and stores no data, and the display text lives in one function called only when a message is actually shown. Payloads should be added only where the caller needs data to act. The decoder is the keypad's firmware, a `@mode(portable)` library (§1-2.4.7), so it reads key bytes with `byteAt`; the LCD wording lives in the host harness, which tries four entries.
+@@@LIB
+@mode(portable)
+
+pub enum PinError {
+    TooShort;
+    NonDigit;
+    Locked;
+}
+
+pub const MAX_FAILURES = 3;
+
+pub func decodePin(keys: string, failures: int): Result[int, PinError] {
+    if (failures >= MAX_FAILURES) {
+        return Err(PinError.Locked);
+    }
+    if (keys.length() != 4) {
+        return Err(PinError.TooShort);
+    }
+    var pin = 0;
+    for (i in 0..4) {
+        let b = keys.byteAt(i);
+        if (b < 48 or b > 57) {
+            return Err(PinError.NonDigit);
+        }
+        pin = pin * 10 + (b - 48);
+    }
+    return Ok(pin);
+}
+@@@CODE
+@mode(host.scripted)
+
+from keypad import (PinError, decodePin);
+
+func lcd(e: PinError): string {
+    return match e {
+        TooShort => "ENTER 4 DIGITS",
+        NonDigit => "DIGITS ONLY",
+        Locked => "LOCKED",
+    };
+}
+
+for (entry in [("4821", 0), ("48", 0), ("48*1", 1), ("4821", 3)]) {
+    let (keys, fails) = entry;
+    match decodePin(keys, fails) {
+        Ok(p) => println(i"pin accepted: {$ p $}"),
+        Err(e) => println(lcd(e)),
+    }
+}
+@@@END
+@@@ROW 06b6373a-a7bd-5035-9ef3-20585b90061c
+@@@LOUP_TOPIC pitfalls of Result across threads
+@@@CHECK run
+@@@INSTRUCTION
+What goes wrong when worker threads return Result values and the main thread handles them carelessly? I'm thinking of a log-compression pool: ignored Errs, unwrap() on join results, and threads that throw instead of returning Err.
+@@@EXPLANATION
+Three pitfalls show up repeatedly. First, `h.join()` returns the `Result`, and calling a method only for its side effect (or not looking at it) silently drops the `Err`; always `match` it. Second, `h.join().unwrap()` turns one bad file into an `UnwrapError` that aborts the loop and loses the remaining results; collect errors instead. Third, a worker that throws rather than returning `Err` makes `join()` rethrow, so a `Result`-shaped API suddenly has an exception path too; keep workers returning values. Returning `Result` values is also the memory-efficient option: no exception objects or traces are built per failure. The program shows the unwrap pitfall caught, then the fixed collection loop.
+@@@CODE
+@mode(host.scripted)
+
+func compress(file: string, size: int): Result[int, string] {
+    if (size == 0) {
+        return Err(i"{$ file $} is empty");
+    }
+    return Ok(size / 3);
+}
+
+let jobs = [("a.log", 900), ("b.log", 0), ("c.log", 300)];
+
+func spawnAll(): list[ThreadHandle[Result[int, string]]] {
+    var hs: list[ThreadHandle[Result[int, string]]] = [];
+    for (j in jobs) {
+        let (f, s) = j;
+        hs.push(Thread.spawnWith(func() => compress(f, s)));
+    }
+    return hs;
+}
+
+# Pitfall: unwrap on each join aborts at the first Err; c.log's result is lost.
+var saved = 0;
+try {
+    for (h in spawnAll()) {
+        saved = saved + h.join().unwrap();
+    }
+} catch (UnwrapError as e) {
+    println(i"pitfall: {$ e.message $} (saved only {$ saved $} so far)");
+}
+
+# Fix: look at every Result and keep going.
+var total = 0;
+var errors: list[string] = [];
+for (h in spawnAll()) {
+    match h.join() {
+        Ok(n) => { total = total + n; },
+        Err(e) => errors.push(e),
+    }
+}
+println(i"fixed: compressed {$ total $} bytes, errors {$ errors $}");
+@@@END
+@@@ROW 2514983b-9219-5964-9b43-dbb29895f25c
+@@@LOUP_TOPIC Result API design pitfalls in packages
+@@@CHECK run
+@@@INSTRUCTION
+List the mistakes people make when designing Result-returning functions for a reusable Loup package (say, a semantic-version parser), and show the corrected design next to each mistake.
+@@@EXPLANATION
+Common mistakes: (1) `Result[T, string]` errors, which force callers to parse prose; use an enum. (2) Throwing for ordinary bad input while also returning `Result`, so callers need both `match` and `try`; pick `Result` for expected failure. (3) Returning a made-up default such as version 0.0.0 on failure, which hides the error; return the `Err` and let each caller choose a default with `unwrap_or` where one makes sense. (4) Using `?` on an `Option` (like `dict.get`) inside a `Result` function, which is a compile error (`E_PROPAGATE_NOT_RESULT`, §1-5.7); convert with `match` first so the error names the missing package. The program demonstrates the corrected parser and the `Option`-to-`Result` conversion.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+enum SemverError {
+    WrongPartCount(found: int),
+    NotANumber(part: string),
+}
+
+struct Version {
+    major: int;
+    minor: int;
+    patch: int;
+}
+
+func part(text: string): Result[int, SemverError] {
+    return match parseInt(text) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(SemverError.NotANumber(part = text)),
+    };
+}
+
+## Fix for (1) and (2): typed errors, no throwing for bad input.
+func parseVersion(text: string): Result[Version, SemverError] {
+    let p = text.split(".");
+    if (p.length() != 3) {
+        return Err(SemverError.WrongPartCount(found = p.length()));
+    }
+    return Ok(Version(major = part(p[0])?, minor = part(p[1])?, patch = part(p[2])?));
+}
+
+## Fix for (4): turn the Option from dict.get into a real error before using ?.
+func pinned(lock: dict[string, string], pkg: string): Result[Version, string] {
+    let text = match lock.get(pkg) {
+        Some(t) => t,
+        None => { return Err(i"{$ pkg $} is not in the lockfile"); },
+    };
+    return parseVersion(text).map_err(func(e: SemverError): string { return i"{$ pkg $}: {$ e $}"; });
+}
+
+println(repr(parseVersion("1.4.2")));
+println(repr(parseVersion("1.4")));
+println(repr(parseVersion("1.x.0")));
+# Fix for (3): the caller, not the parser, picks the default.
+println(parseVersion("bad").map(func(v: Version): int { return v.major; }).unwrap_or(0));
+let lock = {"json": "2.0.1"};
+println(repr(pinned(lock, "json")));
+println(repr(pinned(lock, "yaml")));
+@@@END
+@@@ROW 2fb76487-c032-574e-9bd5-94951e5e1bb3
+@@@LOUP_TOPIC ? propagation pitfalls with Result
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a small ELF-header inspector and keep tripping over `?`. What are the usual mistakes when handling Result values concisely with `?` in low-level parsing code, and what does the corrected version look like?
+@@@EXPLANATION
+`?` is concise but has rules. It only works inside a function that itself returns `Result`; at top level or in a function returning `int` it is a compile error (`E_PROPAGATE_WRONG_RETURN`, §1-5.7). When the inner error type differs from the function's, the outer error type must implement `From[Inner]`, or you get `E_PROPAGATE_MISSING_FROM`; the simpler fix is `map_err` before the `?`. And `?` returns from the whole function, so it is the wrong tool when you want to skip one bad field and continue: use `match` there. The program shows the corrected inspector using all three remedies; the broken forms are kept in comments because they do not compile.
+@@@CODE
+@mode(host.scripted)
+
+struct ByteError {
+    offset: int;
+}
+
+# Mistake 1 (does not compile): `let m = readByte(h, 0)?;` at top level.
+# Mistake 2 (does not compile): `readByte(h, 9)?` inside a function returning Result[_, string]
+#            without `From[ByteError]` on string.
+
+func readByte(h: list[int], offset: int): Result[int, ByteError] {
+    if (offset >= h.length()) {
+        return Err(ByteError(offset = offset));
+    }
+    return Ok(h[offset]);
+}
+
+## Fix for mistake 2: convert the error type explicitly before `?`.
+func at(h: list[int], offset: int): Result[int, string] {
+    return readByte(h, offset).map_err(func(e: ByteError): string {
+        return i"header truncated at byte {$ e.offset $}";
+    });
+}
+
+func describe(h: list[int]): Result[string, string] {
+    if (at(h, 0)? != 127) {
+        return Err("not an ELF file");
+    }
+    let cls = if (at(h, 4)? == 2) { "64-bit" } else { "32-bit" };
+    # Mistake 3 avoided: an optional field is matched, not propagated with `?`.
+    let abi = match at(h, 7) {
+        Ok(v) => i"abi {$ v $}",
+        Err(_) => "abi unknown",
+    };
+    return Ok(i"{$ cls $}, {$ abi $}");
+}
+
+# Fix for mistake 1: handle the Result where `?` is not allowed.
+for (h in [[127, 69, 76, 70, 2, 1, 1, 3], [127, 69, 76, 70, 1], [77, 90], [127, 69]]) {
+    println(repr(describe(h)));
+}
+@@@END
+@@@ROW aa13837d-e915-5128-9138-655b31420986
+@@@LOUP_TOPIC eager evaluation of Result.unwrap_or defaults
+@@@CHECK run
+@@@INSTRUCTION
+My page-cache simulator got slower after I "optimized" its Result handling into one-liners like `cached(p).unwrap_or(reloadFromDisk(p))`. Why does it now hit the disk on every page, and how do I fix it?
+@@@EXPLANATION
+`unwrap_or(expensive())` evaluates its argument every time, even when the result is `Ok`, so a costly fallback computed eagerly wastes work on the success path; branch with `match` (or `is_err()`) so the fallback runs only when needed. The program counts how often the eager fallback runs versus the lazy one.
+@@@CODE
+@mode(host.scripted)
+
+class Counter {
+    var n: int = 0;
+
+    pub modifier func bump(): void {
+        this.n = this.n + 1;
+    }
+
+    pub func value(): int {
+        return this.n;
+    }
+}
+
+let fallbackCalls = Counter();
+
+safe func reloadFromDisk(page: int): int {
+    fallbackCalls.bump();
+    return page * 10;
+}
+
+func cached(page: int): Result[int, string] {
+    if (page % 5 == 0) {
+        return Err("miss");
+    }
+    return Ok(page * 10);
+}
+
+safe {
+    # Pitfall: the fallback is evaluated for every page, hits included.
+    var sumEager = 0;
+    for (p in [1, 2, 3, 4, 5]) {
+        sumEager = sumEager + cached(p).unwrap_or(reloadFromDisk(p));
+    }
+    println(i"eager: sum {$ sumEager $}, disk reloads {$ fallbackCalls.value() $}");
+
+    # Fix: only compute the fallback on the Err path.
+    let before = fallbackCalls.value();
+    var sumLazy = 0;
+    for (p in [1, 2, 3, 4, 5]) {
+        let r = cached(p);
+        let v = match r {
+            Ok(x) => x,
+            Err(_) => reloadFromDisk(p),
+        };
+        sumLazy = sumLazy + v;
+    }
+    println(i"lazy:  sum {$ sumLazy $}, disk reloads {$ fallbackCalls.value() - before $}");
+}
+@@@END
+@@@ROW b00a0aad-9a99-5705-b248-d689cf03bb34
+@@@LOUP_TOPIC validation pitfalls with Result in libraries
+@@@CHECK run
+@@@INSTRUCTION
+Our shared validation library for IBAN strings returns Result, but downstream teams still get bad data through. Point out the validation pitfalls that let errors slip past a Result-based API, and show a step-by-step validator that avoids them.
+@@@EXPLANATION
+A `Result` only protects data if the validator itself is thorough and callers cannot skip it. Typical holes: using `toInt()` for digit checks, which returns `0` for non-numeric text instead of failing (use `parseInt` or a character check); returning `Ok` with the raw, unnormalized input so callers see spaces and lowercase; and validating only the first failing rule's prerequisites, not all of them. Writing the validator imperatively, one rule per statement with an early `return Err(...)`, keeps each check visible. The program shows the `toInt()` trap, then the full validator on four inputs.
+@@@CODE
+@mode(host.scripted)
+
+# Pitfall: toInt() hides garbage as 0.
+println(i"'7X'.toInt() = {$ "7X".toInt() $}  <- looks like a number");
+
+func isDigits(s: string): bool {
+    for (c in s.chars()) {
+        if (not "0123456789".contains(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func validateIban(raw: string): Result[string, string] {
+    var compact = "";
+    for (c in raw.chars()) {
+        if (c != " ") {
+            compact = compact + c;
+        }
+    }
+    compact = compact.toUpperCase();
+    if (compact.length() < 15 or compact.length() > 34) {
+        return Err(i"length {$ compact.length() $} outside 15..34");
+    }
+    let country = compact.substring(0, 2);
+    if (isDigits(country.substring(0, 1)) or isDigits(country.substring(1, 2))) {
+        return Err(i"country code '{$ country $}' must be letters");
+    }
+    let check = compact.substring(2, 4);
+    if (not isDigits(check)) {
+        return Err(i"check digits '{$ check $}' are not numeric");
+    }
+    # Return the normalized form, not the raw input.
+    return Ok(compact);
+}
+
+for (iban in ["gb82 west 1234 5698 7654 32", "GB8X WEST 1234 5698 7654 32", "12345", "1282WEST12345698765432"]) {
+    println(repr(validateIban(iban)));
+}
+@@@END
+@@@ROW c5c6e7e6-f890-5d95-8018-16009b9afaa2
+@@@LOUP_TOPIC silently discarded Result values
+@@@CHECK run
+@@@INSTRUCTION
+In a low-level config-store library, a call like `store.write(key, value);` returns a Result that nobody checks, and a failed write went unnoticed for weeks. What are the pitfalls of handling (or not handling) Results like this, and how should the API and the callers change?
+@@@EXPLANATION
+A `Result` is only a value; if the caller discards it, the failure vanishes, and a discarded call is easy to miss in review. Three fixes work together: callers must bind and `match` the result; a caller that genuinely cannot continue should say so with `expect("why")`, which throws an `UnwrapError` with that message rather than silently going on; and a library can offer a batch API that returns a single `Result` covering every write so there is one value to check. The program shows the silent drop, then both fixes.
+@@@CODE
+@mode(host.scripted)
+
+class ConfigStore {
+    var data: dict[string, string] = {};
+    pub let readOnlyKeys: list[string];
+
+    new(readOnlyKeys: list[string]) {
+        this.readOnlyKeys = readOnlyKeys;
+    }
+
+    pub modifier func write(key: string, value: string): Result[int, string] {
+        if (this.readOnlyKeys.contains(key)) {
+            return Err(i"key '{$ key $}' is read-only");
+        }
+        this.data[key] = value;
+        return Ok(value.length());
+    }
+
+    pub modifier func writeAll(pairs: list[(string, string)]): Result[int, string] {
+        for (p in pairs) {
+            let (k, v) = p;
+            this.write(k, v)?;
+        }
+        return Ok(pairs.length());
+    }
+}
+
+let store = ConfigStore(["node.id"]);
+safe {
+    # Pitfall: the Err is dropped on the floor.
+    store.write("node.id", "42");
+    println("pitfall: write returned, nobody noticed it failed");
+
+    # Fix 1: look at it.
+    match store.write("node.id", "42") {
+        Ok(_) => println("written"),
+        Err(e) => println(i"fix 1: {$ e $}"),
+    }
+
+    # Fix 2: one Result for a whole batch, expect() where failure is fatal.
+    println(i"fix 2: {$ repr(store.writeAll([("log.level", "debug"), ("node.id", "7")])) $}");
+    try {
+        store.writeAll([("node.id", "7")]).expect("startup config must be writable");
+    } catch (UnwrapError as e) {
+        println(i"fatal: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW fff64867-ab60-5560-89f7-c613699d2bf4
+@@@LOUP_TOPIC error-wrapping pitfalls with Result
+@@@CHECK run
+@@@INSTRUCTION
+We wrap downstream errors in our API gateway like this: `Err("upstream failed: " + e)`, nested three layers deep, and the logs end up with unreadable "upstream failed: upstream failed: ..." chains and no status codes. What are the wrapping pitfalls here and what's a scalable alternative?
+@@@EXPLANATION
+String concatenation at every layer has three problems: the context repeats, the structure (which service, which status) is lost, and every layer allocates a longer string even when the error will be retried and discarded. A scalable approach wraps once per layer with a struct that keeps the original error as a field, via `map_err` at the boundary. The top level renders a single line, and code can still read the upstream status to decide whether to retry. The program contrasts the string chain with the structured wrap for the same failure.
+@@@CODE
+@mode(host.scripted)
+
+# Pitfall: each layer prepends text.
+func dbString(): Result[int, string] {
+    return Err("connection reset");
+}
+
+func repoString(): Result[int, string] {
+    return dbString().map_err(func(e: string): string {
+        return "upstream failed: " + e;
+    });
+}
+
+func handlerString(): Result[int, string] {
+    return repoString().map_err(func(e: string): string {
+        return "upstream failed: " + e;
+    });
+}
+
+# Fix: structured wrapping, one field per layer.
+struct Upstream {
+    service: string;
+    status: int;
+    detail: string;
+}
+
+struct GatewayError {
+    route: string;
+    upstream: Upstream;
+}
+
+func callInventory(): Result[int, Upstream] {
+    return Err(Upstream(service = "inventory", status = 503, detail = "connection reset"));
+}
+
+func handle(route: string): Result[int, GatewayError] {
+    return callInventory().map_err(func(u: Upstream): GatewayError {
+        return GatewayError(route = route, upstream = u);
+    });
+}
+
+println(i"string chain: {$ handlerString().unwrap_err() $}");
+match handle("/v1/stock") {
+    Ok(n) => println(n),
+    Err(e) => {
+        let retry = e.upstream.status >= 500;
+        println(i"structured: {$ e.route $} <- {$ e.upstream.service $}"
+            + i" {$ e.upstream.status $} ({$ e.upstream.detail $}), retry={$ retry $}");
+    },
+}
+@@@END
+@@@ROW 08a113d3-0008-506c-8d25-b754a5162500
+@@@LOUP_TOPIC Result values, Sendable data and thread safety
+@@@CHECK run
+@@@INSTRUCTION
+How does returning a Result from a thread relate to memory safety in Loup? I'm parallelizing a production price-feed normalizer and want to understand why the compiler lets me send back `Result[list[float], string]` but not an object I mutate from several threads.
+@@@EXPLANATION
+`Result`, lists, strings and numbers are values: when a thread returns `Ok(list)`, the caller receives its own copy, so no two threads ever hold a mutable reference to the same data. Classes are references and are never implicitly `Sendable` (§2-1.8.1); capturing one in a thread closure is rejected with `E_NON_SENDABLE_CAPTURE`, which is how Loup rules out data races at compile time. So "return a `Result` and combine on the main thread" is both the safe pattern and the extensible one: adding feeds adds threads, not locks. The program normalizes three feeds in parallel and merges the results.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseFloat);
+
+func normalize(feed: string, quotes: list[string]): Result[list[float], string] {
+    var out: list[float] = [];
+    for (q in quotes) {
+        match parseFloat(q) {
+            Ok(v) => out.push(v / 100.0),
+            Err(e) => { return Err(i"{$ feed $}: {$ e $}"); },
+        }
+    }
+    return Ok(out);
+}
+
+let feeds = [("nyse", ["10125", "10130"]), ("lse", ["8840", "n/a"]), ("tse", ["15200"])];
+var handles: list[ThreadHandle[Result[list[float], string]]] = [];
+for (f in feeds) {
+    let (name, quotes) = f;
+    # Only values are captured: name and quotes are copied into the thread.
+    handles.push(Thread.spawnWith(func() => normalize(name, quotes)));
+}
+
+var merged: list[float] = [];
+for (h in handles) {
+    match h.join() {
+        Ok(prices) => {
+            for (p in prices) {
+                merged.push(p);
+            }
+        },
+        Err(e) => println(i"skipping feed, {$ e $}"),
+    }
+}
+println(i"merged prices: {$ merged $}");
+@@@END
+@@@ROW 1ff633cb-e1c4-5e2e-8b4c-4d2e2848ea5a
+@@@LOUP_TOPIC Result and attempt without exceptions in portable boot code
+@@@LIB_NAME bootrails
+@@@CHECK run
+@@@INSTRUCTION
+For firmware that orchestrates a boot sequence (power rails, clock, flash check), explain how Result-based error handling fits Loup's memory-safety model when exceptions may not be available at all, and show a maintainable orchestration function.
+@@@EXPLANATION
+On a freestanding target the exception system is compiled out: `throw`, `try` and `catch (T as e)` are errors (`E_FREESTANDING_EXCEPTIONS`, §1-18), but `Result`, enums and `match` remain, and so do `try` blocks restricted to `catch Err` arms with `attempt` (§1-5.10). That makes `Result` the way device code fails safely: errors are plain values, with no heap-allocated exception objects and no unwinding through frames that hold resources. The orchestration runs each boot stage with `attempt` and handles every failure in one `catch Err` arm; it lives in a `@mode(portable)` library (§1-2.4.7), so the toolchain confirms it uses nothing the firmware lacks. The host harness boots four simulated boards and prints each outcome.
+@@@LIB
+@mode(portable)
+
+pub enum BootFault {
+    RailLow(rail: int, millivolts: int),
+    ClockUnlocked,
+    FlashCrc(expected: int, actual: int),
+}
+
+pub enum BootOutcome {
+    Running(mhz: int),
+    Halted(fault: BootFault),
+}
+
+pub const MIN_RAIL_MV = 3200;
+pub const GOOD_CRC = 48879;
+
+func rail(index: int, mv: int): Result[int, BootFault] {
+    if (mv < MIN_RAIL_MV) {
+        return Err(BootFault.RailLow(rail = index, millivolts = mv));
+    }
+    return Ok(mv);
+}
+
+func clock(locked: bool): Result[int, BootFault] {
+    if (not locked) {
+        return Err(BootFault.ClockUnlocked);
+    }
+    return Ok(168);
+}
+
+func flash(crc: int): Result[int, BootFault] {
+    if (crc != GOOD_CRC) {
+        return Err(BootFault.FlashCrc(expected = GOOD_CRC, actual = crc));
+    }
+    return Ok(crc);
+}
+
+pub func boot(rail0: int, rail1: int, locked: bool, crc: int): BootOutcome {
+    try {
+        attempt rail(0, rail0);
+        attempt rail(1, rail1);
+        let mhz = attempt clock(locked);
+        attempt flash(crc);
+        return BootOutcome.Running(mhz = mhz);
+    } catch Err(fault) {
+        return BootOutcome.Halted(fault = fault);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from bootrails import (BootFault, BootOutcome, boot);
+
+for (b in [
+    (3300, 3310, true, 48879),
+    (3300, 2900, true, 48879),
+    (3300, 3310, false, 48879),
+    (3300, 3310, true, 4660)
+]) {
+    let (r0, r1, locked, crc) = b;
+    match boot(r0, r1, locked, crc) {
+        Running(mhz) => println(i"boot ok: 2 rails, {$ mhz $} MHz"),
+        Halted(fault) => println(i"boot halted: {$ fault $}"),
+    }
+}
+@@@END
+@@@ROW 35829fd2-79a1-5926-8c7b-f28c6fe8fb5c
+@@@LOUP_TOPIC Result versus null and sentinel values
+@@@CHECK run
+@@@INSTRUCTION
+Describe how Loup's Result type relates to memory safety when managing a fixed-size ring buffer on a constrained device: why is `pop(): Result[int, string]` safer than returning -1 or a null when the buffer is empty?
+@@@EXPLANATION
+Loup has no null (absence is an `Option`, §1-9.3), and `Result` makes absence-with-a-reason explicit: the caller cannot read an `int` out of `pop()` without handling `Err`, so an empty buffer can never be mistaken for a sample value of -1. Indexing is also checked, so even a buggy ring computation would raise `IndexError` rather than read stale memory. The ring here is a struct with a fixed-capacity list; push and pop are functions that take the ring and return a new one alongside the `Result`, keeping mutation explicit with value semantics. The program fills the ring past capacity and drains it past empty.
+@@@CODE
+@mode(host.scripted)
+
+struct Ring {
+    var slots: list[int];
+    var head: int;
+    var count: int;
+}
+
+func push(r: Ring, v: int): (Ring, Result[int, string]) {
+    let cap = r.slots.length();
+    if (r.count == cap) {
+        return (r, Err(i"ring full, dropped {$ v $}"));
+    }
+    var next = r;
+    next.slots[(r.head + r.count) % cap] = v;
+    next.count = r.count + 1;
+    return (next, Ok(next.count));
+}
+
+func pop(r: Ring): (Ring, Result[int, string]) {
+    if (r.count == 0) {
+        return (r, Err("ring empty"));
+    }
+    var next = r;
+    let v = r.slots[r.head];
+    next.head = (r.head + 1) % r.slots.length();
+    next.count = r.count - 1;
+    return (next, Ok(v));
+}
+
+var ring = Ring(slots = [0, 0, 0], head = 0, count = 0);
+for (v in [11, 22, 33, 44]) {
+    let (r2, res) = push(ring, v);
+    ring = r2;
+    println(i"push {$ v $}: {$ repr(res) $}");
+}
+for (_ in 0..4) {
+    let (r2, res) = pop(ring);
+    ring = r2;
+    println(i"pop: {$ repr(res) $}");
+}
+@@@END
+@@@ROW 4965f83f-fdf8-5815-8567-2b227a20cc45
+@@@LOUP_TOPIC Result across await and ARC-managed resources
+@@@CHECK run
+@@@INSTRUCTION
+In an async download manager, if a task returns Err halfway through, what happens to the buffers and connection objects it was holding? Explain how Result-based failure interacts with Loup's memory model and show cleanup that still runs.
+@@@EXPLANATION
+Class instances live as long as something refers to them (ARC semantics, §1-8.1.1), so returning `Err` from an `async func` simply drops the task's locals: buffers it built are released, and nothing dangles. Resources that need an explicit release, like a connection, should be in a `with` block over a `Closeable` (§1-6.6), whose `close()` runs on every exit path, including an early `return Err(...)`. Using `Result` rather than an exception here keeps the failure a value the manager can tally, while `with` keeps the cleanup guaranteed. The program downloads two files, one failing mid-stream, and shows the connection closed both times.
+@@@CODE
+@mode(host.scripted)
+
+class Connection implements Closeable {
+    pub let host: string;
+
+    new(host: string) {
+        this.host = host;
+    }
+
+    pub func close(): void {
+        println(i"  closed connection to {$ this.host $}");
+    }
+}
+
+async func download(host: string, chunks: list[int]): Task[Result[int, string]] {
+    var outcome: Result[int, string] = Ok(0);
+    with (conn = Connection(host)) {
+        var buffer: list[int] = [];
+        for (c in chunks) {
+            if (c < 0) {
+                return Err(i"{$ conn.host $}: corrupt chunk after {$ buffer.length() $} chunks");
+            }
+            buffer.push(c);
+        }
+        outcome = Ok(buffer.length());
+    }
+    return outcome;
+}
+
+for (job in [("mirror-a", [5, 7, 9]), ("mirror-b", [5, -1, 9])]) {
+    let (host, chunks) = job;
+    let r = await download(host, chunks);
+    println(i"{$ host $}: {$ repr(r) $}");
+}
+@@@END
+@@@ROW 6535d32f-1c7d-5cdd-80e1-9af20458d866
+@@@LOUP_TOPIC Result and checked access instead of out-of-bounds reads
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-limited data logger, I read records by index from a fixed table. Explain how Result works together with Loup's checked indexing to keep out-of-range reads safe, and how to make the accessor extensible for new failure kinds later.
+@@@EXPLANATION
+Every list index in Loup is checked: an out-of-range read raises `IndexError` instead of touching memory it shouldn't (§1-4.1.5). A `Result`-returning accessor goes one step further by turning the expected failure into a value before the index is ever used, so callers handle it with `match` instead of an exception. Making the error an enum keeps the accessor extensible: adding `Tombstoned` later is one variant, and the compiler flags every `match` that has to learn about it. The program shows the raw checked index throwing, then the `Result` accessor handling the same requests.
+@@@CODE
+@mode(host.scripted)
+
+enum ReadError {
+    OutOfRange(index: int, size: int),
+    Tombstoned(index: int),
+}
+
+let table = [210, 215, -1, 230];
+
+func record(i: int): Result[int, ReadError] {
+    if (i < 0 or i >= table.length()) {
+        return Err(ReadError.OutOfRange(index = i, size = table.length()));
+    }
+    let v = table[i];
+    if (v < 0) {
+        return Err(ReadError.Tombstoned(index = i));
+    }
+    return Ok(v);
+}
+
+try {
+    println(table[9]);
+} catch (IndexError as e) {
+    println(i"raw index is still safe: {$ e.message $}");
+}
+
+for (i in [0, 2, 9]) {
+    match record(i) {
+        Ok(v) => println(i"record {$ i $} = {$ v $}"),
+        Err(OutOfRange(idx, size)) => println(i"record {$ idx $}: only {$ size $} records"),
+        Err(Tombstoned(idx)) => println(i"record {$ idx $}: deleted"),
+    }
+}
+@@@END
+@@@ROW 90e7740e-97fb-57dd-a5a9-57c45823f362
+@@@LOUP_TOPIC Result and no-null memory safety
+@@@CHECK run
+@@@INSTRUCTION
+I'm porting a C routine that resolves a symbol name to an address and returns NULL on failure. In Loup, how does handling that with Result relate to memory safety, and does it cost anything compared with a nullable pointer?
+@@@EXPLANATION
+In C the NULL return shares the pointer type, so a forgotten check becomes a dereference of address zero. Loup has no null at all; the lookup returns `Result[int, string]`, and the address can be obtained only through the `Ok` arm (or an explicit `unwrap`, which raises a catchable `UnwrapError` rather than reading invalid memory). The representation is an ordinary enum value, so handling it is a branch on a tag, the same work as a NULL check, with no exception machinery involved. The program resolves symbols in a small table, including a missing one.
+@@@CODE
+@mode(host.scripted)
+
+let symbols = {"main": 4198400, "init_heap": 4198656, "_start": 4198144};
+
+func resolve(name: string): Result[int, string] {
+    return match symbols.get(name) {
+        Some(addr) => Ok(addr),
+        None => Err(i"undefined symbol '{$ name $}'"),
+    };
+}
+
+for (name in ["_start", "main", "free_heap"]) {
+    match resolve(name) {
+        Ok(addr) => println(i"{$ name $} at {$ addr $}"),
+        Err(e) => println(i"link error: {$ e $}"),
+    }
+}
+
+try {
+    let addr = resolve("free_heap").unwrap();
+    println(addr);
+} catch (UnwrapError as e) {
+    println(i"unwrap refused instead of reading address 0: {$ e.message $}");
+}
+@@@END

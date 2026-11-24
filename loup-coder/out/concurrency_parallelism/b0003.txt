@@ -1,0 +1,1468 @@
+@@@ROW 3a754f4e-451c-5cd6-a3b8-43ffd968de41
+@@@LOUP_TOPIC thread exception propagation on native targets
+@@@CHECK run
+@@@EXT lphc
+@@@HOST_SIDE the LoRa gateway is an embedded-Linux box running a host.native Loup binary; the radio nodes' firmware is separate
+@@@INSTRUCTION
+On a LoRa gateway, an embedded-Linux box running a native Loup binary, each radio channel's packets are decoded on their own thread, and a malformed packet throws. How does the way Loup rethrows a thread's exception at `join()` keep the gateway's error handling short and reliable?
+@@@EXPLANATION
+`Thread.spawnWith` runs the decoder and `join()` either returns its value or rethrows the exception that escaped the thread (§2-1.8.3). That means the error handling is one ordinary `try`/`catch` around `join()` in the main thread; there is no error channel, no status code convention, no shared "last error" variable. The one rule is to join every thread whose failure matters, since an unjoined thread's exception is lost. The program decodes three channels, one of which carries a malformed packet.
+@@@CODE
+@mode(host.native)
+
+func decodeChannel(channel: int, packets: list[string]): int {
+    var payloadBytes = 0;
+    for (p in packets) {
+        if (not p.startsWith("LR")) {
+            throw ValueError(i"channel {$ channel $}: bad preamble in '{$ p $}'");
+        }
+        payloadBytes = payloadBytes + p.length() - 2;
+    }
+    return payloadBytes;
+}
+
+func main(): void {
+    let traffic = [["LR0a1b", "LR99"], ["LRffee", "XX01", "LR00"], ["LR1234567"]];
+    var handles: list[ThreadHandle[int]] = [];
+    var ch = 0;
+    for (packets in traffic) {
+        let channel = ch;
+        handles.push(Thread.spawnWith(func(): int { return decodeChannel(channel, packets); }));
+        ch = ch + 1;
+    }
+    var idx = 0;
+    for (h in handles) {
+        try {
+            println(i"channel {$ idx $}: {$ h.join() $} payload bytes");
+        } catch (ValueError as e) {
+            println(i"channel {$ idx $} dropped: {$ e.message $}");
+        }
+        idx = idx + 1;
+    }
+}
+@@@END
+
+@@@ROW 3ad12d0d-26bb-56bf-bc5d-925f0b68aa47
+@@@LOUP_TOPIC spawnBlocking as a bridge for blocking work at scale
+@@@CHECK run
+@@@INSTRUCTION
+Why does Loup provide `spawnBlocking` instead of letting async code call blocking work directly, and how does that help a desktop search indexer scale from ten documents to ten thousand? Show the indexer wrapping its tokenizer this way.
+@@@EXPLANATION
+Async tasks share an event loop, so a long synchronous call inside one of them blocks every other task until it returns. `spawnBlocking` moves such work to a dedicated blocking pool and gives back a `Task[T]` (§2-1.9.3), which keeps the event loop responsive no matter how many documents are queued; as the document count grows, the pool absorbs the CPU work while async code keeps coordinating. The rule that the closure may capture only `Sendable` values (§2-1.8.1) is what lets the pool run it on any thread. The indexer tokenizes four documents and merges the term counts.
+@@@CODE
+@mode(host.scripted)
+
+func tokenize(text: string): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (word in text.toLowerCase().split(" ")) {
+        if (word.length() > 2) {
+            counts[word] = (counts.get(word) ?? 0) + 1;
+        }
+    }
+    return counts;
+}
+
+async func indexAll(docs: list[string]): Task[dict[string, int]] {
+    var pending: list[Task[dict[string, int]]] = [];
+    for (d in docs) {
+        pending.push(spawnBlocking(func(): dict[string, int] { return tokenize(d); }));
+    }
+    var merged: dict[string, int] = {};
+    for (t in pending) {
+        let counts = await t;
+        for (k in counts.keys()) {
+            merged[k] = (merged.get(k) ?? 0) + counts[k];
+        }
+    }
+    return merged;
+}
+
+let docs = [
+    "Quarterly budget review notes",
+    "Budget for the offsite and travel",
+    "Travel policy update",
+    "Notes from the security review",
+];
+let index = await indexAll(docs);
+var terms = index.keys();
+terms.sort(func(a: string, b: string) => a.compareTo(b));
+for (t in terms) {
+    println(i"{$ t $}: {$ index[t] $}");
+}
+@@@END
+
+@@@ROW 49facd2a-f65c-5c94-9757-3046e38e1dca
+@@@LOUP_TOPIC async generators as byte-level encoders
+@@@CHECK run
+@@@LIB_NAME cobs
+@@@INSTRUCTION
+Show how an async generator keeps a COBS-style byte-stuffing encoder short for a serial link between a microcontroller and its host tool. Every zero byte in the payload must be replaced so the stream can use 0x00 as a frame delimiter; the encoder should emit one encoded byte per step.
+@@@EXPLANATION
+Writing the host-side encoder as an `async gen func` that yields one output byte at a time keeps it concise: the stuffing is a straight loop, and the transmitter consumes it with `for await` without either side managing an output buffer (§2-1.4). The framing rule itself (where a block ends and what its length code is) is shared with the microcontroller's decoder, so it lives in a `@mode(portable)` library, `cobs`, that reads the payload through a function value rather than a list; that keeps it inside the portable subset and lets the firmware compile the very same source (§1-2.4.7). The generator asks `blockAt` for each block, emits the length code followed by the block's non-zero bytes, and ends with the 0x00 delimiter. The consumer just writes bytes to the "UART" (a list for the demo).
+@@@LIB
+@mode(portable)
+
+pub const DELIMITER: int = 0;
+
+pub struct Block {
+    pub let start: int;
+    pub let end: int;
+
+    pub func code(): int {
+        return this.end - this.start + 1;
+    }
+}
+
+pub func blockAt(size: int, at: fn(int): int, start: int): Block {
+    var end = start;
+    while (end < size and at(end) != 0) {
+        end = end + 1;
+    }
+    return Block(start = start, end = end);
+}
+@@@CODE
+@mode(host.scripted)
+
+from cobs import (Block, DELIMITER, blockAt);
+
+async gen func cobsEncode(payload: list[int]): AsyncIterable[int] {
+    let size = payload.length();
+    var start = 0;
+    while (true) {
+        let blk = blockAt(size, func(i: int): int => payload[i], start);
+        yield blk.code();
+        for (i in blk.start..blk.end) {
+            yield payload[i];
+        }
+        if (blk.end >= size) {
+            break;
+        }
+        start = blk.end + 1;
+    }
+    yield DELIMITER;
+}
+
+async func transmit(payload: list[int]): Task[list[int]] {
+    var uart: list[int] = [];
+    for await (byte in cobsEncode(payload)) {
+        uart.push(byte);
+    }
+    return uart;
+}
+
+println(i"payload {$ [17, 0, 34, 51, 0, 0, 68] $}");
+println(i"wire    {$ await transmit([17, 0, 34, 51, 0, 0, 68]) $}");
+@@@END
+
+@@@ROW 6121f1bf-e2d0-50b2-ae74-2b8899e441ba
+@@@LOUP_TOPIC Mutex misuse reported as LifetimeError instead of deadlock
+@@@CHECK run
+@@@LIB_NAME homing
+@@@INSTRUCTION
+On our stepper-motor controller a bug left a `Mutex` guard unreleased in the homing routine, and on most platforms that would freeze the device silently. How does Loup's behaviour here help us debug robustly, and what is the fix?
+@@@EXPLANATION
+When a thread asks for a lock it already holds, a real mutex simply deadlocks, which on a device looks like a silent freeze. Loup checks this case and throws a `LifetimeError` ("the lock is already held by THIS thread") (§2-1.8.2), so the bug shows up as a catchable error with a message and a stack location. The fix is to release the guard (`g.release()`) on every path, or better, to use `withLock`, which releases even if the body throws. The step arithmetic is a `@mode(portable)` library, `homing`, which the controller firmware compiles too (§1-2.4.7); it holds no state of its own, so the position lives in the `Mutex` that the threaded harness owns. The program reproduces the bug, catches the error, and then runs the corrected homing routine.
+@@@LIB
+@mode(portable)
+
+pub const SOFT_LIMIT_STEPS: int = -200;
+
+pub func retract(position: int, stepsBack: int): int {
+    let target = position - stepsBack;
+    if (target < SOFT_LIMIT_STEPS) {
+        return SOFT_LIMIT_STEPS;
+    }
+    return target;
+}
+@@@CODE
+@mode(host.scripted)
+
+from homing import (retract);
+
+let position = Mutex.new(0);
+
+func homingBuggy(): void {
+    let g = position.lock();
+    g.set(0);
+    # bug: guard never released before the next lock
+    let again = position.lock();
+    again.set(again.get() + 1);
+}
+
+let fixedPosition = Mutex.new(0);
+
+func homingFixed(stepsBack: int): int {
+    fixedPosition.withLock(func(g: MutexGuard[int]) => g.set(0));
+    let result = fixedPosition.withLock(func(g: MutexGuard[int]): int {
+        g.set(retract(g.get(), stepsBack));
+        return g.get();
+    });
+    return result;
+}
+
+try {
+    homingBuggy();
+} catch (LifetimeError as e) {
+    println(i"caught instead of freezing: {$ e.message $}");
+}
+
+# The buggy routine leaked its first guard: the mutex stays locked.
+println(i"lock still held after bug: {$ position.isLocked() $}");
+
+# The corrected routine on a fresh mutex never leaves it held.
+println(i"fixed homing -> position {$ homingFixed(25) $}, locked: {$ fixedPosition.isLocked() $}");
+@@@END
+
+@@@ROW 70e37198-35fd-5f99-8659-8c48ff6a1612
+@@@LOUP_TOPIC fail-fast structured concurrency
+@@@CHECK run
+@@@INSTRUCTION
+Our nightly data-warehouse load verifies five table shards before swapping them in. If shard 2 is corrupt there's no point verifying the rest. How does Loup's structured concurrency make that fail-fast behaviour robust, and how does it save work in production?
+@@@EXPLANATION
+In an `await group`, the first child that throws ends the group: the specification cancels the remaining children and rethrows the exception from `await group` (§2-1.2), so no work is wasted on shards whose result no longer matters and the swap step after the block is never reached. Robustness comes from the structure: you cannot forget to stop the other checks, and the failure arrives in one place. The program verifies five shards with shard 2 corrupt.
+@@@CODE
+@mode(host.scripted)
+
+class CorruptShard : Exception {}
+
+async func verifyShard(n: int, checksumOk: bool): Task[void] {
+    println(i"  verifying shard {$ n $}");
+    if (not checksumOk) {
+        throw CorruptShard(i"shard {$ n $} checksum mismatch");
+    }
+}
+
+async func nightlyLoad(health: list[bool]): Task[void] {
+    try {
+        await group {
+            spawn verifyShard(0, health[0]);
+            spawn verifyShard(1, health[1]);
+            spawn verifyShard(2, health[2]);
+            spawn verifyShard(3, health[3]);
+            spawn verifyShard(4, health[4]);
+        }
+        println("swap: new shards live");
+    } catch (CorruptShard as e) {
+        println(i"load aborted, old shards kept: {$ e.message $}");
+    }
+}
+
+await nightlyLoad([true, true, false, true, true]);
+@@@END
+
+@@@ROW 7167ce78-bc91-5850-876e-4c47e228f51d
+@@@LOUP_TOPIC overlapping waits by starting tasks first
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked me to justify, with numbers, why our analytics dashboard should start its four widget queries before awaiting any of them. The queries take about 120, 80, 200 and 60 ms. Explain what Loup's task model buys here and model the latency of both orchestrations.
+@@@EXPLANATION
+Under Loup's specified event loop (§2-1.1), a task started early keeps waiting on its I/O while the caller starts the next, so the total wait is roughly the slowest query, not the sum: 200 ms versus 460 ms here. Awaiting each query right after starting it forces the waits into a line. The orchestration code is the one you would ship.
+@@@CODE
+@mode(host.scripted)
+
+struct Widget {
+    name: string;
+    latencyMs: int;
+    rows: int;
+}
+
+async func query(name: string, latencyMs: int): Task[Widget] {
+    return Widget(name = name, latencyMs = latencyMs, rows = latencyMs / 4);
+}
+
+async func loadDashboard(): Task[list[Widget]] {
+    let revenue = query("revenue", 120);
+    let signups = query("signups", 80);
+    let funnel = query("funnel", 200);
+    let churn = query("churn", 60);
+    return [await revenue, await signups, await funnel, await churn];
+}
+
+let widgets = await loadDashboard();
+var sequential = 0;
+var overlapped = 0;
+for (w in widgets) {
+    println(i"{$ w.name $}: {$ w.rows $} rows, {$ w.latencyMs $} ms");
+    sequential = sequential + w.latencyMs;
+    if (w.latencyMs > overlapped) {
+        overlapped = w.latencyMs;
+    }
+}
+println(i"awaiting one by one: ~{$ sequential $} ms");
+println(i"started together:    ~{$ overlapped $} ms");
+@@@END
+
+@@@ROW 728cc800-fe6e-5995-be67-0f7df00a745f
+@@@LOUP_TOPIC async generator tree traversal
+@@@CHECK run
+@@@INSTRUCTION
+I'm dumping a filesystem-like directory tree (nodes with children) to a line-oriented manifest. How does using an async generator with an explicit stack let the dump be written without building the whole manifest in memory first? Implement it for a small tree.
+@@@EXPLANATION
+An `async gen func` can walk the tree with an explicit stack and `yield` one manifest line per node, so the writer receives lines one at a time and never holds a complete manifest (§2-1.4). The stack only holds the frontier of nodes still to visit, which for typical trees is far smaller than the output. Using an explicit stack rather than recursion also keeps the generator to a single body. The writer here counts bytes as it "writes".
+@@@CODE
+@mode(host.scripted)
+
+class Node {
+    pub let path: string;
+    pub let size: int;
+    pub let children: list[Node];
+
+    new(path: string, size: int, children: list[Node]) {
+        this.path = path;
+        this.size = size;
+        this.children = children;
+    }
+}
+
+async gen func manifest(root: Node): AsyncIterable[string] {
+    var stack: list[Node] = [root];
+    while (stack.length() > 0) {
+        let node = stack[stack.length() - 1];
+        stack = stack.slice(0, stack.length() - 1);
+        yield node.path + "\t" + str(node.size);
+        var i = node.children.length() - 1;
+        while (i >= 0) {
+            stack.push(node.children[i]);
+            i = i - 1;
+        }
+    }
+}
+
+let tree = Node(path = "/", size = 0, children = [
+    Node(path = "/etc", size = 0, children = [
+        Node(path = "/etc/hosts", size = 212, children = []),
+    ]),
+    Node(path = "/var", size = 0, children = [
+        Node(path = "/var/log", size = 0, children = [
+            Node(path = "/var/log/syslog", size = 90311, children = []),
+        ]),
+    ]),
+]);
+
+async func writeManifest(): Task[void] {
+    var bytes = 0;
+    for await (line in manifest(tree)) {
+        println(line);
+        bytes = bytes + line.length() + 1;
+    }
+    println(i"manifest bytes: {$ bytes $}");
+}
+
+await writeManifest();
+@@@END
+
+@@@ROW 72e2028d-960a-56a7-a72c-d3b18ada02ed
+@@@LOUP_TOPIC compile-time concurrency checks (E_BLOCKING_CAPTURE, E_AWAIT_IN_BLOCKING, E_ATOMIC_AWAIT)
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's compile-time checks make an async identity-verification (KYC) task safer? I've heard the compiler rejects some concurrency mistakes outright; which ones apply when I validate a passport scan in a blocking job and then update a shared review queue?
+@@@EXPLANATION
+Three checks cover this task. A `spawnBlocking` closure may capture only `Sendable` values (`E_BLOCKING_CAPTURE`, §2-1.8.1), so the passport scan is passed as a struct, not as a mutable class instance another thread could change. The closure cannot contain `await` (`E_AWAIT_IN_BLOCKING`, §2-1.9.3), because it runs synchronously on a pool thread. And an `atomic {}` block cannot contain a suspension point (`E_ATOMIC_AWAIT`, §2-1.7), so moving the case into the review queue is indivisible with respect to other tasks. Each rule turns a would-be race into a build error. The rejected forms are shown in comments; the program validates two scans.
+@@@CODE
+@mode(host.scripted)
+
+struct PassportScan {
+    holder: string;
+    mrz: string;
+}
+
+func mrzValid(scan: PassportScan): bool {
+    return scan.mrz.length() == 44 and scan.mrz.startsWith("P<");
+}
+
+var reviewQueue: list[string] = [];
+var approved = 0;
+
+async func verify(scan: PassportScan): Task[string] {
+    # E_BLOCKING_CAPTURE if `scan` were a class instance;
+    # E_AWAIT_IN_BLOCKING if the closure awaited anything.
+    let ok = await spawnBlocking(func(): bool { return mrzValid(scan); });
+    # E_ATOMIC_AWAIT if an await appeared inside this block.
+    atomic {
+        if (ok) {
+            approved = approved + 1;
+        } else {
+            reviewQueue.push(scan.holder);
+        }
+    }
+    return i"{$ scan.holder $}: {$ if (ok) { "approved" } else { "manual review" } $}";
+}
+
+let goodMrz = "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<";
+println(await verify(PassportScan(holder = "A. Eriksson", mrz = goodMrz)));
+println(await verify(PassportScan(holder = "J. Doe", mrz = "P<SHORT")));
+println(i"approved={$ approved $} review={$ reviewQueue $}");
+@@@END
+
+@@@ROW 804ed736-f7d6-5fa2-b618-3025f8ba6afe
+@@@LOUP_TOPIC Atomic[int] counters instead of result buffers
+@@@CHECK run
+@@@INSTRUCTION
+A packet sniffer on a router with 64 MB of RAM must report how many packets were dropped by each of four inspection threads. Storing every drop event in a list is too expensive. How do atomics let Loup handle this with constant memory, and what does the code look like?
+@@@EXPLANATION
+An `Atomic[int]` is a single shared integer whose `fetchAdd` is indivisible, so many threads can bump one counter without a lock and without any per-event storage (§2-1.8.2). Memory use is constant regardless of traffic volume: one counter per statistic. Atomics are `Sendable`, so inspection threads can capture them directly. Here each thread inspects its share of packets and increments `dropped` or `passed`; the main thread reads the totals after joining. The program inspects 20 synthetic packets across four threads.
+@@@CODE
+@mode(host.scripted)
+
+let dropped = Atomic.new(0);
+let passed = Atomic.new(0);
+
+func inspect(packetIds: list[int]): void {
+    for (id in packetIds) {
+        let ttl = (id * 37) % 64;
+        if (ttl < 8) {
+            dropped.fetchAdd(1);
+        } else {
+            passed.fetchAdd(1);
+        }
+    }
+}
+
+var shards: list[list[int]] = [[], [], [], []];
+for (id in 0..20) {
+    shards[id % 4].push(id);
+}
+
+var workers: list[Thread] = [];
+for (shard in shards) {
+    workers.push(Thread.spawn(func(): void { inspect(shard); }));
+}
+for (w in workers) {
+    w.join();
+}
+println(i"passed {$ passed.load() $}, dropped {$ dropped.load() $}");
+@@@END
+
+@@@ROW 876f43ee-e7e5-5d25-89f5-650287f56bac
+@@@LOUP_TOPIC sharing one Task among several awaiters
+@@@CHECK run
+@@@INSTRUCTION
+Can several parts of one async request handler await the same `Task` value? In our translation service, the language-detection result is needed by the spell-checker, the translator and the logger, and I'd like detection to run only once without extra caching code.
+@@@EXPLANATION
+Yes. A `Task[T]` is a value: the body runs once, when the call starts the task, and every `await` of that value gives its result (§2-1.1). So the concise optimisation is to start detection once, pass the task to each consumer, and let each `await` it when it needs the language. This deduplicates work without a cache dictionary or flags. The program counts how many times detection actually runs.
+@@@CODE
+@mode(host.scripted)
+
+var detectRuns = 0;
+
+async func detectLanguage(text: string): Task[string] {
+    detectRuns = detectRuns + 1;
+    if (text.contains(" der ") or text.contains(" und ")) {
+        return "de";
+    }
+    return "en";
+}
+
+async func spellCheck(lang: Task[string], text: string): Task[string] {
+    return i"spell-check[{$ await lang $}]: {$ text.split(" ").length() $} words ok";
+}
+
+async func translate(lang: Task[string], text: string): Task[string] {
+    let source = await lang;
+    if (source == "en") {
+        return "no translation needed";
+    }
+    return i"translated from {$ source $}";
+}
+
+async func audit(lang: Task[string]): Task[string] {
+    return i"log: detected={$ await lang $}";
+}
+
+let text = "Hier ist der Text und mehr";
+let lang = detectLanguage(text);
+println(await spellCheck(lang, text));
+println(await translate(lang, text));
+println(await audit(lang));
+println(i"detection ran {$ detectRuns $} time(s)");
+@@@END
+
+@@@ROW 900e90c6-620b-59e5-970a-6ddc4344e638
+@@@LOUP_TOPIC async generators in package APIs
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+My search package currently returns `Task[list[Hit]]` with every ranked hit. Callers range from an autocomplete box (wants 3) to a report export (wants all). How would exposing an async generator make the package scale across those callers? Implement `rankedHits` and two callers.
+@@@EXPLANATION
+An `async gen func rankedHits(...): AsyncIterable[Hit]` lets each caller decide how much work happens: the autocomplete loop breaks after three hits and the rest are never scored, while the export loop drains everything (§2-1.4). The package no longer has to guess a limit parameter or allocate a list sized for the largest caller, which is what makes it scale. The scoring trace shows the autocomplete caller stopping the generator early.
+@@@CODE
+@mode(host.scripted)
+
+struct Hit {
+    doc: string;
+    score: int;
+}
+
+let CORPUS = ["loup async guide", "async patterns", "threads in loup", "loup loup loup", "cooking pasta"];
+
+pub async gen func rankedHits(term: string): AsyncIterable[Hit] {
+    for (doc in CORPUS) {
+        var score = 0;
+        for (w in doc.split(" ")) {
+            if (w == term) {
+                score = score + 1;
+            }
+        }
+        println(i"  scored '{$ doc $}'");
+        if (score > 0) {
+            yield Hit(doc = doc, score = score);
+        }
+    }
+}
+
+async func autocomplete(term: string): Task[void] {
+    var shown = 0;
+    for await (h in rankedHits(term)) {
+        println(i"suggest: {$ h.doc $}");
+        shown = shown + 1;
+        if (shown == 3) {
+            break;
+        }
+    }
+}
+
+async func exportAll(term: string): Task[void] {
+    var n = 0;
+    for await (h in rankedHits(term)) {
+        n = n + 1;
+    }
+    println(i"export: {$ n $} hits");
+}
+
+await autocomplete("loup");
+await exportAll("loup");
+@@@END
+
+@@@ROW 90ace7b7-2fb2-5934-8899-34ec9f2fefcb
+@@@LOUP_TOPIC Atomic[int] progress counters for blocking jobs
+@@@CHECK run
+@@@INSTRUCTION
+I'm converting a batch of video files: each conversion is a `spawnBlocking` job, and the async UI task wants to show "n of N converted". At the low level, how should the blocking jobs report progress to the async side without locks or extra messages?
+@@@EXPLANATION
+A shared `Atomic[int]` is the lowest-level, lock-free channel for a number: each blocking job does `progress.fetchAdd(1)` when it finishes a file, and the async side reads `progress.load()` whenever it repaints (§2-1.8.2); the value seen at a repaint is however many jobs have finished by then, which depends on scheduling. Atomics are `Sendable`, so the `spawnBlocking` closures may capture the counter (§2-1.9.3). This avoids a lock and avoids sending a message per file; the counter is the whole protocol. The program converts four files, then reports the counter once every job has been awaited, the one point where its value is fixed.
+@@@CODE
+@mode(host.scripted)
+
+let progress = Atomic.new(0);
+
+func convert(file: string): int {
+    let frames = file.length() * 240;
+    progress.fetchAdd(1);
+    return frames;
+}
+
+async func convertAll(files: list[string]): Task[int] {
+    var pending: list[Task[int]] = [];
+    for (f in files) {
+        pending.push(spawnBlocking(func(): int { return convert(f); }));
+    }
+    var frames = 0;
+    for (t in pending) {
+        frames = frames + await t;
+    }
+    println(i"UI: {$ progress.load() $} of {$ files.length() $} converted");
+    return frames;
+}
+
+let total = await convertAll(["intro.mov", "scene1.mov", "scene2.mov", "credits.mov"]);
+println(i"done: {$ total $} frames written");
+@@@END
+
+@@@ROW a8182a78-cb0f-55f0-9bc0-a5f46cc9c049
+@@@LOUP_TOPIC function-value validators run on threads
+@@@CHECK run
+@@@EXT lphc
+@@@LIB_NAME plccfg
+@@@INSTRUCTION
+Our industrial PLC firmware validates configuration blocks with a set of checks that integrators extend. In a native build, how can the checks run on separate threads while staying extensible, given that class instances can't be handed to threads unless they're `Sendable`?
+@@@EXPLANATION
+Function values are a convenient extension point: each check is a plain `func` with the type `fn(ConfigBlock): Option[ConfigFault]`, and integrators add checks by appending to the list. The checks and the `ConfigBlock` struct are the code the PLC firmware runs, so they live in a `@mode(portable)` library, `plccfg`, with faults as an enum with payloads instead of formatted strings, since the portable subset has no string formatting (§1-2.4.7). In the native harness each thread receives its check function and the decoded block, a struct and therefore implicitly `Sendable` (§2-1.8.1); there is no class instance to share, so nothing needs a lock. `Thread.spawnWith` returns each check's verdict through `join()` (§2-1.8.3), and the harness turns faults into messages. Native files put their statements in `main()`. The program runs three checks on two configuration blocks.
+@@@LIB
+@mode(portable)
+
+pub struct ConfigBlock {
+    pub let wordCount: int;
+    pub let scanRateMs: int;
+    pub let outputMask: int;
+}
+
+pub enum ConfigFault { WrongLength(int), ScanRateOutOfRange(int), MaskTooWide }
+
+pub func checkLength(block: ConfigBlock): Option[ConfigFault] {
+    if (block.wordCount != 4) {
+        return Some(ConfigFault.WrongLength(block.wordCount));
+    }
+    return None;
+}
+
+pub func checkScanRate(block: ConfigBlock): Option[ConfigFault] {
+    if (block.scanRateMs < 10 or block.scanRateMs > 1000) {
+        return Some(ConfigFault.ScanRateOutOfRange(block.scanRateMs));
+    }
+    return None;
+}
+
+pub func checkOutputMask(block: ConfigBlock): Option[ConfigFault] {
+    if (block.outputMask > 255) {
+        return Some(ConfigFault.MaskTooWide);
+    }
+    return None;
+}
+@@@CODE
+@mode(host.native)
+
+from plccfg import (ConfigBlock, ConfigFault, checkLength, checkScanRate, checkOutputMask);
+
+func describe(fault: ConfigFault): string {
+    return match fault {
+        ConfigFault.WrongLength(n) => i"expected 4 words, got {$ n $}",
+        ConfigFault.ScanRateOutOfRange(ms) => i"scan rate {$ ms $} ms out of range",
+        ConfigFault.MaskTooWide => "output mask exceeds 8 bits",
+    };
+}
+
+func decode(words: list[int]): ConfigBlock {
+    let block = ConfigBlock(wordCount = words.length(), scanRateMs = words[0], outputMask = words[3]);
+    return block;
+}
+
+func validate(block: ConfigBlock, checks: list[fn(ConfigBlock): Option[ConfigFault]]): list[string] {
+    var handles: list[ThreadHandle[Option[ConfigFault]]] = [];
+    for (check in checks) {
+        handles.push(Thread.spawnWith(func(): Option[ConfigFault] { return check(block); }));
+    }
+    var problems: list[string] = [];
+    for (h in handles) {
+        match h.join() {
+            Some(fault) => problems.push(describe(fault)),
+            None => {},
+        }
+    }
+    return problems;
+}
+
+func main(): void {
+    let checks: list[fn(ConfigBlock): Option[ConfigFault]] = [checkLength, checkScanRate, checkOutputMask];
+    println(i"block A: {$ validate(decode([50, 2, 7, 15]), checks) $}");
+    println(i"block B: {$ validate(decode([5, 2, 7, 300]), checks) $}");
+}
+@@@END
+
+@@@ROW a81a8054-db21-5ac4-9c75-9a0f79f2118b
+@@@LOUP_TOPIC caller-controlled parallelism over synchronous package code
+@@@CHECK run
+@@@INSTRUCTION
+Should a geometry package spin up threads internally to compute polygon areas faster? I'd rather it cost nothing for callers who don't need parallelism. Explain how Loup lets a synchronous package stay zero-cost while callers parallelize it themselves.
+@@@EXPLANATION
+A package function that is plain synchronous code (`func area(poly): int`) has no hidden cost: no threads, tasks or locks are created on a call. Callers who want parallelism wrap calls themselves, with `Thread.spawnWith` in synchronous code or `spawnBlocking` in async code (§2-1.8.3, §2-1.9.3), and since the inputs are `Sendable` values (lists of ints) nothing in the package needs to change. Starting threads inside the package would impose that cost on every caller and take the decision away from them. The program uses the same `area` sequentially and from threads.
+@@@CODE
+@mode(host.scripted)
+
+# --- package code: synchronous, no threads ---
+pub func area2(xs: list[int], ys: list[int]): int {
+    var acc = 0;
+    var i = 0;
+    while (i < xs.length()) {
+        let j = (i + 1) % xs.length();
+        acc = acc + xs[i] * ys[j] - xs[j] * ys[i];
+        i = i + 1;
+    }
+    if (acc < 0) {
+        acc = -acc;
+    }
+    return acc;
+}
+
+# --- caller code ---
+let polygons = [
+    [[0, 4, 4, 0], [0, 0, 3, 3]],
+    [[0, 6, 0], [0, 0, 8]],
+    [[1, 5, 5, 1], [1, 1, 2, 2]],
+];
+
+var sequential: list[int] = [];
+for (p in polygons) {
+    sequential.push(area2(p[0], p[1]));
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (p in polygons) {
+    let xs = p[0];
+    let ys = p[1];
+    handles.push(Thread.spawnWith(func(): int { return area2(xs, ys); }));
+}
+var parallel: list[int] = [];
+for (h in handles) {
+    parallel.push(h.join());
+}
+println(i"twice the areas, sequential: {$ sequential $}");
+println(i"twice the areas, threaded:   {$ parallel $}");
+@@@END
+
+@@@ROW ae6f65cd-74de-5c9f-a991-23b699903d95
+@@@LOUP_TOPIC bounded batches with await group
+@@@CHECK run
+@@@INSTRUCTION
+A map-tile renderer must render 10 tiles, but the box only has memory for 3 tiles in flight at once. How do I process the tiles in bounded windows with `await group` so the approach scales to large tile counts without ever exceeding that limit?
+@@@EXPLANATION
+Walk the tile list in windows of at most three and run each window as an `await group`: the group cannot finish until its children have, so no more than three tiles are ever in flight, and a failure in one window stops the run before the next window starts (§2-1.2). The window body spawns one child per tile id in a `for` loop inside the group, so the last, shorter window needs no special case. The program renders ten tiles in four windows.
+@@@CODE
+@mode(host.scripted)
+
+let WINDOW = 3;
+
+async func renderTile(id: int): Task[void] {
+    println(i"    tile {$ id $} rendered ({$ (id * 17) % 50 + 10 $} KB)");
+}
+
+async func renderWindow(ids: list[int]): Task[void] {
+    await group {
+        for (id in ids) {
+            spawn renderTile(id);
+        }
+    }
+}
+
+async func renderAll(count: int): Task[void] {
+    var start = 0;
+    while (start < count) {
+        var ids: list[int] = [];
+        var id = start;
+        while (id < start + WINDOW and id < count) {
+            ids.push(id);
+            id = id + 1;
+        }
+        println(i"  window {$ ids $}");
+        await renderWindow(ids);
+        start = start + WINDOW;
+    }
+    println("all tiles rendered");
+}
+
+await renderAll(10);
+@@@END
+
+@@@ROW aeedad5e-0ec6-5f6b-bea4-2da56429c9d4
+@@@LOUP_TOPIC sequenced trace logs for debugging concurrent code
+@@@CHECK run
+@@@INSTRUCTION
+When a user of my HTTP-client package reports "requests completed in the wrong order", I want a debugging aid that records what each task and thread did, with a global ordering, so the report can include a trace. Design it imperatively with Loup's concurrency primitives.
+@@@EXPLANATION
+A `synchronized class` with a sequence counter and a list is a simple, thread-safe trace recorder: every `modifier` call runs under the instance's lock, so entries from tasks and threads get unique, ordered sequence numbers and never interleave mid-write. Declaring it `Sendable` lets thread closures capture it (§2-1.8.1). The package records events at the points that matter (request start, response, retry) and the user can dump the trace. The program traces two async requests and one background thread and prints the ordered trace.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Trace implements Sendable {
+    var seq: int = 0;
+    var events: list[string] = [];
+
+    pub modifier func record(actor: string, what: string): void {
+        this.seq = this.seq + 1;
+        this.events.push(i"{$ this.seq $} [{$ actor $}] {$ what $}");
+    }
+
+    pub modifier func dump(): list[string] {
+        return this.events;
+    }
+}
+
+let trace = Trace();
+
+async func request(id: string, path: string): Task[int] {
+    trace.record(id, i"GET {$ path $}");
+    let status = if (path.contains("missing")) { 404 } else { 200 };
+    trace.record(id, i"<- {$ status $}");
+    return status;
+}
+
+let first = request("req-1", "/orders");
+let refresher = Thread.spawn(func(): void { trace.record("token-refresh", "renewed bearer token"); });
+let second = request("req-2", "/missing/item");
+await first;
+await second;
+refresher.join();
+
+for (e in trace.dump()) {
+    println(e);
+}
+@@@END
+
+@@@ROW c1cb0f6d-286e-5cef-9f26-86c3b6666961
+@@@LOUP_TOPIC async middleware chains via interfaces
+@@@CHECK run
+@@@INSTRUCTION
+Our API gateway's single 300-line async handler mixes auth, rate limiting, compression and routing. Explain how splitting it into async middleware objects behind a Loup interface keeps a high-traffic server maintainable, and refactor a trimmed-down version.
+@@@EXPLANATION
+An interface such as `interface Middleware { async func handle(req: Request, rest: list[Middleware]): Task[string]; }` gives every concern its own small class that can await, short-circuit or post-process (§1-11.1, §2-1.1). The chain is assembled from a list, so adding a concern is a new class plus one list entry, and each piece can be tested alone. Short-circuiting (auth rejecting a request) is just returning without dispatching to the rest of the chain. The program builds an auth, logging and routing chain and sends two requests through it; the chain is composed with a recursive dispatch over the list index.
+@@@CODE
+@mode(host.scripted)
+
+struct Request {
+    path: string;
+    token: string;
+}
+
+interface Middleware {
+    async func handle(req: Request, rest: list[Middleware]): Task[string];
+}
+
+async func dispatch(req: Request, chain: list[Middleware]): Task[string] {
+    if (chain.length() == 0) {
+        return i"200 routed {$ req.path $}";
+    }
+    let head = chain[0];
+    return await head.handle(req, chain.slice(1, chain.length()));
+}
+
+class Auth implements Middleware {
+    pub async func handle(req: Request, rest: list[Middleware]): Task[string] {
+        if (req.token != "valid") {
+            return "401 unauthorized";
+        }
+        return await dispatch(req, rest);
+    }
+}
+
+class AccessLog implements Middleware {
+    pub async func handle(req: Request, rest: list[Middleware]): Task[string] {
+        let response = await dispatch(req, rest);
+        println(i"  log: {$ req.path $} -> {$ response $}");
+        return response;
+    }
+}
+
+let chain: list[Middleware] = [AccessLog(), Auth()];
+println(await dispatch(Request(path = "/v1/orders", token = "valid"), chain));
+println(await dispatch(Request(path = "/v1/admin", token = "expired"), chain));
+@@@END
+
+@@@ROW cdf89194-0e53-510b-b82c-68b6a41abacb
+@@@LOUP_TOPIC when not to use spawnBlocking
+@@@CHECK run
+@@@INSTRUCTION
+In review, a teammate wrapped every helper in our tax calculator, even one-line rounding, in `spawnBlocking` "for performance". Is that actually zero-cost in Loup? Explain the trade-off and show a reasonable rule for deciding what to wrap.
+@@@EXPLANATION
+`spawnBlocking` is not free: it creates a task, hands a closure to the blocking pool and requires an `await` to get the result back (§2-1.9.3). For a one-line rounding helper that overhead dwarfs the work, so the zero-cost choice is to call the function directly; plain synchronous calls from async code create nothing. Wrapping pays off only for work that is CPU-heavy or truly blocking, where freeing the event loop matters more than the hand-off cost. The program applies a simple size threshold: small invoices are taxed inline, a large batch goes through `spawnBlocking`, and both produce the same numbers.
+@@@CODE
+@mode(host.scripted)
+
+func roundCents(value: int): int {
+    return ((value + 50) / 100) * 100;
+}
+
+func taxLines(lines: list[int], ratePermille: int): int {
+    var total = 0;
+    for (amount in lines) {
+        total = total + roundCents(amount * ratePermille / 1000);
+    }
+    return total;
+}
+
+let HEAVY_THRESHOLD = 1000;
+
+async func computeTax(lines: list[int], ratePermille: int): Task[int] {
+    if (lines.length() < HEAVY_THRESHOLD) {
+        return taxLines(lines, ratePermille);
+    }
+    return await spawnBlocking(func(): int { return taxLines(lines, ratePermille); });
+}
+
+let small = [12000, 4550, 999];
+var large: list[int] = [];
+for (i in 0..1200) {
+    large.push(1000 + i);
+}
+println(i"small invoice tax (inline): {$ await computeTax(small, 190) $}");
+println(i"large batch tax (pooled):   {$ await computeTax(large, 190) $}");
+@@@END
+
+@@@ROW cf445575-1df0-5b91-ac8d-628d194b559d
+@@@LOUP_TOPIC withLock scoped lock release
+@@@CHECK run
+@@@INSTRUCTION
+How does `Mutex.withLock` manage the lock's lifetime so a kernel-style page allocator can't leak a held lock when an allocation request throws halfway through its critical section?
+@@@EXPLANATION
+`withLock` takes the lock, runs the body with a `MutexGuard`, and releases the lock when the body returns or throws (§2-1.8.2). The lock's lifetime is therefore exactly the body's extent, with no explicit `release()` to forget on an error path, and the cost is the lock itself and nothing more. The exception still propagates to the caller after the release. The program allocates pages until a request asks for more than remain; the failed request throws inside the critical section, and the program shows the mutex is free again and still usable.
+@@@CODE
+@mode(host.scripted)
+
+class OutOfPages : Exception {}
+
+let freePages = Mutex.new(8);
+
+func allocate(pages: int): int {
+    return freePages.withLock(func(g: MutexGuard[int]): int {
+        if (pages > g.get()) {
+            throw OutOfPages(i"requested {$ pages $}, only {$ g.get() $} free");
+        }
+        g.set(g.get() - pages);
+        return g.get();
+    });
+}
+
+for (req in [3, 4, 2, 1]) {
+    try {
+        let left = allocate(req);
+        println(i"allocated {$ req $}, {$ left $} free");
+    } catch (OutOfPages as e) {
+        println(i"failed: {$ e.message $}");
+        println(i"  lock held after failure? {$ freePages.isLocked() $}");
+    }
+}
+@@@END
+
+@@@ROW d576d58f-b289-59cf-aead-90c48c7d690d
+@@@LOUP_TOPIC tryWithLock for non-blocking contention handling
+@@@CHECK run
+@@@INSTRUCTION
+On a wearable with a tiny CPU budget, the display refresh must never wait for the step-counter lock; if the counter is busy it should just reuse the last value. Is there a concise Loup way to try a lock without blocking?
+@@@EXPLANATION
+`Mutex.tryWithLock(body)` runs the body only if the lock is free and returns an `Option`: `Some(result)` when it ran, `None` when the lock was held (§2-1.8.2). The display code can therefore write `mutex.tryWithLock(...) ?? lastShown` and never block. The program simulates the step counter holding its lock during an update and shows the display falling back to the cached value, then reading fresh data once the lock is released.
+@@@CODE
+@mode(host.scripted)
+
+let steps = Mutex.new(4210);
+var lastShown = 0;
+
+func refreshDisplay(): void {
+    let fresh = steps.tryWithLock(func(g: MutexGuard[int]) => g.get());
+    match fresh {
+        Some(v) => {
+            lastShown = v;
+            println(i"display: {$ v $} steps");
+        },
+        None => println(i"display: {$ lastShown $} steps (cached, counter busy)"),
+    }
+}
+
+refreshDisplay();
+let updating = steps.lock();
+updating.set(updating.get() + 37);
+refreshDisplay();
+updating.release();
+refreshDisplay();
+@@@END
+
+@@@ROW d8caaa61-de88-5304-b214-2db6ed581c67
+@@@LOUP_TOPIC Sendable classes with Atomic and Mutex fields
+@@@CHECK run
+@@@INSTRUCTION
+My database-driver package keeps connection-pool statistics in an object that application threads read and update. How does Loup's `Sendable` rule make the package manage that shared object safely, and what does a valid stats class look like?
+@@@EXPLANATION
+A class can cross a thread boundary only if it declares `implements Sendable`, and then every `var` field must be a `Mutex`, `RwLock` or `Atomic`; a plain `var int` is rejected with `E_SENDABLE_UNPROTECTED_VAR` (§2-1.8.1). The package therefore cannot accidentally expose unsynchronised mutable state to threads: the compiler forces each mutable statistic behind an atomic or a lock. Here the fields are `let` references to `Atomic` and `Mutex` values whose contents change through thread-safe operations. The program has three application threads borrow and return connections and then prints the stats.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected (E_SENDABLE_UNPROTECTED_VAR):
+#   class PoolStats implements Sendable { var checkouts: int = 0; }
+
+class PoolStats implements Sendable {
+    pub let checkouts: Atomic[int] = Atomic.new(0);
+    pub let inUse: Atomic[int] = Atomic.new(0);
+    pub let longestHoldMs: Mutex[int] = Mutex.new(0);
+
+    pub func checkout(): void {
+        this.checkouts.fetchAdd(1);
+        this.inUse.fetchAdd(1);
+    }
+
+    pub func giveBack(heldMs: int): void {
+        this.inUse.fetchSub(1);
+        this.longestHoldMs.withLock(func(g: MutexGuard[int]): void {
+            if (heldMs > g.get()) {
+                g.set(heldMs);
+            }
+        });
+    }
+}
+
+let stats = PoolStats();
+var threads: list[Thread] = [];
+for (holds in [[12, 30], [5], [44, 2, 9]]) {
+    threads.push(Thread.spawn(func(): void {
+        for (ms in holds) {
+            stats.checkout();
+            stats.giveBack(ms);
+        }
+    }));
+}
+for (t in threads) {
+    t.join();
+}
+let longest = stats.longestHoldMs.withLock(func(g: MutexGuard[int]) => g.get());
+println(i"checkouts={$ stats.checkouts.load() $} inUse={$ stats.inUse.load() $} longest={$ longest $}ms");
+@@@END
+
+@@@ROW dd167237-b2af-5475-a6da-944b201e2400
+@@@LOUP_TOPIC ThreadPool lifecycle management
+@@@CHECK run
+@@@INSTRUCTION
+For a render farm that turns 3D scenes into thumbnails, I'd like a high-level way to manage worker threads instead of spawning one per job. What does Loup's `ThreadPool` give me, and what does it guarantee about shutdown and about jobs submitted too late?
+@@@EXPLANATION
+`ThreadPool.new(n)` creates a fixed set of workers; `run(closure)` submits a job and returns a `Task[T]` that is awaited for its result, and `shutdown()` stops the pool (§2-1.8.4). Lifecycle mistakes are caught at run time: `ThreadPool.new(0)` throws, and `run` after `shutdown()` throws a `LifetimeError` instead of silently dropping the job. Closures follow the usual `Sendable` capture rule. The program renders three scenes, shuts down, and shows the post-shutdown error.
+@@@CODE
+@mode(host.scripted)
+
+func renderThumb(scene: string, polys: int): string {
+    return i"{$ scene $}.png ({$ polys / 1000 $}k polys, {$ polys % 7 + 1 $} passes)";
+}
+
+struct Scene {
+    name: string;
+    polys: int;
+}
+
+let farm = ThreadPool.new(4);
+let jobs = [
+    Scene(name = "atrium", polys = 120000),
+    Scene(name = "dragon", polys = 870000),
+    Scene(name = "kitchen", polys = 64000)
+];
+for (j in jobs) {
+    let scene = j.name;
+    let polys = j.polys;
+    let out: string = await farm.run(func(): string { return renderThumb(scene, polys); });
+    println(i"rendered {$ out $}");
+}
+println(i"pool size: {$ farm.size() $}");
+farm.shutdown();
+
+try {
+    let late: string = await farm.run(func(): string { return renderThumb("late", 1000); });
+    println(late);
+} catch (LifetimeError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW dfd21432-340b-56c5-a51e-c58d62ef1c8a
+@@@LOUP_TOPIC hand-written state machines in native code (no async scheduler)
+@@@CHECK run
+@@@EXT lphc
+@@@LIB_NAME vending
+@@@INSTRUCTION
+We're designing the firmware for a vending machine and want cooperative multitasking for the coin acceptor and the dispenser with no task objects, no heap allocation and no scheduler at all. How do we interleave the two by hand? Show the design.
+@@@EXPLANATION
+Without a scheduler, cooperative multitasking is done by hand: each activity is a small state machine (an enum plus a `step` function), and a main loop steps each machine once per tick. This is exactly what an async compiler would generate, but explicit, with no allocation and no runtime. The enum makes every state visible and exhaustively matched. The machines are a `@mode(portable)` library, `vending`: plain enums and pure step functions are inside the portable subset, so the same source goes into the freestanding firmware image and into this native harness, whose `main()` plays the firmware's main loop (§1-2.4.7). The program interleaves a coin acceptor and a dispenser over a short scripted sequence of events.
+@@@LIB
+@mode(portable)
+
+pub enum Coin {
+    Idle,
+    Counting(int),
+    Paid(int),
+}
+
+pub enum Dispense {
+    Waiting,
+    Motor(int),
+    Done,
+}
+
+pub func stepCoin(state: Coin, inserted: int, price: int): Coin {
+    return match state {
+        Coin.Idle => if (inserted > 0) { Coin.Counting(inserted) } else { Coin.Idle },
+        Coin.Counting(total) => if (total + inserted >= price) {
+            Coin.Paid(total + inserted)
+        } else {
+            Coin.Counting(total + inserted)
+        },
+        Coin.Paid(total) => Coin.Paid(total),
+    };
+}
+
+pub func stepDispense(state: Dispense, paid: bool): Dispense {
+    return match state {
+        Dispense.Waiting => if (paid) { Dispense.Motor(2) } else { Dispense.Waiting },
+        Dispense.Motor(left) => if (left <= 1) { Dispense.Done } else { Dispense.Motor(left - 1) },
+        Dispense.Done => Dispense.Done,
+    };
+}
+@@@CODE
+@mode(host.native)
+
+from vending import (Coin, Dispense, stepCoin, stepDispense);
+
+func main(): void {
+    let coins = [50, 0, 100, 0, 0, 0];
+    var coin = Coin.Idle;
+    var disp = Dispense.Waiting;
+    var tick = 0;
+    for (c in coins) {
+        coin = stepCoin(coin, c, 120);
+        let paid = match coin {
+            Coin.Paid(_) => true,
+            _ => false,
+        };
+        disp = stepDispense(disp, paid);
+        println(i"tick {$ tick $}: coin={$ coin $} dispenser={$ disp $}");
+        tick = tick + 1;
+    }
+}
+@@@END
+
+@@@ROW f09cc562-c6ec-562d-8090-4ed7fc4c02b4
+@@@LOUP_TOPIC synchronized class serializing updates
+@@@CHECK run
+@@@INSTRUCTION
+In production our feature-flag store is updated by an admin API and by a background sync thread at the same time, and twice we've seen a flag's value from one writer paired with the version number from the other. Explain how a Loup `synchronized` class serialises such updates safely and show the store.
+@@@EXPLANATION
+The bug is a torn update: value and version are written in two steps, and another writer runs between them. In a `synchronized class` every `modifier` method runs under the instance's lock, so `set(flag, value)` updates the value and bumps the version as one unit, and readers (also declared `modifier`, so they take the same lock) see either the old pair or the new one (§3-2.4.13). Declaring `implements Sendable` lets the sync thread capture the store. The lock is not reentrant, so one `modifier` must not call another on the same object (`E_SYNCHRONIZED_REENTRANT`). The program applies admin and sync updates and prints consistent snapshots.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class FlagStore implements Sendable {
+    var values: dict[string, bool] = {};
+    var versions: dict[string, int] = {};
+
+    pub modifier func set(flag: string, value: bool, writer: string): void {
+        let v = (this.versions.get(flag) ?? 0) + 1;
+        this.values[flag] = value;
+        this.versions[flag] = v;
+        println(i"  {$ writer $} set {$ flag $}={$ value $} (v{$ v $})");
+    }
+
+    pub modifier func snapshot(flag: string): string {
+        let value = this.values.get(flag) ?? false;
+        let version = this.versions.get(flag) ?? 0;
+        return i"{$ flag $}={$ value $}@v{$ version $}";
+    }
+}
+
+let store = FlagStore();
+let sync = Thread.spawn(func(): void {
+    store.set("new-checkout", false, "sync");
+    store.set("dark-mode", true, "sync");
+});
+store.set("new-checkout", true, "admin");
+sync.join();
+println(store.snapshot("new-checkout"));
+println(store.snapshot("dark-mode"));
+@@@END
+
+@@@ROW ff24cd63-3790-507e-bd52-a22c55efdbe9
+@@@LOUP_TOPIC partitioned work across native threads
+@@@CHECK run
+@@@EXT lphc
+@@@LIB_NAME thermal
+@@@INSTRUCTION
+A thermal camera module produces a 4x8 frame, and we want to compute per-row hot-pixel counts in parallel on a native build without duplicating the frame or adding locks. How does Loup's threading model support memory-efficient partitioning?
+@@@EXPLANATION
+Each thread is handed only the rows it owns and returns a small result (a count per row) through `join()` (§2-1.8.3); nothing is shared and mutated, so no lock is needed. The captured row lists are `Sendable` values; the specification gives a thread its own copy of captured collections, so passing each thread just its slice keeps the copied data proportional to the work it does. The hot-pixel rule is the camera module's own code, so it is a `@mode(portable)` library, `thermal`, that reads a row through a function value; with no lists and no module state it compiles unchanged into the module's freestanding firmware (§1-2.4.7). The main thread assembles the small results. Native files keep statements in `main()`.
+@@@LIB
+@mode(portable)
+
+pub const HOT_LIMIT: int = 60;
+
+pub func countHot(width: int, pixelAt: fn(int): int): int {
+    var n = 0;
+    for (i in 0..width) {
+        if (pixelAt(i) > HOT_LIMIT) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+@@@CODE
+@mode(host.native)
+
+from thermal import (countHot);
+
+func hotPixels(rows: list[list[int]]): list[int] {
+    var counts: list[int] = [];
+    for (row in rows) {
+        counts.push(countHot(row.length(), func(i: int): int => row[i]));
+    }
+    return counts;
+}
+
+func main(): void {
+    let frame = [
+        [20, 21, 80, 85, 22, 23, 24, 90],
+        [19, 20, 21, 22, 23, 24, 25, 26],
+        [70, 71, 72, 20, 21, 22, 23, 75],
+        [30, 31, 99, 98, 97, 32, 33, 34],
+    ];
+    let top = frame.slice(0, 2);
+    let bottom = frame.slice(2, 4);
+    let a = Thread.spawnWith(func(): list[int] { return hotPixels(top); });
+    let b = Thread.spawnWith(func(): list[int] { return hotPixels(bottom); });
+    var perRow: list[int] = [];
+    for (c in a.join()) {
+        perRow.push(c);
+    }
+    for (c in b.join()) {
+        perRow.push(c);
+    }
+    println(i"hot pixels per row: {$ perRow $}");
+}
+@@@END
+
+@@@ROW 03a39057-bdd6-51f9-b1bf-3dc77eb64377
+@@@LOUP_TOPIC refactoring callback APIs into Task-returning functions
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor a callback-style API into an `async func` during code review? The submitted helper is:
+
+```
+func loadAvatar(userId: int, onDone: fn(string): void, onError: fn(string): void): void
+```
+
+and callers nest a second lookup inside `onDone`. I want something maintainable that callers can `await`.
+@@@EXPLANATION
+Replace the two callbacks with a return type: `async func loadAvatar(userId: int): Task[string]` returns the URL, and errors become exceptions that the caller's `await` rethrows (§2-1.1). Nested lookups become sequential `await`s, and one `try`/`catch` replaces every `onError`. During the migration the old signature can stay as a thin adapter over the new function, so existing callers keep working until they are converted. The program shows the adapter, a converted caller, and the error path.
+@@@CODE
+@mode(host.scripted)
+
+class NotFound : Exception {}
+
+async func loadAvatar(userId: int): Task[string] {
+    if (userId <= 0) {
+        throw NotFound(i"no avatar for user {$ userId $}");
+    }
+    return i"https://cdn.example/avatars/{$ userId $}.webp";
+}
+
+async func loadBanner(avatarUrl: string): Task[string] {
+    return avatarUrl.replace("avatars", "banners");
+}
+
+# Legacy adapter: keeps the old callback signature for unconverted callers.
+async func loadAvatarLegacy(userId: int, onDone: fn(string): void, onError: fn(string): void): Task[void] {
+    try {
+        onDone(await loadAvatar(userId));
+    } catch (NotFound as e) {
+        onError(e.message);
+    }
+}
+
+func printDone(url: string): void {
+    println(i"legacy ok: {$ url $}");
+}
+
+func printError(msg: string): void {
+    println(i"legacy error: {$ msg $}");
+}
+
+# Converted caller: no nesting.
+async func profileHeader(userId: int): Task[string] {
+    try {
+        let avatar = await loadAvatar(userId);
+        let banner = await loadBanner(avatar);
+        return i"header: {$ avatar $} + {$ banner $}";
+    } catch (NotFound as e) {
+        return i"header: default ({$ e.message $})";
+    }
+}
+
+await loadAvatarLegacy(42, printDone, printError);
+await loadAvatarLegacy(0, printDone, printError);
+println(await profileHeader(7));
+println(await profileHeader(-3));
+@@@END
+
+@@@ROW 0593bdf9-3089-53a2-bb5c-db13b1d1e2be
+@@@LOUP_TOPIC replacing a Mutex counter with Atomic[int]
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a thread-safe counter in a CLI linter? Each file is linted on its own thread and the warning total is currently guarded by a `Mutex` taken once per warning. I'd like a cheaper but still race-free version.
+@@@EXPLANATION
+For a single integer that threads only add to, an `Atomic[int]` with `fetchAdd` is the cheaper tool: one indivisible operation per update instead of acquiring and releasing a lock (§2-1.8.2). A further optimisation is to count locally in each thread and publish once at the end, which reduces shared updates from one per warning to one per file. Both variants are race-free and `Sendable`. The program lints three files three ways (mutex per warning, atomic per warning, local count plus one atomic add) and shows that the totals agree.
+@@@CODE
+@mode(host.scripted)
+
+let FILES = ["let x = 1;;\nvar  y = 2", "func f() {}\n\n\n", "let ok = true;"];
+
+func warningsIn(src: string): int {
+    var n = 0;
+    if (src.contains(";;")) {
+        n = n + 1;
+    }
+    if (src.contains("  ")) {
+        n = n + 1;
+    }
+    if (src.contains("\n\n\n")) {
+        n = n + 1;
+    }
+    return n;
+}
+
+let viaMutex = Mutex.new(0);
+let viaAtomic = Atomic.new(0);
+let viaBatched = Atomic.new(0);
+
+var threads: list[Thread] = [];
+for (src in FILES) {
+    threads.push(Thread.spawn(func(): void {
+        let found = warningsIn(src);
+        for (i in 0..found) {
+            viaMutex.withLock(func(g: MutexGuard[int]) => g.set(g.get() + 1));
+            viaAtomic.fetchAdd(1);
+        }
+        viaBatched.fetchAdd(found);
+    }));
+}
+for (t in threads) {
+    t.join();
+}
+println(i"mutex per warning:  {$ viaMutex.withLock(func(g: MutexGuard[int]) => g.get()) $}");
+println(i"atomic per warning: {$ viaAtomic.load() $}");
+println(i"atomic per file:    {$ viaBatched.load() $}");
+@@@END
+
+@@@ROW 29ec723a-b9dc-54f7-96d4-ee75be294b66
+@@@LOUP_TOPIC phased orchestration of threads with join barriers
+@@@CHECK run
+@@@INSTRUCTION
+How do you safely orchestrate a two-phase job across threads when phase 2 needs every result of phase 1? Concretely: phase 1 parses three bank-statement files in parallel, phase 2 computes per-account balances in parallel, and nothing in phase 2 may start early.
+@@@EXPLANATION
+Joining is the synchronisation point: phase 1 threads return their parsed rows through `join()`, and the main thread joins all of them before starting any phase 2 thread (§2-1.8.3). The joins are the barrier, and because data moves only through return values there is no shared mutable state to protect. Phase 2 threads each receive the full merged list (a `Sendable` value) and compute one account. The program parses three statements and computes balances for two accounts.
+@@@CODE
+@mode(host.scripted)
+
+struct Txn {
+    account: string;
+    cents: int;
+}
+
+func parseStatement(text: string): list[Txn] {
+    var out: list[Txn] = [];
+    for (line in text.split(";")) {
+        let parts = line.split("=");
+        out.push(Txn(account = parts[0], cents = int(parts[1])));
+    }
+    return out;
+}
+
+func balanceOf(account: string, txns: list[Txn]): int {
+    var total = 0;
+    for (t in txns) {
+        if (t.account == account) {
+            total = total + t.cents;
+        }
+    }
+    return total;
+}
+
+let files = ["chk=5000;sav=200", "chk=-1250", "sav=10000;chk=-300"];
+
+var parsers: list[ThreadHandle[list[Txn]]] = [];
+for (f in files) {
+    parsers.push(Thread.spawnWith(func(): list[Txn] { return parseStatement(f); }));
+}
+var all: list[Txn] = [];
+for (p in parsers) {
+    for (t in p.join()) {
+        all.push(t);
+    }
+}
+println(i"phase 1 done: {$ all.length() $} transactions");
+
+var balancers: list[ThreadHandle[int]] = [];
+let accounts = ["chk", "sav"];
+for (a in accounts) {
+    balancers.push(Thread.spawnWith(func(): int { return balanceOf(a, all); }));
+}
+var i = 0;
+for (b in balancers) {
+    println(i"{$ accounts[i] $}: {$ b.join() $} cents");
+    i = i + 1;
+}
+@@@END
+
+@@@ROW 3481b8be-0714-5cd9-ae76-b2861bb91dd3
+@@@LOUP_TOPIC streaming response serialization with async generators
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize a large JSON array response from an async web handler chunk by chunk instead of building the whole string? Our order-history endpoint can return tens of thousands of orders and each response currently allocates one giant string.
+@@@EXPLANATION
+Make the body an `async gen func` that yields the opening bracket, then one order serialized with `system.json`'s `stringify` per step (with a leading comma after the first), then the closing bracket (§2-1.4). The response writer consumes it with `for await` and sends each chunk as it arrives, so only one order's text exists at a time instead of the whole document. Correct comma placement is handled by a `first` flag inside the generator, which keeps the writer trivial. The program streams three orders and reassembles the chunks only to show the result is valid.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+struct Order {
+    id: int;
+    totalCents: int;
+    status: string;
+}
+
+async gen func orderJson(orders: list[Order]): AsyncIterable[string] {
+    yield "[";
+    var first = true;
+    for (o in orders) {
+        let sep = if (first) { "" } else { "," };
+        first = false;
+        let row: dict[string, Any] = {"id": o.id, "total": o.totalCents, "status": o.status};
+        yield sep + stringify(row);
+    }
+    yield "]";
+}
+
+async func writeResponse(orders: list[Order]): Task[void] {
+    var chunks = 0;
+    var sent = "";
+    for await (chunk in orderJson(orders)) {
+        println(i"send chunk: {$ chunk $}");
+        chunks = chunks + 1;
+        sent = sent + chunk;
+    }
+    println(i"{$ chunks $} chunks, {$ sent.length() $} bytes total");
+}
+
+await writeResponse([
+    Order(id = 9001, totalCents = 2599, status = "shipped"),
+    Order(id = 9002, totalCents = 120, status = "refunded"),
+    Order(id = 9010, totalCents = 74000, status = "pending"),
+]);
+@@@END
+
+@@@ROW 534091f8-0d8d-5324-82a0-c9ad20cae6e8
+@@@LOUP_TOPIC sizing thread fan-out with Thread.hardwareConcurrency()
+@@@CHECK run
+@@@INSTRUCTION
+How do you decide how many threads to use when estimating pi with a Monte-Carlo-style grid sweep in Loup? I don't want one thread per sample, and I'd like the program to adapt to the machine it runs on.
+@@@EXPLANATION
+`Thread.hardwareConcurrency()` reports the number of cores (§2-1.8.3); spawning about that many threads and giving each a contiguous chunk of the work keeps every core busy without paying thread-creation cost per sample. The chunking code must handle a remainder and the case of a single core. Each thread returns its partial count through `join()`, so there is no shared state. The program sweeps a 200x200 grid.
+@@@CODE
+@mode(host.scripted)
+
+let GRID = 200;
+
+func insideCount(rowStart: int, rowEnd: int): int {
+    var inside = 0;
+    for (r in rowStart..rowEnd) {
+        for (c in 0..GRID) {
+            let x = 2 * c + 1;
+            let y = 2 * r + 1;
+            if (x * x + y * y <= 4 * GRID * GRID) {
+                inside = inside + 1;
+            }
+        }
+    }
+    return inside;
+}
+
+var workers = Thread.hardwareConcurrency();
+if (workers < 1) {
+    workers = 1;
+}
+let chunk = GRID / workers;
+var handles: list[ThreadHandle[int]] = [];
+var start = 0;
+var w = 0;
+while (w < workers) {
+    let lo = start;
+    let hi = if (w == workers - 1) { GRID } else { start + chunk };
+    handles.push(Thread.spawnWith(func(): int { return insideCount(lo, hi); }));
+    start = hi;
+    w = w + 1;
+}
+var inside = 0;
+for (h in handles) {
+    inside = inside + h.join();
+}
+let piTimes1000 = inside * 4000 / (GRID * GRID);
+println(i"chunks cover all {$ GRID $} rows: {$ start == GRID $}");
+println(i"pi ~ {$ piTimes1000 / 1000 $}.{$ piTimes1000 % 1000 $}");
+@@@END

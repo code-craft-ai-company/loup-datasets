@@ -1,0 +1,1342 @@
+@@@ROW fe20c236-517e-5da4-9f53-e39051b126b6
+@@@LOUP_TOPIC validating request-referenced files against an allowlist set before reading
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic request validator for a high-traffic download endpoint: a request names a report file, and the server must serve it only if the name is in the published-reports allowlist (loaded once from published.txt at startup), returning 404 for anything else without touching the disk.
+@@@EXPLANATION
+The allowlist is read once at startup into a `set[string]`, so validating a request is a hashed `contains` with no file system access; only names that pass are ever handed to `readText`. That shape is both fast under load and safe: a crafted name such as `../config.env` can never reach the file API because it is not in the set. The handler returns a `(status, body)` tuple so the logic can be exercised without a socket. The demo publishes two reports and serves four requests.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (readLines, writeLines, remove);
+
+func loadAllowlist(path: string): set[string] {
+    var allowed: set[string] = {};
+    for (name in readLines(path)) {
+        if (name.trim().length() > 0) {
+            allowed.add(name.trim());
+        }
+    }
+    return allowed;
+}
+
+writeText("b12_q1.pdf", "%PDF q1");
+writeText("b12_q2.pdf", "%PDF q2");
+writeText("b12_draft.pdf", "%PDF draft");
+writeLines("b12_published.txt", ["b12_q1.pdf", "b12_q2.pdf"]);
+
+let PUBLISHED = loadAllowlist("b12_published.txt");     # once, at startup
+
+func download(name: string): (int, string) {
+    if (not PUBLISHED.contains(name)) {
+        return (404, "not found");
+    }
+    return (200, readText(name));
+}
+
+for (req in ["b12_q2.pdf", "b12_draft.pdf", "../config.env", "b12_q1.pdf"]) {
+    let (status, body) = download(req);
+    println(i"{$ status $} {$ req $} {$ body $}");
+}
+for (p in ["b12_q1.pdf", "b12_q2.pdf", "b12_draft.pdf", "b12_published.txt"]) {
+    remove(p);
+}
+@@@END
+
+@@@ROW 11a46a74-6521-5ba4-bdba-307882325036
+@@@LOUP_TOPIC wrapping dict lookups behind a small typed cache API for async handlers
+@@@CHECK run
+@@@INSTRUCTION
+Several async handlers in our currency service poke at a shared `dict[string, int]` of exchange rates directly with `rates[code]`, and every so often one throws KeyError. What are good practices for wrapping a dict used from async code, and can the wrapper cost next to nothing?
+@@@EXPLANATION
+Wrap the dict in a small API whose methods state intent: `rateFor(code)` returns `Option[int]` via `dict.get`, so a missing currency is a value the handler must handle rather than a `KeyError` thrown deep in a task; `upsert` is the single place that writes. The wrapper adds one method call over the raw dict operation, which is negligible next to the hashed lookup itself. Handlers receive the cache as a parameter instead of reaching for a global, and since the class mutates its dict, writers use `modifier` methods inside `safe { }`, which makes every write visible. Rates are kept as integer basis points, avoiding float rounding.
+@@@CODE
+@mode(host.scripted)
+
+class RateCache {
+    var rates: dict[string, int] = {};
+
+    pub func rateFor(code: string): Option[int] {
+        return this.rates.get(code.toUpperCase());
+    }
+
+    pub modifier func upsert(code: string, basisPoints: int): void {
+        this.rates[code.toUpperCase()] = basisPoints;
+    }
+}
+
+async func convert(cache: RateCache, cents: int, code: string): Task[string] {
+    match cache.rateFor(code) {
+        Some(bp) => { return i"{$ cents $} EUR cents = {$ cents * bp // 10000 $} {$ code $} cents"; }
+        None => { return i"no rate for {$ code $}; quote unavailable"; }
+    }
+}
+
+let cache = RateCache();
+safe {
+    cache.upsert("usd", 10850);
+    cache.upsert("GBP", 8570);
+}
+for (code in ["USD", "gbp", "JPY"]) {
+    println(await convert(cache, 2500, code));
+}
+@@@END
+
+@@@ROW 1d58b7fb-a135-56de-9367-b112f010d2cb
+@@@LOUP_TOPIC deterministic dict iteration order for reproducible serialization
+@@@CHECK run
+@@@INSTRUCTION
+We serialize a symbol table (name → address) from our linker tool into a map file and diff map files between builds. What practices make dict serialization reproducible in Loup, and do I need to sort keys myself?
+@@@EXPLANATION
+A Loup `dict` iterates in insertion order, so `entries()`, `keys()` and printing are deterministic for the same sequence of inserts; there is no per-run hash seed shuffling the output. That makes serialization reproducible as long as the insertion order is itself deterministic. When the inserts come from an unordered source, or when you want the file sorted by name or address regardless of how it was built, sort the entries explicitly before writing. The program builds the same table in two different orders, shows that raw output differs while sorted output is identical, which is the version to diff.
+@@@CODE
+@mode(host.scripted)
+
+func serialize(table: dict[string, int]): string {
+    return [i"{$ name $} {$ addr $}" for (name, addr) in table.entries()].join("\n");
+}
+
+func serializeSorted(table: dict[string, int]): string {
+    var rows = table.entries();
+    rows.sort(func(a: (string, int), b: (string, int)) => a.0.compareTo(b.0));
+    return [i"{$ name $} {$ addr $}" for (name, addr) in rows].join("\n");
+}
+
+var buildA: dict[string, int] = {};
+for ((n, a) in [("main", 4096), ("init", 4352), ("irq_handler", 4608)]) {
+    buildA[n] = a;
+}
+var buildB: dict[string, int] = {};
+for ((n, a) in [("irq_handler", 4608), ("main", 4096), ("init", 4352)]) {
+    buildB[n] = a;
+}
+
+println(i"raw outputs equal:    {$ serialize(buildA) == serialize(buildB) $}");
+println(i"sorted outputs equal: {$ serializeSorted(buildA) == serializeSorted(buildB) $}");
+println(serializeSorted(buildA));
+@@@END
+
+@@@ROW 2301c868-cc42-5353-8664-097326f7ec01
+@@@LOUP_TOPIC per-thread dict results merged on the main thread instead of shared mutable maps
+@@@CHECK run
+@@@INSTRUCTION
+Refactoring advice needed: our packet-statistics tool wants several threads to increment counters in one shared `dict[string, int]` keyed by protocol. In Loup, what's the thread-safe practice for that, and what does the refactored code look like?
+@@@EXPLANATION
+Loup will not let threads share a mutable dict: anything captured by a `Thread.spawnWith` closure is copied (collections are values) or must be `Sendable`, so a worker's increments would only change its own copy. The practice is to give each worker its own local dict, return it from the closure, and merge the per-thread dicts on the main thread with `system.collections.mergeWith`, adding counts for shared keys. No locks are needed and the merge order is fixed, so results are deterministic. The program splits a packet capture into three slices, counts protocols per slice, and merges.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (mergeWith);
+
+func countProtocols(packets: list[string]): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (p in packets) {
+        let proto = p.split(" ")[0];
+        counts[proto] = (counts.get(proto) ?? 0) + 1;
+    }
+    return counts;
+}
+
+let capture = ["TCP 10.0.0.1", "UDP 10.0.0.2", "TCP 10.0.0.3", "ICMP 10.0.0.4",
+               "TCP 10.0.0.5", "UDP 10.0.0.6", "DNS 10.0.0.7", "TCP 10.0.0.8", "UDP 10.0.0.9"];
+let slices = [capture[0:3], capture[3:6], capture[6:9]];
+
+let handles = [Thread.spawnWith(func() => countProtocols(s)) for s in slices];
+var total: dict[string, int] = {};
+for (h in handles) {
+    total = mergeWith(total, h.join(), func(a: int, b: int) => a + b);
+}
+println(total);
+@@@END
+
+@@@ROW 2803d0e9-3ba4-5a73-a33a-bd248b4ad67c
+@@@LOUP_TOPIC string-encoded composite keys for persisted dict lookups
+@@@CHECK run
+@@@INSTRUCTION
+In production our seat-reservation service keeps bookings in a dict keyed by (row, seat), and the same keys must also appear in an append-only bookings file and in log lines that ops grep. What's a robust practice for composite keys in a Loup dict in that situation, and how should the lookups be organised?
+@@@EXPLANATION
+When a composite key has to live outside the program as well, in a file or a log line, the robust practice is to encode it once into a canonical string with a single helper (`seatKey(row, seat)`) and use that string everywhere: as the dict key, in the file, and in the log. Insert and lookup can then never disagree, and the helper is the one place to change the encoding later. The separator matters: `12:4` cannot be confused with `1:24`, which plain concatenation (`"124"`) would allow. Lookups go through `dict.get`, which returns an `Option`, so a free seat is handled with `??` instead of a `KeyError`. The program books two seats, writes and re-reads the bookings file, and answers lookups from the rebuilt dict.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (readLines, remove);
+
+## The one place that knows how a seat key is spelled.
+func seatKey(row: int, seat: int): string {
+    return i"{$ row $}:{$ seat $}";
+}
+
+var seats: dict[string, string] = {};
+seats[seatKey(12, 4)] = "ana";
+seats[seatKey(12, 5)] = "ben";
+
+# The same key is the file format: one "key=holder" line per booking.
+var lines: list[string] = [];
+for ((k, who) in seats.entries()) {
+    lines.push(k + "=" + who);
+}
+writeText("b12_bookings.txt", lines.join("\n") + "\n");
+
+# Reload into a fresh dict.
+var reloaded: dict[string, string] = {};
+for (line in readLines("b12_bookings.txt")) {
+    let parts = line.split("=");
+    reloaded[parts[0]] = parts[1];
+}
+remove("b12_bookings.txt");
+
+for ((row, seat) in [(12, 4), (12, 6), (12, 5)]) {
+    let k = seatKey(row, seat);
+    let holder = reloaded.get(k) ?? "free";
+    println("lookup " + k + ": " + holder);
+}
+println("naive keys collide: " + str(str(1) + str(24) == str(12) + str(4)));
+@@@END
+
+@@@ROW 4a08ca42-317b-5848-8dcf-55b7aee3c0fb
+@@@LOUP_TOPIC compact sets of ints and bitmasks instead of string-keyed dicts
+@@@CHECK run
+@@@INSTRUCTION
+Our badge-reader controller tracks which of 4,000 employee badges entered today and currently stores `dict[string, bool]` with badge numbers as strings. On a device with very little RAM, what practices make that lookup structure leaner while keeping lookups fast?
+@@@EXPLANATION
+Three practices apply. Store only what you need: a `set[int]` of badges that entered expresses "seen today" without a `bool` value per entry. Use the natural key type: an `int` key avoids allocating a string per badge. When the key space is small and dense (0..3999), a bitmask in a list of ints is smaller still: 63 bits per element, 64 ints for 4,000 badges. The program records the same entries in all three structures and checks they agree.
+@@@CODE
+@mode(host.scripted)
+
+let entries = [17, 2048, 17, 3999, 512, 2048];
+
+# Before: dict[string, bool]
+var asDict: dict[string, bool] = {};
+for (b in entries) {
+    asDict[str(b)] = true;
+}
+
+# Better: set[int] holds only the facts
+var asSet: set[int] = {};
+for (b in entries) {
+    asSet.add(b);
+}
+
+# Leanest for a dense 0..3999 range: a bitmask
+let WORD = 63;
+var bits = [0 for i in 0..(4000 + WORD - 1) // WORD];
+for (b in entries) {
+    bits[b // WORD] = bits[b // WORD] | (1 << (b % WORD));
+}
+func seen(b: int): bool {
+    return (bits[b // WORD] & (1 << (b % WORD))) != 0;
+}
+
+println(i"dict entries {$ asDict.length() $}, set entries {$ asSet.length() $}, bitmask words {$ bits.length() $}");
+for (b in [17, 18, 3999]) {
+    println(i"badge {$ b $}: dict={$ asDict.contains(str(b)) $} set={$ asSet.contains(b) $} bits={$ seen(b) $}");
+}
+@@@END
+
+@@@ROW 538b8840-6337-505f-a6dd-d078106b58d4
+@@@LOUP_TOPIC bounded LRU-style cache built on an insertion-ordered dict
+@@@CHECK run
+@@@INSTRUCTION
+Our API gateway caches user profiles in an unbounded dict and memory keeps climbing under load. What are robust practices for a dict-based cache on a high-concurrency server, and how would you bound it with least-recently-used eviction?
+@@@EXPLANATION
+Never let a cache dict grow without a bound. Because a Loup `dict` keeps insertion order, an LRU cache needs no separate linked list: on a hit, remove the key and re-insert it so it moves to the end; when the dict is over capacity, evict the first key, which is the least recently used. Misses go to the loader function, and hit/miss counters make the cache observable. The cache mutates its dict, so its methods are `modifier`s called inside `safe { }`; in a multi-threaded server you would keep one cache per worker rather than share it, since class instances cannot be captured by threads.
+@@@CODE
+@mode(host.scripted)
+
+class LruCache {
+    let capacity: int;
+    var items: dict[string, string] = {};
+    pub var hits: int = 0;
+    pub var misses: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func get(key: string, load: fn(string): string): string {
+        match this.items.remove(key) {                 # Option; also unlinks the key
+            Some(found) => {
+                this.hits = this.hits + 1;
+                this.items[key] = found;                # re-insert: now most recent
+                return found;
+            }
+            None => {}
+        }
+        this.misses = this.misses + 1;
+        let value = load(key);
+        this.items[key] = value;
+        if (this.items.length() > this.capacity) {
+            let oldest = this.items.keys()[0];
+            this.items.remove(oldest);
+        }
+        return value;
+    }
+
+    pub func keysByRecency(): list[string] {
+        return this.items.keys();
+    }
+}
+
+let cache = LruCache(3);
+let fetchProfile = func(id: string) => i"profile:{$ id $}";
+safe {
+    for (id in ["u1", "u2", "u3", "u1", "u4", "u2", "u1"]) {
+        cache.get(id, fetchProfile);
+    }
+}
+println(i"hits={$ cache.hits $} misses={$ cache.misses $} cached={$ cache.keysByRecency() $}");
+@@@END
+
+@@@ROW 71518d5b-47c9-5b9d-b3ac-e791105b6317
+@@@LOUP_TOPIC typed structs instead of dict[string, Any] for async message payloads
+@@@CHECK run
+@@@INSTRUCTION
+Design question: our async job queue passes each job's parameters around as a `dict[string, Any]`, and handlers keep failing on misspelled keys or wrong types. What practices around dicts would make this maintainable, and where does a dict still make sense?
+@@@EXPLANATION
+A `dict[string, Any]` is the right shape at the boundary, for example straight out of `system.json.parse`, but a poor one to pass between handlers: keys are unchecked strings and every value must be converted. The maintainable practice is to convert once, at the edge, into a struct per job type, so handlers get typed fields and a misspelled field is a compile error. Conversion uses `as?`, which returns an `Option`, so bad payloads become clear errors in one place. A dict still fits for open-ended data such as user-supplied labels, which is kept as a `dict[string, string]` field.
+@@@CODE
+@mode(host.scripted)
+
+struct ResizeJob {
+    image: string;
+    width: int;
+    labels: dict[string, string];
+}
+
+func toResizeJob(raw: dict[string, Any]): Result[ResizeJob, string] {
+    let image: Option[string] = match raw.get("image") {
+        Some(v) => v as? string,
+        None => None,
+    };
+    let width: Option[int] = match raw.get("width") {
+        Some(v) => v as? int,
+        None => None,
+    };
+    return match image {
+        None => Err("job.image must be a string"),
+        Some(img) => match width {
+            None => Err("job.width must be an int"),
+            Some(w) => Ok(ResizeJob(image = img, width = w, labels = {"queue": "default"})),
+        },
+    };
+}
+
+async func handleResize(job: ResizeJob): Task[string] {
+    return i"resized {$ job.image $} to {$ job.width $}px (queue {$ job.labels["queue"] $})";
+}
+
+let good: dict[string, Any] = {"image": "cat.png", "width": 320};
+let bad: dict[string, Any] = {"image": "dog.png", "widht": 320};
+for (raw in [good, bad]) {
+    match toResizeJob(raw) {
+        Ok(job) => println(await handleResize(job)),
+        Err(msg) => println(i"rejected job: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW 7841267f-21e9-5cda-9dae-a07cd92a8c1d
+@@@LOUP_TOPIC capped dict growth with explicit admission checks
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-limited IoT hub, a session table keyed by device id is fed by several pipeline stages (pairing, heartbeat, teardown). What are safe practices for orchestrating updates to such a dict so it can't grow past a hard limit or keep entries for devices that left?
+@@@EXPLANATION
+Make every insertion go through one admission function that checks the hard limit and refuses new keys when the table is full (existing keys can still be updated), and make removal explicit in the teardown stage via `dict.remove`, which returns an `Option` so a double teardown is detectable. A periodic sweep drops sessions whose last heartbeat is too old, iterating over a copy of the keys so the dict is not modified while it is being iterated. Each stage is a function with an `edits` parameter, so every call site that can change the table is marked with `edits:`.
+@@@CODE
+@mode(host.scripted)
+
+let MAX_SESSIONS = 3;
+let TIMEOUT = 60;
+
+func pair(edits table: dict[string, int], device: string, now: int): bool {
+    if (not table.contains(device) and table.length() >= MAX_SESSIONS) {
+        return false;
+    }
+    table[device] = now;
+    return true;
+}
+
+func teardown(edits table: dict[string, int], device: string): bool {
+    return table.remove(device).is_some();
+}
+
+func sweep(edits table: dict[string, int], now: int): list[string] {
+    var dropped: list[string] = [];
+    for (device in table.keys()) {             # keys() is a copy: safe to remove inside
+        if (now - table[device] > TIMEOUT) {
+            table.remove(device);
+            dropped.push(device);
+        }
+    }
+    return dropped;
+}
+
+var sessions: dict[string, int] = {};
+for ((device, t) in [("lock-1", 0), ("cam-2", 5), ("bulb-3", 10), ("plug-4", 12)]) {
+    println(i"pair {$ device $}: {$ pair(edits: sessions, device, t) $}");
+}
+println(i"teardown cam-2: {$ teardown(edits: sessions, "cam-2") $}, again: {$ teardown(edits: sessions, "cam-2") $}");
+pair(edits: sessions, "bulb-3", 100);            # heartbeat refresh
+println(i"swept at t=100: {$ sweep(edits: sessions, 100) $}");
+println(i"remaining: {$ sessions $}");
+@@@END
+
+@@@ROW 9bc15543-550c-5a24-b1d8-cc3acb14f6d8
+@@@LOUP_TOPIC building lookup dicts once instead of linear list searches in a library
+@@@CHECK run
+@@@INSTRUCTION
+I maintain a Loup library for country metadata, and `findByIso(code)` does a linear scan over a list of 250 records on every call. What's the practice for making repeated lookups cheap, and does building the index cost much?
+@@@EXPLANATION
+Build the index once and reuse it: a `dict[string, Country]` from ISO code to record turns each lookup into a hash access instead of a scan of up to 250 records. The one-time build is a single pass over the list, which pays for itself after a couple of lookups. In a library, build it at module load (a top-level `let` initializer) or lazily on first use, and expose a function returning `Option[Country]` so unknown codes are explicit. The program counts comparisons for the scan and the dict version on the same queries.
+@@@CODE
+@mode(host.scripted)
+
+struct Country {
+    iso: string;
+    name: string;
+    callingCode: int;
+}
+
+let COUNTRIES = [
+    Country(iso = "DE", name = "Germany", callingCode = 49),
+    Country(iso = "JP", name = "Japan", callingCode = 81),
+    Country(iso = "BR", name = "Brazil", callingCode = 55),
+    Country(iso = "KE", name = "Kenya", callingCode = 254),
+    Country(iso = "CA", name = "Canada", callingCode = 1),
+];
+
+var scanSteps = 0;
+func findByIsoScan(code: string): Option[Country] {
+    for (c in COUNTRIES) {
+        scanSteps = scanSteps + 1;
+        if (c.iso == code) {
+            return Some(c);
+        }
+    }
+    return None;
+}
+
+func buildIndex(items: list[Country]): dict[string, Country] {
+    var idx: dict[string, Country] = {};
+    for (c in items) {
+        idx[c.iso] = c;
+    }
+    return idx;
+}
+let BY_ISO = buildIndex(COUNTRIES);
+
+func findByIso(code: string): Option[Country] {
+    return BY_ISO.get(code.toUpperCase());
+}
+
+let queries = ["CA", "KE", "ca", "XX", "CA"];
+for (q in queries) {
+    findByIsoScan(q.toUpperCase());
+}
+for (q in queries) {
+    match findByIso(q) {
+        Some(c) => println(i"{$ q $} -> {$ c.name $} (+{$ c.callingCode $})"),
+        None => println(i"{$ q $} -> unknown"),
+    }
+}
+println(i"linear scan comparisons: {$ scanSteps $}; dict lookups: {$ queries.length() $}");
+@@@END
+
+@@@ROW c7b50af6-dc5c-5f53-b7a3-14b32b2e67b8
+@@@LOUP_TOPIC system.collections groupBy / mapValues for aggregation instead of hand-rolled loops
+@@@CHECK run
+@@@INSTRUCTION
+Our production billing report builds per-customer totals with three nested loops over invoices and a dict. What are the higher-level practices for aggregating into dicts in Loup that would make this both shorter and less error-prone?
+@@@EXPLANATION
+`system.collections` provides the building blocks: `groupBy(xs, key)` returns a `dict[K, list[T]]` grouping records by a key function, `mapValues(d, f)` transforms every group (here summing amounts), and `filterKeys` keeps only the keys you want. The aggregation then reads as the business rule, "group invoices by customer, sum each group, keep the big accounts", and there is no manual `get(k) ?? 0` bookkeeping to get wrong. Each step returns a new dict, so intermediate results can be printed or tested on their own.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (groupBy, mapValues, filterKeys);
+
+struct Invoice {
+    customer: string;
+    cents: int;
+}
+
+let invoices = [
+    Invoice(customer = "acme", cents = 120000),
+    Invoice(customer = "globex", cents = 4500),
+    Invoice(customer = "acme", cents = 80000),
+    Invoice(customer = "initech", cents = 990000),
+    Invoice(customer = "globex", cents = 3000),
+];
+
+let byCustomer = groupBy(invoices, func(i: Invoice) => i.customer);
+let totals = mapValues(
+    byCustomer,
+    func(group: list[Invoice]) => group.reduce(0, func(acc: int, i: Invoice) => acc + i.cents)
+);
+let bigAccounts = filterKeys(totals, func(c: string) => totals[c] >= 100000);
+
+println(i"invoice counts: {$ mapValues(byCustomer, func(l: list[Invoice]) => l.length()) $}");
+println(i"totals (cents): {$ totals $}");
+println(i"big accounts: {$ bigAccounts.keys() $}");
+@@@END
+
+@@@ROW f0efa829-f0bb-58ad-b592-3f55445ead49
+@@@LOUP_TOPIC refactoring a global mutable dict into an edits-parameter registry
+@@@CHECK run
+@@@INSTRUCTION
+Code review snippet from a Loup plugin host:
+
+    var registry: dict[string, string] = {};
+    func registerPlugin(name: string, version: string): void { registry[name] = version; }
+
+The reviewer says the global dict makes threading and testing harder. What practice would you recommend instead, and show the refactor.
+@@@EXPLANATION
+A module-level `var` dict is shared mutable state: any function can change it, tests interfere with each other through it, and worker threads cannot safely use it (a closure would capture a copy anyway, so updates would be lost silently). The refactor makes the registry an ordinary value owned by the caller and passes it explicitly: mutating functions take `edits registry: dict[string, string]` and call sites write `edits:`, so every change is visible; read-only queries take a plain parameter. Each test can now build its own registry. Threads can be handed a copy for reading without any risk.
+@@@CODE
+@mode(host.scripted)
+
+func registerPlugin(edits registry: dict[string, string], name: string, version: string): Result[void, string] {
+    if (registry.contains(name)) {
+        return Err(i"{$ name $} already registered at {$ registry[name] $}");
+    }
+    registry[name] = version;
+    return Ok(());
+}
+
+func describe(registry: dict[string, string]): string {
+    return [i"{$ n $}@{$ v $}" for (n, v) in registry.entries()].join(", ");
+}
+
+var registry: dict[string, string] = {};
+for ((n, v) in [("markdown", "2.1"), ("spellcheck", "0.9"), ("markdown", "3.0")]) {
+    match registerPlugin(edits: registry, n, v) {
+        Ok(_) => println(i"registered {$ n $}"),
+        Err(msg) => println(i"skipped: {$ msg $}"),
+    }
+}
+println(describe(registry));
+
+# A thread can read its own copy safely.
+let h = Thread.spawnWith(func() => describe(registry).length());
+println(i"worker saw {$ h.join() $} chars of plugin listing");
+@@@END
+
+@@@ROW 163a5d99-8fd2-57cf-9d0b-851d7339bd1d
+@@@LOUP_TOPIC dict vs CaseInsensitiveDictionary vs normalising keys for HTTP headers
+@@@CHECK run
+@@@INSTRUCTION
+For a production HTTP proxy, compare three ways to store request headers: a plain `dict[string, string]`, a plain dict with keys lower-cased by a wrapper, and `structures.case_insensitive_dict.CaseInsensitiveDictionary`. Which would you choose and why?
+@@@EXPLANATION
+A plain dict is case-sensitive, so `Content-Type` and `content-type` are different keys and a lookup with the "wrong" case silently misses: wrong for HTTP, whose header names are case-insensitive. Normalising keys in a small wrapper fixes lookups and keeps static types (`dict[string, string]`), but loses the original spelling unless you store it separately. `CaseInsensitiveDictionary` does the normalisation for you and keeps values as `Any`, so reads need a conversion (`as? string`) and writes go through `modifier` methods inside `safe`. For a proxy that also re-emits headers, the typed wrapper is the maintainable choice; the stdlib class is convenient for quick scripts.
+@@@CODE
+@mode(host.scripted)
+
+from structures.case_insensitive_dict import (CaseInsensitiveDictionary);
+
+let incoming = [("Content-Type", "application/json"), ("X-Request-ID", "r-77"), ("content-type", "text/plain")];
+
+# 1. Plain dict: case-sensitive, duplicate logical header survives.
+var plain: dict[string, string] = {};
+for ((k, v) in incoming) {
+    plain[k] = v;
+}
+println(i"plain: {$ plain.length() $} keys, lookup 'CONTENT-TYPE' -> {$ plain.get("CONTENT-TYPE") ?? "miss" $}");
+
+# 2. Wrapper that normalises keys.
+func put(edits h: dict[string, string], k: string, v: string): void {
+    h[k.toLowerCase()] = v;
+}
+var normalised: dict[string, string] = {};
+for ((k, v) in incoming) {
+    put(edits: normalised, k, v);
+}
+println(i"normalised: {$ normalised.length() $} keys, lookup -> "
+    + i"{$ normalised.get("CONTENT-TYPE".toLowerCase()) ?? "miss" $}");
+
+# 3. Stdlib case-insensitive dictionary (values are Any).
+let ci = CaseInsensitiveDictionary();
+safe {
+    for ((k, v) in incoming) {
+        ci.set(k, v);
+    }
+}
+let ct = ci.get("CONTENT-TYPE");
+println(i"case-insensitive: {$ ci.len() $} keys, lookup -> {$ ct $}");
+@@@END
+
+@@@ROW 3dc31c30-4dde-52b3-98a8-362128c1b6a3
+@@@LOUP_TOPIC dict vs list of pairs vs set when partitioning work across threads
+@@@CHECK run
+@@@INSTRUCTION
+I need to deduplicate and count 10k URLs across four worker threads in a crawler. Compare doing it with a list of (url, count) pairs, with a dict per worker, and with a set for "seen" plus a dict for counts, in terms of maintainability and cost, and show them side by side on a small input.
+@@@EXPLANATION
+A list of pairs needs a linear search per URL to find its pair, so counting is quadratic and the code is fiddly. A `dict[string, int]` per worker makes counting a hashed update and merging a loop over entries, the usual choice. When the question is only "have I seen this before?" (for example to avoid re-crawling), a `set[string]` says exactly that and is cheaper than a dict with dummy values; counts, if needed, live in a separate dict. All three run per worker on its own slice, with results merged on the main thread, because threads get copies of captured collections rather than shared ones.
+@@@CODE
+@mode(host.scripted)
+
+let urls = ["/a", "/b", "/a", "/c", "/b", "/a", "/d", "/c"];
+let slices = [urls[0:4], urls[4:8]];
+
+func countPairs(xs: list[string]): list[(string, int)] {
+    var pairs: list[(string, int)] = [];
+    for (u in xs) {
+        var found = false;
+        for (i in 0..pairs.length()) {
+            if (pairs[i].0 == u) {
+                pairs[i] = (u, pairs[i].1 + 1);
+                found = true;
+            }
+        }
+        if (not found) {
+            pairs.push((u, 1));
+        }
+    }
+    return pairs;
+}
+
+func countDict(xs: list[string]): dict[string, int] {
+    var d: dict[string, int] = {};
+    for (u in xs) {
+        d[u] = (d.get(u) ?? 0) + 1;
+    }
+    return d;
+}
+
+func seenSet(xs: list[string]): set[string] {
+    var s: set[string] = {};
+    for (u in xs) {
+        s.add(u);
+    }
+    return s;
+}
+
+let pairHandles = [Thread.spawnWith(func() => countPairs(s)) for s in slices];
+let dictHandles = [Thread.spawnWith(func() => countDict(s)) for s in slices];
+let setHandles = [Thread.spawnWith(func() => seenSet(s)) for s in slices];
+
+var merged: dict[string, int] = {};
+for (h in dictHandles) {
+    for ((u, n) in h.join().entries()) {
+        merged[u] = (merged.get(u) ?? 0) + n;
+    }
+}
+var seen: set[string] = {};
+for (h in setHandles) {
+    for (u in h.join()) {
+        seen.add(u);
+    }
+}
+println(i"pairs (worker 1): {$ pairHandles[0].join() $}");
+println(i"dict merged:      {$ merged $}");
+println(i"set merged:       {$ seen.length() $} distinct URLs");
+println(i"pairs (worker 2): {$ pairHandles[1].join().length() $} pairs");
+@@@END
+
+@@@ROW 5c6232c2-0dd1-59fc-8923-999380e1f30d
+@@@LOUP_TOPIC dict-based route tables vs if/else chains vs match for request dispatch
+@@@CHECK run
+@@@INSTRUCTION
+For an extensible web server, compare dispatching requests through a `dict[string, fn(...)]` route table, a chain of if/else comparisons, and a `match` on the path. Which one stays extensible as routes grow, and what does each cost?
+@@@EXPLANATION
+An if/else chain compares the path against each route in turn, so dispatch cost grows with the number of routes, and adding a route means editing the chain. `match` on string literals is clearer and checked for a catch-all arm, but it is still a closed list written in one place. A `dict[string, fn(string): string]` route table gives a single hashed lookup per request, and new routes can be registered from other modules at startup without touching the dispatcher, which is what "extensible" means for a server. The trade-off is that the table only handles exact matches; parameterised routes need a second step. The program dispatches the same requests three ways.
+@@@CODE
+@mode(host.scripted)
+
+func health(q: string): string {
+    return "ok";
+}
+
+func users(q: string): string {
+    return i"users matching '{$ q $}'";
+}
+
+func orders(q: string): string {
+    return i"orders for {$ q $}";
+}
+
+# 1. if/else chain
+func dispatchIf(path: string, q: string): string {
+    if (path == "/health") {
+        return health(q);
+    } else if (path == "/users") {
+        return users(q);
+    } else if (path == "/orders") {
+        return orders(q);
+    }
+    return "404";
+}
+
+# 2. match
+func dispatchMatch(path: string, q: string): string {
+    return match path {
+        "/health" => health(q),
+        "/users" => users(q),
+        "/orders" => orders(q),
+        _ => "404",
+    };
+}
+
+# 3. route table, open for registration
+var routes: dict[string, fn(string): string] = {"/health": health, "/users": users};
+routes["/orders"] = orders; # registered later, e.g. by a plugin
+
+func dispatchTable(path: string, q: string): string {
+    match routes.get(path) {
+        Some(handler) => {
+            return handler(q);
+        }
+        None => {
+            return "404";
+        }
+    }
+}
+
+for ((path, q) in [("/users", "ana"), ("/orders", "42"), ("/admin", "")]) {
+    println(i"{$ path $}: if={$ dispatchIf(path, q) $} | match={$ dispatchMatch(path, q) $} | "
+        + i"table={$ dispatchTable(path, q) $}");
+}
+@@@END
+
+@@@ROW 659eed5d-51fc-5252-9ad2-6482082e66ca
+@@@LOUP_TOPIC serializing dicts and sets as compact key=value text vs JSON on a device
+@@@HOST_SIDE file handling on the device's embedded Linux side, which has a real file system; MCU firmware has none
+@@@CHECK run
+@@@INSTRUCTION
+A Linux-based weather station has to persist a `dict[string, int]` of calibration offsets and a `set[string]` of disabled sensors to flash. Compare serializing them as JSON with `system.json` versus a compact line format, looking at size and how each round-trips.
+@@@EXPLANATION
+`system.json.stringify` handles dicts directly and produces standard output that other tools understand, but a set has no JSON type, so it is written as a list, and reading it back means rebuilding the set from that list. A compact `key=value` line format is smaller on flash and trivial to parse, with sets written as a single comma-joined line, at the price of being your own format. Both round-trip in a few lines; JSON needs `getInt`/`Any` handling on the way back, while the line format needs `parseInt` conversions. The program prints both encodings and their sizes, then restores from the compact one.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+from system.text import (parseInt);
+
+let offsets: dict[string, int] = {"temp": -3, "humidity": 2, "pressure": 11};
+var disabled: set[string] = {};
+disabled.add("wind");
+disabled.add("uv");
+
+# JSON: dict maps directly, the set becomes a list.
+var disabledList: list[string] = [];
+for (s in disabled) {
+    disabledList.push(s);
+}
+let doc: dict[string, Any] = {"offsets": offsets, "disabled": disabledList};
+let asJson = stringify(doc);
+
+# Compact line format.
+var lines = [i"{$ k $}={$ v $}" for (k, v) in offsets.entries()];
+lines.push("disabled=" + disabledList.join(","));
+let compact = lines.join("\n");
+
+println(i"json    ({$ asJson.length() $} bytes): {$ asJson $}");
+println(i"compact ({$ compact.length() $} bytes): {$ compact.replace("\n", " | ") $}");
+
+var restoredOffsets: dict[string, int] = {};
+var restoredDisabled: set[string] = {};
+for (line in compact.split("\n")) {
+    let kv = line.split("=");
+    if (kv[0] == "disabled") {
+        for (s in kv[1].split(",")) {
+            restoredDisabled.add(s);
+        }
+    } else {
+        restoredOffsets[kv[0]] = parseInt(kv[1]).unwrap_or(0);
+    }
+}
+println(i"restored: {$ restoredOffsets $}, disabled uv: {$ restoredDisabled.contains("uv") $}");
+@@@END
+
+@@@ROW 8933ff0e-0ae0-5182-bdde-393df9673dfe
+@@@LOUP_TOPIC dict get vs subscript vs contains-then-subscript for missing keys
+@@@CHECK run
+@@@INSTRUCTION
+In code review I keep seeing three patterns for reading a possibly-missing key from a `dict[string, int]` of SKU stock levels: `stock[sku]`, `if (stock.contains(sku)) { stock[sku] }`, and `stock.get(sku) ?? 0`. Compare them at the level of what actually happens, and say which to require.
+@@@EXPLANATION
+`stock[sku]` is a single hashed lookup that throws `KeyError` when the key is missing, appropriate only when absence would be a bug. `contains` followed by `stock[sku]` is correct but performs two lookups and splits the decision across two expressions, which invites the check and the use drifting apart in later edits. `stock.get(sku)` is one lookup returning `Option[int]`; `?? 0` or a `match` handles absence explicitly in the same expression. The review rule that follows: `get` with `??` or `match` for "may be missing", subscript for "must exist". The program runs all three on present and missing SKUs and counts lookups.
+@@@CODE
+@mode(host.scripted)
+
+let stock = {"SKU-1": 12, "SKU-2": 0};
+var lookups = 0;
+
+func subscript(sku: string): string {
+    lookups = lookups + 1;
+    try {
+        return str(stock[sku]);
+    } catch (KeyError as e) {
+        return i"KeyError ({$ e.message $})";
+    }
+}
+
+func checkThenRead(sku: string): int {
+    lookups = lookups + 1;
+    if (stock.contains(sku)) {
+        lookups = lookups + 1;
+        return stock[sku];
+    }
+    return 0;
+}
+
+func viaGet(sku: string): int {
+    lookups = lookups + 1;
+    return stock.get(sku) ?? 0;
+}
+
+for (sku in ["SKU-1", "SKU-9"]) {
+    lookups = 0;
+    let a = subscript(sku);
+    let la = lookups;
+    lookups = 0;
+    let b = checkThenRead(sku);
+    let lb = lookups;
+    lookups = 0;
+    let c = viaGet(sku);
+    println(i"{$ sku $}: subscript={$ a $} ({$ la $} lookup) | contains+subscript={$ b $} ({$ lb $}) | get??={$ c $} "
+        + i"({$ lookups $})");
+}
+@@@END
+
+@@@ROW b3f94bd0-abd0-5fff-afa1-d836abfccf33
+@@@LOUP_TOPIC Option-returning dict lookups vs throwing KeyError at a library boundary
+@@@CHECK run
+@@@INSTRUCTION
+For a library exposing a large unit-conversion table, compare two API styles for unknown units: return `Option[float]` (built on dict.get) or throw KeyError (built on dict[key]). Which scales better for callers that convert thousands of values, and how do callers handle each?
+@@@EXPLANATION
+With an `Option` API, an unknown unit is an ordinary value: a caller converting thousands of values can collect the failures, skip them, or default them in the same loop, and the compiler makes it handle the `None` case. With a throwing API, each unknown unit unwinds the stack to a `catch`; that is fine for "should never happen" cases but awkward and slower when unknowns are routine, and a forgotten `catch` aborts the whole batch. Both are the same single hashed lookup underneath (`get` vs subscript). The program converts a batch with both styles and shows the caller code each needs.
+@@@CODE
+@mode(host.scripted)
+
+let TO_METRES = {"m": 1.0, "km": 1000.0, "ft": 0.3048, "mi": 1609.344};
+
+func toMetresOpt(value: float, unit: string): Option[float] {
+    match TO_METRES.get(unit) {
+        Some(f) => { return Some(value * f); }
+        None => { return None; }
+    }
+}
+
+func toMetresThrow(value: float, unit: string): float {
+    return value * TO_METRES[unit];
+}
+
+let batch = [(5.0, "km"), (12.0, "furlong"), (3.0, "ft"), (1.0, "mi"), (2.0, "league")];
+
+var okOpt = 0;
+var unknownOpt: list[string] = [];
+for ((v, u) in batch) {
+    match toMetresOpt(v, u) {
+        Some(_) => { okOpt = okOpt + 1; }
+        None => { unknownOpt.push(u); }
+    }
+}
+println(i"Option API: {$ okOpt $} converted, unknown units {$ unknownOpt $}");
+
+var okThrow = 0;
+var failures = 0;
+for ((v, u) in batch) {
+    try {
+        toMetresThrow(v, u);
+        okThrow = okThrow + 1;
+    } catch (KeyError as e) {
+        failures = failures + 1;
+    }
+}
+println(i"throwing API: {$ okThrow $} converted, {$ failures $} KeyError(s) caught");
+@@@END
+
+@@@ROW b427c683-9d35-52a6-9715-9cd290627f85
+@@@LOUP_TOPIC value semantics of dicts vs shared class-wrapped maps
+@@@CHECK run
+@@@INSTRUCTION
+In a systems tool that builds a dependency graph, compare passing the graph as a plain `dict[string, list[string]]` with wrapping it in a class. What are the safety implications of each when several functions receive the graph, and how does each one show where mutation happens?
+@@@EXPLANATION
+A dict is a value: assigning it gives the receiver an independent copy (§1-10.3), a plain parameter is a read-only borrow, and a function can only change the caller's dict if its parameter is declared `edits` and the call says `edits:`. So with a plain dict, aliasing surprises are impossible and every mutation is marked at the call site. A class instance is a shared reference: two bindings see the same graph, which is what you want for a long-lived shared model, and Loup makes that safe by requiring `modifier` methods and `safe { }` around mutation. The program shows a copy staying independent, an `edits` function, and the class version where two names see one change.
+@@@CODE
+@mode(host.scripted)
+
+# Plain dict: value semantics.
+var graph: dict[string, list[string]] = {"app": ["net", "log"], "net": ["log"]};
+var snapshot = graph;
+snapshot["log"] = [];
+println(i"original has 'log' key: {$ graph.contains("log") $}; snapshot has it: {$ snapshot.contains("log") $}");
+
+func addEdge(edits g: dict[string, list[string]], src: string, to: string): void {
+    var deps = g.get(src) ?? [];
+    deps.push(to);
+    g[src] = deps;
+}
+addEdge(edits: graph, "log", "fmt");
+println(i"after edits call: {$ graph $}");
+
+# Class: one shared graph, mutation marked with modifier/safe.
+class DepGraph {
+    pub var edges: dict[string, list[string]] = {};
+    pub modifier func add(src: string, to: string): void {
+        var deps = this.edges.get(src) ?? [];
+        deps.push(to);
+        this.edges[src] = deps;
+    }
+}
+let graphA = DepGraph();
+let alias = graphA;
+safe {
+    alias.add("app", "db");
+}
+println(i"seen through the other reference: {$ graphA.edges $}");
+@@@END
+
+@@@ROW c85469a6-08ec-5f7f-b29b-530edb76ad81
+@@@LOUP_TOPIC set of ids vs dict of full records for session membership checks
+@@@CHECK run
+@@@INSTRUCTION
+Our chat server keeps `dict[string, Session]` with full session records just to answer "is this token logged in?" on every message. Compare that with keeping a `set[string]` of active tokens for the hot path, and refactor to the memory-efficient version without losing the session details.
+@@@EXPLANATION
+The question asked on every message is pure membership, which a `set[string]` answers with one hashed `contains` and stores only the tokens. Full `Session` records are needed far less often (on login, on profile display), so they can live in a separate dict that the hot path never touches, or be loaded on demand. The refactor keeps both: the set for the fast check, the dict for details, with one function responsible for keeping them in sync on login and logout. The program processes a burst of messages and shows identical answers from both structures.
+@@@CODE
+@mode(host.scripted)
+
+struct Session {
+    user: string;
+    room: string;
+    loginAt: int;
+}
+
+var details: dict[string, Session] = {};
+var active: set[string] = {};
+
+func login(token: string, s: Session): void {
+    details[token] = s;
+    active.add(token);
+}
+
+func logout(token: string): void {
+    details.remove(token);
+    active.remove(token);
+}
+
+login("t-1", Session(user = "ana", room = "general", loginAt = 100));
+login("t-2", Session(user = "ben", room = "random", loginAt = 120));
+login("t-3", Session(user = "cy", room = "general", loginAt = 130));
+logout("t-2");
+
+let messages = [("t-1", "hi"), ("t-2", "am I in?"), ("t-3", "yo"), ("t-9", "spam")];
+for ((token, text) in messages) {
+    let fast = active.contains(token);
+    let slow = details.contains(token);
+    let verdict = if (fast) { "delivered" } else { "rejected" };
+    println(i"{$ token $} '{$ text $}': {$ verdict $} (set={$ fast $}, dict={$ slow $})");
+}
+println(i"details on demand: {$ details["t-3"].user $} in {$ details["t-3"].room $}");
+@@@END
+
+@@@ROW caea570b-fdde-5010-ba1a-4788bcfbcea2
+@@@LOUP_TOPIC sharded dicts per worker vs one global dict under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+We index log keywords on a box with tight memory using several threads. Compare giving each thread a shard (keywords hashed to a shard by first letter) and keeping shards separate, versus merging everything into one global dict at the end. Which is more extensible and lighter on memory?
+@@@EXPLANATION
+If every thread builds a full dict over all keywords and the results are merged, peak memory holds every partial dict plus the merged one. Sharding by key splits the key space instead: worker *k* only keeps keywords whose shard is *k*, so the shards are disjoint, no merge is needed, and a lookup consults exactly one shard. Adding capacity means adding a shard, which is the extensible part. Here each worker scans the whole input but keeps only its own keys, which bounds what each thread holds. The program builds both layouts and shows that lookups agree.
+@@@CODE
+@mode(host.scripted)
+
+let words = ["error", "timeout", "disk", "error", "auth", "timeout", "error", "zone", "disk"];
+let SHARDS = 3;
+
+func shardOf(w: string): int {
+    return w.scalarAt(0).toInt() % SHARDS;
+}
+
+func buildShard(k: int, xs: list[string]): dict[string, int] {
+    var d: dict[string, int] = {};
+    for (w in xs) {
+        if (shardOf(w) == k) {
+            d[w] = (d.get(w) ?? 0) + 1;
+        }
+    }
+    return d;
+}
+
+let handles = [Thread.spawnWith(func() => buildShard(k, words)) for k in 0..SHARDS];
+let shards = [h.join() for h in handles];
+
+func lookup(w: string): int {
+    return shards[shardOf(w)].get(w) ?? 0;
+}
+
+# The merged alternative for comparison.
+var merged: dict[string, int] = {};
+for (s in shards) {
+    for ((w, n) in s.entries()) {
+        merged[w] = n;
+    }
+}
+
+println(i"shard sizes: {$ [s.length() for s in shards] $}, merged size: {$ merged.length() $}");
+for (w in ["error", "disk", "zone", "cpu"]) {
+    println(i"{$ w $}: sharded={$ lookup(w) $} merged={$ merged.get(w) ?? 0 $}");
+}
+@@@END
+
+@@@ROW d1d98559-905c-51b0-bea4-e742a5b0ad84
+@@@LOUP_TOPIC dict to INI/JSON/CSV serialization trade-offs for CLI exports
+@@@CHECK run
+@@@INSTRUCTION
+A CLI tool exports a `dict[string, int]` of per-user disk usage. Compare writing it as CSV, JSON and INI from Loup at a low level: what does each format need, and which preserves the dict's insertion order and value types?
+@@@EXPLANATION
+All three walk `entries()`, which returns pairs in insertion order, so every format preserves order. CSV is just lines of `key,value` and loses types (everything is text), but is the easiest for spreadsheets. JSON via `system.json.stringifyIndented` keeps numbers as numbers and is the safest for other programs. INI via `data.ini.stringify` needs the nested `dict[string, dict[string, string]]` shape, so values become strings under a section. The program writes all three to strings and prints them.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringifyIndented);
+from data.ini import (stringify);
+
+let usage = {"ana": 5120, "ben": 300, "cy": 88000};
+
+let csv = (["user,mb"] + [i"{$ u $},{$ mb $}" for (u, mb) in usage.entries()]).join("\n");
+let json = stringifyIndented(usage, 2);
+
+var section: dict[string, string] = {};
+for ((u, mb) in usage.entries()) {
+    section[u] = str(mb);                      # INI values are strings
+}
+let ini = stringify({"usage_mb": section});
+
+println("--- csv");
+println(csv);
+println("--- json");
+println(json);
+println("--- ini");
+print(ini);
+@@@END
+
+@@@ROW e556d14e-44d6-5c33-9c54-b64ed06093b4
+@@@LOUP_TOPIC OrderedSet vs set[T] vs list for de-duplication that preserves order
+@@@CHECK run
+@@@INSTRUCTION
+For a library that cleans up tag lists ("rust, Loup, loup, cli, cli"), compare de-duplicating with a `list` and `contains`, with a `set[string]`, and with `structures.ordered_set.OrderedSet`. Which handles large inputs and which keeps first-seen order?
+@@@EXPLANATION
+Using a list with `contains` keeps first-seen order but each check scans the output list, so large inputs become quadratic. A `set[string]` makes each check a hash lookup; to promise first-seen order explicitly, build the output list yourself while consulting the set. `OrderedSet` from the stdlib packages exactly that pattern: `add` returns whether the item was new and `items()` returns them in insertion order, at the cost of holding `Any` values. `system.collections.distinct` is the one-call version for lists. All approaches are shown with case-normalised tags.
+@@@CODE
+@mode(host.scripted)
+
+from structures.ordered_set import (OrderedSet);
+from system.collections import (distinct);
+
+let raw = ["Rust", "Loup", "loup", "cli", "CLI", "async", "loup"];
+let tags = [t.toLowerCase() for t in raw];
+
+# 1. list + contains: ordered, quadratic
+var viaList: list[string] = [];
+for (t in tags) {
+    if (not viaList.contains(t)) {
+        viaList.push(t);
+    }
+}
+
+# 2. set for membership + list for order: linear
+var seen: set[string] = {};
+var viaSet: list[string] = [];
+for (t in tags) {
+    if (not seen.contains(t)) {
+        seen.add(t);
+        viaSet.push(t);
+    }
+}
+
+# 3. stdlib OrderedSet
+let ordered = OrderedSet();
+safe {
+    for (t in tags) {
+        ordered.add(t);
+    }
+}
+
+println(i"list:       {$ viaList $}");
+println(i"set+list:   {$ viaSet $}");
+println(i"OrderedSet: {$ ordered.items() $}");
+println(i"distinct(): {$ distinct(tags) $}");
+@@@END
+
+@@@ROW edd9a685-bda5-5241-bbb6-e427be544039
+@@@LOUP_TOPIC hash lookups in dict/set vs nested-loop joins
+@@@CHECK run
+@@@INSTRUCTION
+A code review found a report that joins 2,000 orders to 2,000 customers with a nested loop. Compare that against a dict keyed by customer id, and show the difference in work done for the same result.
+@@@EXPLANATION
+The nested loop compares every order with every customer until it finds a match: up to orders × customers comparisons. Building a `dict[int, string]` from customer id to name takes one pass over the customers, after which each order is joined with a single hashed lookup, so total work is roughly orders + customers. The results are identical. The program counts comparisons for both on 2,000 × 2,000 synthetic records; even with an early `break`, the nested loop does hundreds of thousands of comparisons against a few thousand dict operations.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    id: int;
+    customerId: int;
+}
+
+let customers = [(id, i"customer-{$ id $}") for id in 0..2000];
+let orders = [Order(id = n, customerId = (n * 7919) % 2000) for n in 0..2000];
+
+# Nested loop join.
+var comparisons = 0;
+var nestedNames: list[string] = [];
+for (o in orders) {
+    for ((cid, name) in customers) {
+        comparisons = comparisons + 1;
+        if (cid == o.customerId) {
+            nestedNames.push(name);
+            break;
+        }
+    }
+}
+
+# Dict join.
+var byId: dict[int, string] = {};
+for ((cid, name) in customers) {
+    byId[cid] = name;
+}
+var dictOps = customers.length();
+var dictNames: list[string] = [];
+for (o in orders) {
+    dictOps = dictOps + 1;
+    dictNames.push(byId[o.customerId]);
+}
+
+println(i"nested loop: {$ comparisons $} comparisons");
+println(i"dict join:   {$ dictOps $} hash operations");
+println(i"same result: {$ nestedNames.join("|") == dictNames.join("|") $}");
+@@@END
+
+@@@ROW 043b1902-52ac-5c07-82be-9c2be895f997
+@@@LOUP_TOPIC dict as an ordered key/value map and safe serialization of its contents
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup and reviewing a teammate's code that builds a `dict[string, int]` and writes it out as JSON. Explain what a dict is in Loup (ordering, keys, missing values) and give me a safe example of building one and serializing it, including a value that must not be serialized.
+@@@EXPLANATION
+A `dict[K, V]` maps unique keys to values and remembers insertion order, so iteration and serialization are deterministic. Reading `d[k]` throws `KeyError` for a missing key, while `d.get(k)` returns an `Option`. Here the keys are plain strings, which keeps them readable in logs and trivially serializable. For serialization, build the output explicitly instead of dumping everything: copy the dict (dicts are values, so the copy is independent), drop sensitive keys with `remove`, and pass the result to `system.json.stringify`. The original dict is unchanged.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+var counters: dict[string, int] = {};
+counters["logins"] = 42;
+counters["failed_logins"] = 3;
+counters["admin_pin"] = 4711;               # must never leave the process
+counters["logins"] = counters["logins"] + 1;
+
+println(i"keys in insertion order: {$ counters.keys() $}");
+println(i"missing key via get: {$ counters.get("signups") ?? 0 $}");
+
+func publicView(stats: dict[string, int]): dict[string, int] {
+    var out = stats;                         # independent copy
+    out.remove("admin_pin");
+    return out;
+}
+
+println(i"serialized: {$ stringify(publicView(counters)) $}");
+println(i"original still has the pin: {$ counters.contains("admin_pin") $}");
+@@@END
+
+@@@ROW 0950c0f2-3850-5c4d-97fd-da59d6038bae
+@@@LOUP_TOPIC building dicts declaratively from lists with fromEntries and comprehensions
+@@@CHECK run
+@@@INSTRUCTION
+Teach me how to build and debug dictionaries declaratively in a Loup library: I want to go from a list of records to a lookup table without manual loops where possible, and see what to print when the table doesn't contain what I expected.
+@@@EXPLANATION
+`system.collections.fromEntries` turns a list of `(key, value)` tuples into a dict, and a list comprehension produces those tuples, so the whole table is one expression. Duplicate keys keep the last value, which is a common source of "missing" records; comparing the input length with `length()` of the dict detects that immediately. For debugging, `repr` prints structural output (strings quoted, `Some`/`None` spelled out), and `keys()` shows exactly what is present. The example builds an employee table from records and diagnoses a duplicate id.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (fromEntries, groupBy);
+
+struct Employee {
+    id: string;
+    name: string;
+}
+
+let staff = [
+    Employee(id = "e1", name = "Ana"),
+    Employee(id = "e2", name = "Ben"),
+    Employee(id = "e2", name = "Bea"),
+    Employee(id = "e3", name = "Cy"),
+];
+
+let byId = fromEntries([(e.id, e.name) for e in staff]);
+println(i"table: {$ byId $}");
+
+if (byId.length() != staff.length()) {
+    let dupes = [k for (k, group) in groupBy(staff, func(e: Employee) => e.id).entries() if group.length() > 1];
+    println(i"debug: {$ staff.length() $} records but {$ byId.length() $} keys; duplicate ids {$ dupes $}");
+}
+println(i"lookup e2: {$ repr(byId.get("e2")) $}, lookup e9: {$ repr(byId.get("e9")) $}");
+@@@END
+
+@@@ROW 10301639-72bd-5adb-be63-0034ab95f456
+@@@LOUP_TOPIC sets as the tool for membership and dedup, built per thread and unioned
+@@@CHECK run
+@@@INSTRUCTION
+Explain sets in Loup to someone who has only used lists, and give a robust example where several threads each collect the distinct error codes from part of a log and the results are combined, on a machine where we can't afford to keep duplicate entries around.
+@@@EXPLANATION
+A `set[T]` holds each value at most once, and `add`, `remove` and `contains` are hashed operations, so it answers "have I seen this?" without scanning. An empty set needs a type annotation (`var s: set[int] = {};`), because a bare `{}` is an empty dict. Sets store only distinct values, which is what keeps memory low when the input repeats heavily. Combining the per-thread sets is a short loop of `add` calls: each thread builds and returns its own set, and the main thread unions them.
+@@@CODE
+@mode(host.scripted)
+
+let log = ["E42 disk", "E17 net", "E42 disk", "W01 slow", "E17 net", "E99 auth", "E42 disk", "E17 net"];
+let parts = [log[0:3], log[3:6], log[6:8]];
+
+func errorCodes(lines: list[string]): set[string] {
+    var codes: set[string] = {};
+    for (l in lines) {
+        let code = l.split(" ")[0];
+        if (code.startsWith("E")) {
+            codes.add(code);
+        }
+    }
+    return codes;
+}
+
+let handles = [Thread.spawnWith(func() => errorCodes(p)) for p in parts];
+var all: set[string] = {};
+for (h in handles) {
+    let partial = h.join();
+    println(i"worker found {$ partial $}");
+    for (c in partial) {
+        all.add(c);
+    }
+}
+println(i"distinct error codes: {$ all.length() $} from {$ log.length() $} lines");
+println(i"E99 seen: {$ all.contains("E99") $}, W01 counted as error: {$ all.contains("W01") $}");
+@@@END
+
+@@@ROW 14b8b2c4-441f-51aa-a424-cba2dea2032e
+@@@LOUP_TOPIC debugging dict contents with repr, keys() and entries() across threads
+@@@CHECK run
+@@@INSTRUCTION
+I'm chasing a bug where a worker thread's `dict[string, int]` of request counts looks right inside the worker but "loses" updates afterwards. Explain the concept behind that in Loup and show low-level ways to inspect dict contents while debugging.
+@@@EXPLANATION
+Dicts are values. A closure given to `Thread.spawnWith` captures a copy of the dict, so updates the worker makes to its copy are invisible to the main thread unless the worker returns the dict; that is the "lost" update. The fix is to return the worker's dict and merge it. For inspection, `println(d)` shows the contents, `repr(d)` gives a structural rendering, `d.keys()` and `d.entries()` list contents in insertion order, and `d.get(k)` shows absence as `None` rather than throwing. The program reproduces the bug and the fix, printing the dicts at each step.
+@@@CODE
+@mode(host.scripted)
+
+var counts: dict[string, int] = {"GET": 0};
+
+# Bug: the worker updates its own copy and returns nothing useful.
+func bumpCopy(snapshot: dict[string, int]): int {
+    var mine = snapshot;
+    mine["GET"] = mine["GET"] + 5;
+    mine["POST"] = 2;
+    return mine.length();
+}
+let lost = Thread.spawnWith(func() => bumpCopy(counts));
+println(i"worker saw {$ lost.join() $} keys; main still has {$ repr(counts) $}");
+
+# Fix: return the worker's dict and merge it.
+func countRequests(methods: list[string]): dict[string, int] {
+    var d: dict[string, int] = {};
+    for (m in methods) {
+        d[m] = (d.get(m) ?? 0) + 1;
+    }
+    return d;
+}
+let h = Thread.spawnWith(func() => countRequests(["GET", "POST", "GET", "DELETE"]));
+let partial = h.join();
+println(i"keys: {$ partial.keys() $}");
+println(i"entries: {$ partial.entries() $}");
+for ((m, n) in partial.entries()) {
+    counts[m] = (counts.get(m) ?? 0) + n;
+}
+println(i"merged: {$ counts $}; PATCH -> {$ repr(counts.get("PATCH")) $}");
+@@@END
+
+@@@ROW 29353073-5196-52b6-ab64-ce424c2eb9f1
+@@@LOUP_TOPIC wrapping a dict in a typed command registry for an extensible CLI
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a dictionary can be the backbone of an extensible CLI in Loup, and give an example of wrapping a dict of command name → handler so new subcommands (and aliases) can be added without touching the dispatcher.
+@@@EXPLANATION
+A dict maps names to values, and in Loup values can be functions, so `dict[string, fn(list[string]): int]` is a ready-made command table: dispatch is a lookup, and an unknown command is `None` from `get`. Wrapping it in a small `CommandRegistry` class keeps registration rules in one place: duplicates are refused, aliases are just extra keys pointing at the same handler, and `help` lists commands in insertion order. Registration mutates the registry, so it is a `modifier` called in `safe { }`. The handlers return exit codes, as a CLI's `main` would.
+@@@CODE
+@mode(host.scripted)
+
+class CommandRegistry {
+    var handlers: dict[string, fn(list[string]): int] = {};
+
+    pub modifier func register(names: list[string], handler: fn(list[string]): int): void {
+        for (n in names) {
+            if (this.handlers.contains(n)) {
+                throw ValueError(i"command '{$ n $}' already registered");
+            }
+            this.handlers[n] = handler;
+        }
+    }
+
+    pub func run(argv: list[string]): int {
+        match this.handlers.get(argv[0]) {
+            Some(handler) => { return handler(argv[1:]); }
+            None => {
+                println(i"unknown command '{$ argv[0] $}'; try one of {$ this.handlers.keys() $}");
+                return 2;
+            }
+        }
+    }
+}
+
+let cli = CommandRegistry();
+safe {
+    cli.register(["status", "st"], func(args: list[string]): int {
+        println("all services up");
+        return 0;
+    });
+    cli.register(["deploy"], func(args: list[string]): int {
+        println(i"deploying {$ args.join(" ") $}");
+        return 0;
+    });
+}
+for (argv in [["st"], ["deploy", "web", "v2.4"], ["rollback"]]) {
+    println(i"exit {$ cli.run(argv) $}");
+}
+@@@END
+
+@@@ROW 2ad1d4ad-9a67-5491-af4c-a7e6a1f61391
+@@@LOUP_TOPIC counting with dict[string, int] wrapped in a small Counter type
+@@@CHECK run
+@@@INSTRUCTION
+Explain, like I'm new to hash maps, what happens when I count things with a dict in Loup, and show a performant word counter wrapped in a tiny Counter type that's careful with memory: no list of every occurrence, just one int per distinct word.
+@@@EXPLANATION
+A dict stores each distinct key once and finds it by hashing, so counting is "look up the key, add one": `counts[w] = (counts.get(w) ?? 0) + 1`, where `get` returns `None` for a word not seen yet. Memory therefore grows with the number of distinct words, not with the number of occurrences, as long as the values are counters rather than lists of occurrences. Wrapping the dict in a `Counter` class gives the operation a name (`add`), keeps the `?? 0` idiom in one place, and offers `top(n)`, which sorts the entries by count. The `add` method changes the object's dict, so it is a `modifier` and is called inside `safe { }`.
+@@@CODE
+@mode(host.scripted)
+
+class Counter {
+    var counts: dict[string, int] = {};
+    pub var total: int = 0;
+
+    pub modifier func add(key: string): void {
+        this.counts[key] = (this.counts.get(key) ?? 0) + 1;
+        this.total = this.total + 1;
+    }
+
+    pub func distinct(): int {
+        return this.counts.length();
+    }
+
+    pub func top(n: int): list[(string, int)] {
+        var ranked = this.counts.entries();
+        ranked.sort(func(a: (string, int), b: (string, int)) => b.1 - a.1);
+        return ranked[:n];
+    }
+}
+
+let text = "the cat and the hat and the bat sat on the mat";
+let words = Counter();
+safe {
+    for (i in 0..200) {                       # the same text many times
+        for (w in text.split(" ")) {
+            words.add(w);
+        }
+    }
+}
+println(i"{$ words.total $} words counted with {$ words.distinct() $} dict entries");
+for ((w, n) in words.top(3)) {
+    println(i"  {$ w $}: {$ n $}");
+}
+@@@END

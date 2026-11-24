@@ -1,0 +1,1329 @@
+@@@ROW 8afae9b7-03f1-53b3-8a9b-225c17a7d8ed
+@@@LOUP_TOPIC value copies when reading module-level collections
+@@@CHECK run
+@@@INSTRUCTION
+Code review on a pricing module: a hot loop reads the module-level `PRICE_TABLE` dict thousands of times, and someone suggested "just copy it into a local first". Explain what assigning a module-level collection to a local actually does in Loup, and when that optimization is right.
+@@@EXPLANATION
+Collections are values: `var local = PRICE_TABLE` makes a copy, so changes to the local never reach the module variable, and changes made to the module variable after the copy are not seen by the local. That is exactly what a snapshot for a hot loop wants (stable data, no repeated global access), and exactly wrong if the loop is meant to update the shared table, in which case it must write the module variable itself. The program takes a snapshot, updates the global during the loop, and shows the snapshot and the global diverge.
+@@@CODE
+@mode(host.scripted)
+
+var priceTable: dict[string, int] = {"espresso": 280, "latte": 390, "mocha": 420};
+
+func totalFor(order: list[string]): int {
+    let snapshot = priceTable;            # copy: stable for this loop
+    var total = 0;
+    for (item in order) {
+        total = total + (snapshot.get(item) ?? 0);
+        priceTable["latte"] = 450;        # a concurrent price update elsewhere
+    }
+    return total;
+}
+
+let order = ["latte", "latte", "espresso", "mocha"];
+println(i"total from snapshot: {$ totalFor(order) $}");
+println(i"latte in module table now: {$ priceTable["latte"] $}");
+var copyOfTable = priceTable;
+copyOfTable["mocha"] = 1;
+println(i"copy mocha {$ copyOfTable["mocha"] $}, module mocha {$ priceTable["mocha"] $}");
+@@@END
+
+@@@ROW 90883374-b374-555a-94ee-875c5798f1dd
+@@@LOUP_TOPIC thread functions reading live module state versus captured copies
+@@@CHECK run
+@@@INSTRUCTION
+Explain, imperatively, the difference between a thread closure capturing a local list and a thread function reading a module-level variable, for a cache-warming tool where the admin can change the target list while workers run. How should the module-level state be wrapped?
+@@@EXPLANATION
+A closure captures local values when it is created, and collections cross into a thread as copies, so the worker sees the list as it was at spawn time. A function that reads a module-level variable reads it when it runs, so it sees later changes, which is what "live" settings want but which also means concurrent writes must be synchronized. Wrapping the live value in an `Atomic` (here a generation number that tells workers to re-read) or a lock makes those reads safe. The program shows a worker using its captured copy and another reading the module state after an update.
+@@@CODE
+@mode(host.scripted)
+
+var targets: list[string] = ["eu-1", "eu-2"];
+let GENERATION: Atomic[int] = Atomic.new(1);
+
+func warmCaptured(snapshot: list[string]): string {
+    return i"captured: {$ snapshot $}";
+}
+
+func warmLive(): string {
+    return i"live (gen {$ GENERATION.load() $}): {$ targets $}";
+}
+
+func updateTargets(next: list[string]): void {
+    targets = next;
+    GENERATION.fetchAdd(1);
+}
+
+let localCopy = targets;
+updateTargets(["eu-1", "eu-2", "us-1"]);
+let a = Thread.spawnWith(func() => warmCaptured(localCopy));
+let b = Thread.spawnWith(func() => warmLive());
+println(a.join());
+println(b.join());
+@@@END
+
+@@@ROW af75e24f-42c0-553e-96d2-db383efb3438
+@@@LOUP_TOPIC the standard library's module-level logger registry
+@@@CHECK run
+@@@INSTRUCTION
+Concisely, how does Loup's own `loup.log` module handle global state? I want every part of my systems tool to share one logger per name, the way a C program uses a static table of loggers.
+@@@EXPLANATION
+`loup.log` keeps a private module-level registry (`var _registry: dict[string, Logger]`) and exposes `getLogger(name)`, which returns the existing logger for a name or creates and registers one. Callers never touch the registry; they hold `Logger` references, and because loggers are class instances, a level set through one reference is seen through every other reference to the same named logger. That is the module-global pattern done right: private state, one accessor, shared objects. The program fetches the "db" logger twice, changes its level once, and logs through the other reference.
+@@@CODE
+@mode(host.scripted)
+
+from loup.log import (getLogger, Level);
+
+let a = getLogger("db");
+let b = getLogger("db");
+println(i"same logger object: {$ a == b $}");
+safe { a.setLevel(Level.WARN); }
+println(i"info enabled via the other reference: {$ b.isInfoEnabled() $}");
+b.info("connection pool resized");
+b.warn("slow query: 2.4 s");
+@@@END
+
+@@@ROW b4a6952b-c3c6-5602-814f-140d4364e93e
+@@@LOUP_TOPIC a process-wide token bucket in a Mutex
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to implement a safe process-wide rate limit for a web server's outbound email (max 5 sends per window) where many request threads share the remaining-token count, which C kept in a `static int` plus a mutex.
+@@@EXPLANATION
+The remaining-token count is the shared state, so it lives inside a module-level `Mutex[int]`: a send takes the lock, checks whether a token is left, takes it, and releases, all in one `withLock` body, so two threads can never both take the last token. A refill function resets the count under the same lock. Keeping the mutex and the count together means there is no way to touch the count without the lock, unlike the C pair of separate globals. The program has eight request threads try to send in one window and refills before a final send.
+@@@CODE
+@mode(host.scripted)
+
+let EMAIL_TOKENS: Mutex[int] = Mutex.new(5);
+
+func trySend(to: string): bool {
+    return EMAIL_TOKENS.withLock(func(g: MutexGuard[int]): bool {
+        if (g.get() == 0) {
+            return false;
+        }
+        g.set(g.get() - 1);
+        return true;
+    });
+}
+
+func refill(): void {
+    EMAIL_TOKENS.withLock(func(g: MutexGuard[int]) {
+        g.set(5);
+    });
+}
+
+var hs: list[ThreadHandle[bool]] = [];
+for (n in 0..8) {
+    hs.push(Thread.spawnWith(func() => trySend(i"user{$ n $}@shop.test")));
+}
+
+var sent = 0;
+for (h in hs) {
+    if (h.join()) {
+        sent = sent + 1;
+    }
+}
+
+println(i"window 1: {$ sent $} sent, {$ 8 - sent $} deferred");
+refill();
+println(i"after refill: send ok = {$ trySend("late@shop.test") $}");
+@@@END
+
+@@@ROW b52edabc-d47d-54d0-8368-6d8f3581b731
+@@@LOUP_TOPIC releasing memory held by module-level state
+@@@CHECK run
+@@@INSTRUCTION
+On a device with very little RAM, our importer keeps a 20,000-row lookup table in a module-level variable, which lives for the whole process like a C `static` array. Explain how long module-level data lives in Loup and how to manage it so the memory is released once the import is done.
+@@@EXPLANATION
+A module-level binding lives as long as the program, so whatever it refers to stays reachable and is never reclaimed while the binding holds it. If the table is needed only during one phase, declare it `var` and replace it with an empty value when the phase ends; the old table then has no references and its memory can be reclaimed. A module-level `let` cannot be replaced, so `let` is the right choice only for data that is needed for the whole run. The program builds the table, uses it, releases it, and reports the row count before and after.
+@@@CODE
+@mode(host.scripted)
+
+var lookup: dict[int, string] = {};
+
+func loadLookup(rows: int): void {
+    var t: dict[int, string] = {};
+    for (i in 0..rows) {
+        t[i] = i"zone-{$ i % 97 $}";
+    }
+    lookup = t;
+}
+
+func importRecords(ids: list[int]): int {
+    var matched = 0;
+    for (id in ids) {
+        if (lookup.contains(id)) {
+            matched = matched + 1;
+        }
+    }
+    return matched;
+}
+
+func releaseLookup(): void {
+    lookup = {};
+}
+
+loadLookup(20000);
+println(i"rows held during import: {$ lookup.length() $}");
+println(i"records matched: {$ importRecords([5, 19999, 20001, 42]) $}");
+releaseLookup();
+println(i"rows held after release: {$ lookup.length() $}");
+@@@END
+
+@@@ROW bd223012-2b1c-5773-a769-5c7799a87dc2
+@@@LOUP_TOPIC accessor functions instead of exported module variables
+@@@CHECK run
+@@@INSTRUCTION
+Our date-formatting library exposes `pub var defaultLocale` so users set it directly, and we can't validate or log changes. Explain why exporting a module variable is a problem for a library, and refactor imperatively to accessor functions.
+@@@EXPLANATION
+A `pub var` lets every importing module assign the library's global at any time, with no validation and no record of who changed it, which is the C `extern` global problem. Keeping the variable private (no `pub`) and exporting `pub func defaultLocale()` and `pub func setDefaultLocale(l)` lets the library validate input, normalize it, and keep its invariants, while users still get a process-wide default. The program refactors the setting, accepts two locales and rejects an unsupported one.
+@@@CODE
+@mode(host.scripted)
+
+class UnsupportedLocale : Exception {}
+# before:  pub var defaultLocale: string = "en-US";
+var defaultLocaleValue: string = "en-US";
+let SUPPORTED = ["en-US", "en-GB", "nb-NO", "de-DE"];
+
+pub func defaultLocale(): string {
+    return defaultLocaleValue;
+}
+
+pub func setDefaultLocale(l: string): void {
+    let normalized = l.replace("_", "-");
+    if (not SUPPORTED.contains(normalized)) {
+        throw UnsupportedLocale(i"locale {$ l $} is not supported");
+    }
+    defaultLocaleValue = normalized;
+}
+
+pub func formatDate(y: int, m: int, d: int): string {
+    let l = defaultLocale();
+    if (l == "en-US") {
+        return i"{$ m $}/{$ d $}/{$ y $}";
+    }
+    return i"{$ d $}.{$ m $}.{$ y $}";
+}
+
+println(formatDate(2026, 11, 18));
+setDefaultLocale("nb_NO");
+println(i"{$ defaultLocale() $}: {$ formatDate(2026, 11, 18) $}");
+try {
+    setDefaultLocale("xx-YY");
+} catch (UnsupportedLocale as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW c38b3fe0-dde6-517d-97a1-15311dc12498
+@@@LOUP_TOPIC module variables shared by interrupt-style handlers in freestanding
+@@@CHECK run
+@@@INSTRUCTION
+Explain, imperatively, how freestanding Loup firmware should wrap a module-level variable that a timer interrupt handler increments and the main loop reads, the way C code shares a `volatile uint32_t ticks`.
+@@@EXPLANATION
+The shared counter is a module-level scalar `var`, but no code should touch it directly: the handler calls `onTick()` and the main loop calls `ticksNow()`, so every access is in one place. On real hardware the handler would be an `@interrupt` function and, if the main loop does a read-modify-write, the access would need an atomic or a brief interrupt mask; in Loup those are explicit (atomics, `@interruptSafe` rules) rather than implied by `volatile`, which only prevents caching. The program's `main`, run on the host as the compile check, simulates eleven timer interrupts and a main loop that samples the tick count.
+@@@CODE
+@mode(freestanding)
+
+var ticks: uint32 = 0u32
+var overflowFlag: bool = false
+
+func onTick(): void {                     # body of the timer interrupt handler
+    ticks = ticks + 1u32
+    if (ticks % 10u32 == 0u32) {
+        overflowFlag = true
+    }
+}
+
+func ticksNow(): uint32 {
+    return ticks
+}
+
+func takeOverflow(): bool {
+    let f = overflowFlag
+    overflowFlag = false
+    return f
+}
+
+func main(): void {
+    for (var i = 0; i < 11; i = i + 1) {
+        onTick()
+    }
+    println(ticksNow())
+    println(takeOverflow())
+    println(takeOverflow())
+}
+@@@END
+
+@@@ROW ca949080-db57-59a3-b2ea-8ce0ff98723f
+@@@LOUP_TOPIC seeded generator objects instead of a global RNG seed
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI's test-data generator uses a module-level `var seed` that every function mutates, like C's hidden `rand()` state, and the output changes depending on call order. Explain the safe refactor using `core.random`'s `Random` objects.
+@@@EXPLANATION
+A global seed couples every caller: adding one random call anywhere shifts every later value. `core.random`'s `Random(seed)` is an object holding its own state, so each generator (users, orders) gets its own seeded instance and produces the same sequence no matter what other code draws. The state changes through `modifier` methods (`intRange`), called inside `safe`. The program generates users and orders with separate generators, then shows that drawing extra values from the order generator does not change the user sequence.
+@@@CODE
+@mode(host.scripted)
+
+from core.random import (Random);
+
+func users(edits r: Random, n: int): list[int] {
+    var ids: list[int] = [];
+    safe { for (i in 0..n) { ids.push(r.intRange(1000, 9999)); } }
+    return ids;
+}
+
+let userGen = Random(7);
+let orderGen = Random(99);
+let first = users(edits: userGen, 3);
+safe {                                      # extra draws elsewhere
+    orderGen.intRange(0, 10);
+    orderGen.intRange(0, 10);
+}
+let fresh = Random(7);
+let again = users(edits: fresh, 3);
+println(i"users: {$ first $}");
+println(i"same seed, unaffected by other draws: {$ again $}");
+@@@END
+
+@@@ROW d1266550-36cc-5192-a26f-88997ab1108c
+@@@LOUP_TOPIC a reusable run-once helper built on Atomic
+@@@CHECK run
+@@@INSTRUCTION
+Implement, idiomatically, a reusable `Once` helper for a production service so several module-level resources (metrics exporter, TLS config, schema cache) are each initialized exactly once, even when first used from several threads at the same time.
+@@@EXPLANATION
+A `Once` object wraps an `Atomic[int]` state: the first caller to win `compareExchange(0, 1)` runs the initializer and then stores 2; others see the state is not 0 and skip it. Because the class's only mutable field is an `Atomic` held in a `let`, it can declare `implements Sendable` and be shared with threads. Each module-level resource gets its own `Once` in a module-level `let`, so the "exactly once" rule is written once instead of per resource. The program has four threads race to use two resources and counts initializations.
+@@@CODE
+@mode(host.scripted)
+
+class Once implements Sendable {
+    let state: Atomic[int] = Atomic.new(0);
+
+    pub func run(init: fn(): void): bool {
+        if (this.state.compareExchange(0, 1).0) {
+            init();
+            this.state.store(2);
+            return true;
+        }
+        return false;
+    }
+}
+
+let INITS: Atomic[int] = Atomic.new(0);
+let EXPORTER_ONCE = Once();
+let SCHEMA_ONCE = Once();
+
+func initExporter(): void {
+    INITS.fetchAdd(1);
+}
+
+func initSchema(): void {
+    INITS.fetchAdd(10);
+}
+
+func handle(n: int): int {
+    EXPORTER_ONCE.run(initExporter);
+    SCHEMA_ONCE.run(initSchema);
+    return n;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (n in 0..4) {
+    hs.push(Thread.spawnWith(func() => handle(n)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+println(i"init counter: {$ INITS.load() $} (1 exporter init + 10 for one schema init)");
+@@@END
+
+@@@ROW d1c61724-3327-5c3b-b3af-018b312790a4
+@@@LOUP_TOPIC module-level memo tables for CLI computations
+@@@CHECK run
+@@@INSTRUCTION
+Explain the high-level idea of a module-level memo table for a CLI that computes directory sizes recursively (many subtrees are asked for repeatedly), and show the speedup in calls for a nested tree.
+@@@EXPLANATION
+A memo table is global state used as a cache: a module-level `dict` from input to result, consulted before computing and filled after. In a CLI that runs one command and exits, the table's lifetime matching the process is exactly right, and functions stay simple because they do not need to pass the cache around. It is still shared mutable state, so it should be private to the module and, if the CLI ever goes multi-threaded, protected by a lock. The program sizes a small tree with and without the memo and counts how many times the size function does real work.
+@@@CODE
+@mode(host.scripted)
+
+let TREE: dict[string, list[string]] = {
+    "/": ["/src", "/docs"], "/src": ["/src/core", "/src/cli"], "/docs": ["/src/core"],
+    "/src/core": [], "/src/cli": ["/src/core"],
+};
+let OWN_SIZE: dict[string, int] = {"/": 1, "/src": 4, "/docs": 12, "/src/core": 200, "/src/cli": 30};
+
+var memo: dict[string, int] = {};
+var work: int = 0;
+
+func size(path: string, useMemo: bool): int {
+    if (useMemo and memo.contains(path)) {
+        return memo[path];
+    }
+    work = work + 1;
+    var total = OWN_SIZE[path];
+    for (child in TREE[path]) {
+        total = total + size(child, useMemo);
+    }
+    if (useMemo) {
+        memo[path] = total;
+    }
+    return total;
+}
+
+let plain = size("/", false);
+let plainWork = work;
+work = 0;
+let cached = size("/", true);
+println(i"size {$ plain $} computed with {$ plainWork $} visits");
+println(i"size {$ cached $} computed with {$ work $} visits using the memo");
+@@@END
+
+@@@ROW e2d50011-ed51-54b1-a2ca-c0e37ca40adb
+@@@LOUP_TOPIC per-endpoint latency histograms in a synchronized object
+@@@CHECK run
+@@@INSTRUCTION
+Our web service keeps latency statistics in a module-level `var latencies: dict[string, list[int]]` that request threads append to. Explain the high-level refactor into a synchronized metrics object that hands out snapshots instead of the live dict.
+@@@EXPLANATION
+A module-level dict appended to from many threads is a data race, and giving callers the live dict lets them mutate it too. A `synchronized class` owns the data, appends under its lock in a `modifier` method, and returns a snapshot (a copy, since collections are values) for reporting, so readers can never observe a half-updated histogram or change it. Bucketing latencies into fixed bins keeps memory constant regardless of traffic. The program records requests for two endpoints from several threads and prints the snapshot.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class LatencyStats implements Sendable {
+    var bins: dict[string, list[int]] = {};
+
+    pub modifier func record(endpoint: string, ms: int): void {
+        if (not this.bins.contains(endpoint)) {
+            this.bins[endpoint] = [0, 0, 0, 0];
+        }
+        var b = 3;
+        if (ms < 200) {
+            b = 2;
+        }
+        if (ms < 50) {
+            b = 1;
+        }
+        if (ms < 10) {
+            b = 0;
+        }
+        this.bins[endpoint][b] = this.bins[endpoint][b] + 1;
+    }
+
+    pub modifier func snapshot(): dict[string, list[int]] {
+        return this.bins;
+    }
+}
+
+let STATS = LatencyStats();
+
+func serve(endpoint: string, samples: list[int]): int {
+    for (ms in samples) {
+        safe {
+            STATS.record(endpoint, ms);
+        }
+    }
+    return samples.length();
+}
+
+let jobs = [("/search", [4, 12, 48, 210]), ("/cart", [3, 3, 70]), ("/search", [9, 300])];
+var hs: list[ThreadHandle[int]] = [];
+for (j in jobs) {
+    hs.push(Thread.spawnWith(func() => serve(j.0, j.1)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+var snap: dict[string, list[int]] = {};
+safe {
+    snap = STATS.snapshot();
+}
+
+for (k in snap.keys()) {
+    println(i"{$ k $}: <10ms {$ snap[k][0] $}, <50 {$ snap[k][1] $}, <200 {$ snap[k][2] $}, slow {$ snap[k][3] $}");
+}
+@@@END
+
+@@@ROW eb7af3b9-7290-5c0a-8677-5d93fdec871b
+@@@LOUP_TOPIC explicit re-initialization of module state after warm restarts
+@@@CHECK run
+@@@INSTRUCTION
+Debugging a freestanding data logger: after a software "warm restart" (jumping back to the start of the main loop without a power cycle), module-level counters still hold their old values and the first report is wrong. Explain how module-level state behaves here and implement an explicit re-initialization.
+@@@EXPLANATION
+Module-level variables are initialized from their constant initializers once, when the image starts; nothing re-runs those initializers if the program restarts its own main loop, so the counters keep whatever they held, just like C `static` variables in `.data` and `.bss` after a jump to the entry point. The fix is to keep every module-level field's initial value in one place and call a `resetState()` function at the start of each restart, which also documents exactly which globals exist. The program's `main`, run on the host as the compile check, runs two logging sessions, the second after a warm restart, first without and then with the reset.
+@@@CODE
+@mode(freestanding)
+
+var samples: int = 0
+var maxReading: int = 0
+
+func resetState(): void {
+    samples = 0
+    maxReading = 0
+}
+
+func logSession(base: int): int {
+    for (var i = 0; i < 3; i = i + 1) {
+        samples = samples + 1
+        let r = base + i * 5
+        if (r > maxReading) {
+            maxReading = r
+        }
+    }
+    return samples
+}
+
+func main(): void {
+    println(logSession(100))
+    println(logSession(20))        # warm restart without reset: counts continue, max stays 110
+    println(maxReading)
+    resetState()
+    println(logSession(20))        # with reset
+    println(maxReading)
+}
+@@@END
+
+@@@ROW 097bee00-16af-5611-9129-5686255f7376
+@@@LOUP_TOPIC change history recorded by module-state setters
+@@@CHECK run
+@@@INSTRUCTION
+How does funnelling every write to a module-level setting through one setter contribute to maintainable debugging in a systems daemon? Our "log retention days" value sometimes changes unexpectedly; show a setter that keeps a bounded history of who changed it and when.
+@@@EXPLANATION
+With a plain global, an unexpected value has no trail. If the variable is private and only `setRetention(days, by)` writes it, the setter can append each change (old value, new value, caller tag, logical time) to a bounded history list, so "who set it to 0?" is answered by printing the history. The history is capped so the debugging aid itself cannot grow without bound. The program changes the setting four times and prints the last three changes.
+@@@CODE
+@mode(host.scripted)
+
+var retentionDays: int = 30;
+var history: list[string] = [];
+var clock: int = 0;
+const HISTORY_CAP: int = 3;
+
+func setRetention(days: int, by: string): void {
+    clock = clock + 1;
+    history.push(i"t{$ clock $}: {$ retentionDays $} -> {$ days $} by {$ by $}");
+    if (history.length() > HISTORY_CAP) {
+        history = history.slice(1, history.length());
+    }
+    retentionDays = days;
+}
+
+func retention(): int {
+    return retentionDays;
+}
+
+setRetention(14, "config reload");
+setRetention(7, "admin api");
+setRetention(0, "cleanup cron");
+setRetention(30, "operator");
+println(i"retention now {$ retention() $} days; recent changes:");
+for (h in history) {
+    println("  " + h);
+}
+@@@END
+
+@@@ROW 24c21a26-e3b1-5a3d-85a5-1aac6a4c8812
+@@@LOUP_TOPIC returning step results instead of a global exit status
+@@@CHECK run
+@@@INSTRUCTION
+Our deployment CLI accumulates its exit status in a module-level `var exitCode` that each step may overwrite, so a later success can mask an earlier failure. How does returning results from each step contribute to safer orchestration? Show both versions.
+@@@EXPLANATION
+A shared mutable status is easy to clobber: step three sets it to 0 and the failure from step two disappears. If each step returns its own result and the orchestrator combines them (here: the worst status wins), the final exit code is computed from all outcomes in one place, and no step can affect another's result. The program runs the same three steps through the global-variable version and the returned-results version.
+@@@CODE
+@mode(host.scripted)
+
+var exitCode: int = 0;
+
+func stepGlobal(name: string, status: int): void {
+    exitCode = status; # overwrites whatever happened before
+}
+
+func stepResult(name: string, status: int): tuple[string, int] {
+    return (name, status);
+}
+
+let plan = [("build", 0), ("migrate", 2), ("restart", 0)];
+for (p in plan) {
+    stepGlobal(p.0, p.1);
+}
+
+println(i"global variable version exits with {$ exitCode $}");
+var worst = 0;
+var failed: list[string] = [];
+for (p in plan) {
+    let r = stepResult(p.0, p.1);
+    if (r.1 > worst) {
+        worst = r.1;
+    }
+    if (r.1 != 0) {
+        failed.push(r.0);
+    }
+}
+
+println(i"returned results version exits with {$ worst $}, failed steps {$ failed $}");
+@@@END
+
+@@@ROW 2ac3d94a-dc96-5932-a8dd-a65b5f91f215
+@@@LOUP_TOPIC an Atomic cursor for dynamic work distribution
+@@@CHECK run
+@@@INSTRUCTION
+How does a single global `Atomic` cursor contribute to scalable work distribution when refactoring a thumbnail job that statically split 100 images across 4 threads (one thread got all the big ones)? Show the dynamic version.
+@@@EXPLANATION
+Static splitting fixes each thread's share up front, so uneven item costs leave some threads idle. With a module-level `Atomic[int]` cursor, each worker repeatedly claims the next index with `fetchAdd(1)` until the cursor passes the end, so faster workers simply claim more items. `fetchAdd` hands out every index exactly once, so no item is skipped or processed twice and no lock is needed. The program processes 20 items of uneven cost on four workers and checks every item was done once.
+@@@CODE
+@mode(host.scripted)
+
+let CURSOR: Atomic[int] = Atomic.new(0);
+const ITEMS: int = 20;
+
+func cost(i: int): int {
+    return if (i < 5) {
+        8
+    } else {
+        1
+    };
+}
+
+func worker(id: int): list[int] {
+    var mine: list[int] = [];
+    while (true) {
+        let i = CURSOR.fetchAdd(1);
+        if (i >= ITEMS) {
+            break;
+        }
+        var spin = 0;
+        for (k in 0..cost(i) * 100) {
+            spin = spin + k;
+        }
+        mine.push(i);
+    }
+    return mine;
+}
+
+var hs: list[ThreadHandle[list[int]]] = [];
+for (w in 0..4) {
+    hs.push(Thread.spawnWith(func() => worker(w)));
+}
+
+var seen: set[int] = set[int]();
+var total = 0;
+for (h in hs) {
+    let got = h.join();
+    total = total + got.length();
+    for (i in got) {
+        seen.add(i);
+    }
+}
+
+println(i"items processed: {$ total $}, distinct: {$ seen.length() $} of {$ ITEMS $}");
+@@@END
+
+@@@ROW 3062d39a-4bf2-527e-8f71-9d1dac0b4261
+@@@LOUP_TOPIC a declarative module-level command table
+@@@CHECK run
+@@@INSTRUCTION
+How does a module-level `let` command table contribute to a declarative CLI design compared with a long `if`/`else` on the command name? Design a small `pkgtool` with `install`, `remove` and `list`, plus generated help.
+@@@EXPLANATION
+A command table is global data: a module-level `let` list of `(name, summary, handler)` entries, initialized once and never reassigned. Dispatch becomes a lookup, help text is generated from the same table so it cannot drift from the real commands, and adding a command is one entry. Handlers are function values with one shared signature. The program dispatches three command lines, including an unknown command that prints the generated help.
+@@@CODE
+@mode(host.scripted)
+
+struct Command {
+    var name: string = "";
+    var summary: string = "";
+    var run: fn(list[string]): string;
+}
+
+func doInstall(args: list[string]): string {
+    return i"installing {$ args $}";
+}
+func doRemove(args: list[string]): string {
+    return i"removing {$ args $}";
+}
+func doList(args: list[string]): string {
+    return "curl 8.4, jq 1.7";
+}
+
+let COMMANDS = [
+    Command(name = "install", summary = "install packages", run = doInstall),
+    Command(name = "remove", summary = "remove packages", run = doRemove),
+    Command(name = "list", summary = "list installed packages", run = doList),
+];
+
+func help(): string {
+    var lines: list[string] = ["usage: pkgtool <command> [args]"];
+    for (c in COMMANDS) {
+        lines.push(i"  {$ c.name $}  {$ c.summary $}");
+    }
+    return lines.join("\n");
+}
+
+func dispatch(argv: list[string]): string {
+    for (c in COMMANDS) {
+        if (c.name == argv[0]) {
+            let f = c.run;
+            return f(argv.slice(1, argv.length()));
+        }
+    }
+    return help();
+}
+
+println(dispatch(["install", "ripgrep", "fd"]));
+println(dispatch(["list"]));
+println(dispatch(["upgrade"]));
+@@@END
+
+@@@ROW 31cedcf0-e0ab-5769-9369-abfd405e623d
+@@@LOUP_TOPIC copy-on-write replacement of a global blocklist
+@@@CHECK run
+@@@INSTRUCTION
+How does a copy-on-write global contribute to safety for a web server's IP blocklist, which every request checks and an admin endpoint occasionally replaces? Wrap the blocklist so readers never see a half-updated set.
+@@@EXPLANATION
+Mutating a shared set in place while requests read it risks a reader seeing a partial update. Copy-on-write avoids that: the admin builds a complete new set off to the side and publishes it by replacing the module-level value in one step under a write lock, while readers take a read lock just long enough to grab the current set (a value copy) and then check membership on their own copy. Readers never block each other, and an update is all-or-nothing. The program checks addresses before and after a replacement.
+@@@CODE
+@mode(host.scripted)
+
+let BLOCK_LOCK: RwLock[int] = RwLock.new(1);
+var blocklist: set[string] = set[string]();
+
+func current(): set[string] {
+    var copy: set[string] = set[string]();
+    BLOCK_LOCK.withRead(func(g: RwLockReadGuard[int]) {
+        nonlocal copy;
+        copy = blocklist;
+    });
+    return copy;
+}
+
+func replaceBlocklist(addrs: list[string]): void {
+    var next: set[string] = set[string]();
+    for (a in addrs) {
+        next.add(a);
+    } # built completely before publishing
+    BLOCK_LOCK.withWrite(func(g: RwLockWriteGuard[int]) {
+        global blocklist;
+        blocklist = next;
+        g.set(g.get() + 1);
+    });
+}
+
+func allowed(ip: string): bool {
+    return not current().contains(ip);
+}
+
+replaceBlocklist(["203.0.113.9", "198.51.100.7"]);
+println(i"203.0.113.9 allowed: {$ allowed("203.0.113.9") $}, 192.0.2.1 allowed: {$ allowed("192.0.2.1") $}");
+replaceBlocklist(["192.0.2.1"]);
+let newAllowed = allowed("203.0.113.9");
+let oldAllowed = allowed("192.0.2.1");
+println(i"after replace: 203.0.113.9 allowed: {$ newAllowed $}, 192.0.2.1 allowed: {$ oldAllowed $}");
+@@@END
+
+@@@ROW 3c8c9fd1-6e65-53c9-9d43-3a6f79a9a17f
+@@@LOUP_TOPIC global accepting flags for graceful shutdown
+@@@CHECK run
+@@@INSTRUCTION
+How do global atomic flags contribute to a safe graceful shutdown in a web server: stop accepting new requests, let in-flight requests finish, then close? Orchestrate it with two module-level atomics.
+@@@EXPLANATION
+Shutdown needs two pieces of process-wide state: whether new requests are accepted, and how many are in flight. Both are module-level `Atomic[int]`s, so every request thread can read and update them without a lock. A request first checks `ACCEPTING`, then increments `IN_FLIGHT`, and decrements it in a `finally`; shutdown flips `ACCEPTING` to 0 and closes only when `IN_FLIGHT` reaches 0. Using atomics avoids the C bug where a plain `static int running` was read stale in another thread. The program admits requests, begins shutdown with one still running, refuses a new one, and closes after the drain.
+@@@CODE
+@mode(host.scripted)
+
+let ACCEPTING: Atomic[int] = Atomic.new(1);
+let IN_FLIGHT: Atomic[int] = Atomic.new(0);
+
+func begin(path: string): bool {
+    if (ACCEPTING.load() == 0) {
+        return false;
+    }
+    IN_FLIGHT.fetchAdd(1);
+    return true;
+}
+
+func finish(): void {
+    IN_FLIGHT.fetchSub(1);
+}
+
+func shutdownReady(): bool {
+    return ACCEPTING.load() == 0 and IN_FLIGHT.load() == 0;
+}
+
+println(i"GET /a admitted: {$ begin("/a") $}");
+println(i"GET /b admitted: {$ begin("/b") $}");
+finish();
+ACCEPTING.store(0);
+println(i"shutdown started; ready to close: {$ shutdownReady() $} ({$ IN_FLIGHT.load() $} in flight)");
+println(i"GET /c admitted: {$ begin("/c") $}");
+finish();
+println(i"after drain; ready to close: {$ shutdownReady() $}");
+@@@END
+
+@@@ROW 41cd1c0b-7170-5134-b2a6-98cfd60c0821
+@@@LOUP_TOPIC const arithmetic folded at compile time
+@@@CHECK run
+@@@INSTRUCTION
+How do `const` declarations contribute to zero-cost optimization in a production protocol encoder? Our packet flags and size limits are recomputed in every call today; show them declared as constants derived from each other.
+@@@EXPLANATION
+A `const` can be computed from other constants (arithmetic, shifts, bitwise operators), and the compiler folds the result, so a derived limit or combined bit mask costs nothing per call and cannot drift from the values it is built from. Unlike a module-level `let`, a `const` has no initialization at run time at all. The program declares flag bits, a combined mask and size limits as constants, then encodes two packets using them.
+@@@CODE
+@mode(host.scripted)
+
+const FLAG_ACK: int = 1 << 0;
+const FLAG_SYN: int = 1 << 1;
+const FLAG_FIN: int = 1 << 2;
+const FLAG_URG: int = 1 << 5;
+const CONTROL_MASK: int = FLAG_ACK | FLAG_SYN | FLAG_FIN;
+const HEADER_BYTES: int = 12;
+const MAX_FRAME: int = 1500;
+const MAX_PAYLOAD: int = MAX_FRAME - HEADER_BYTES;
+
+func encode(flags: int, payload: int): string {
+    if (payload > MAX_PAYLOAD) {
+        return i"payload {$ payload $} exceeds {$ MAX_PAYLOAD $}";
+    }
+    let control = flags & CONTROL_MASK;
+    return i"flags {$ flags $} (control {$ control $}), frame {$ HEADER_BYTES + payload $} bytes";
+}
+
+println(encode(FLAG_SYN | FLAG_ACK, 0));
+println(encode(FLAG_ACK | FLAG_URG, 1400));
+println(encode(FLAG_ACK, 1600));
+@@@END
+
+@@@ROW 4d686eaf-26a9-5778-9c3b-93f102ad9928
+@@@LOUP_TOPIC a module-level interning table mapping strings to ids
+@@@CHECK run
+@@@INSTRUCTION
+How does a module-level interning table contribute to memory efficiency in a CLI that loads 100,000 log events whose "service" field has only a handful of distinct values? Implement the table and compare stored characters.
+@@@EXPLANATION
+Storing the service name in every event repeats the same few strings 100,000 times. A module-level intern table maps each distinct string to a small integer once, and events store the integer; looking the string back up is one list index. The table is global because every loader and printer must agree on the ids, and it is private to the module behind `intern`/`nameOf`. The program loads 100,000 events and compares the characters stored with and without interning.
+@@@CODE
+@mode(host.scripted)
+
+var ids: dict[string, int] = {};
+var names: list[string] = [];
+
+func intern(s: string): int {
+    match ids.get(s) {
+        Some(id) => {
+            return id;
+        },
+        None => {},
+    }
+    names.push(s);
+    ids[s] = names.length() - 1;
+    return names.length() - 1;
+}
+
+func nameOf(id: int): string {
+    return names[id];
+}
+
+let services = ["checkout-api", "inventory-worker", "auth-gateway", "search-indexer"];
+var events: list[int] = [];
+var rawChars = 0;
+for (i in 0..100000) {
+    let s = services[(i * 7) % services.length()];
+    rawChars = rawChars + s.length();
+    events.push(intern(s));
+}
+
+var internedChars = 0;
+for (n in names) {
+    internedChars = internedChars + n.length();
+}
+
+println(i"events: {$ events.length() $}, distinct services: {$ names.length() $}");
+println(i"characters stored: {$ rawChars $} without interning, {$ internedChars $} with");
+println(i"event 12345 service: {$ nameOf(events[12345]) $}");
+@@@END
+
+@@@ROW 54918987-aa67-57d3-8ec4-a69c83503e29
+@@@LOUP_TOPIC startup validation of a global plugin registry
+@@@CHECK run
+@@@INSTRUCTION
+In review we found that a missing plugin registration only surfaced when a user hit that code path. How does validating the module-level registry once at startup contribute to an extensible but safe plugin system? Implement the check.
+@@@EXPLANATION
+An extensible registry lets any number of plugins register, but some capabilities are required. Checking the global registry once, right after registration and before serving anything, turns a missing plugin into an immediate startup failure with a list of what is missing, instead of a runtime surprise. The check reads only module state that is no longer being written, so it needs no synchronization. The program registers plugins, validates successfully, then validates a configuration missing a required capability.
+@@@CODE
+@mode(host.scripted)
+
+class StartupError : Exception {}
+var registry: dict[string, string] = {};
+let REQUIRED = ["storage", "auth", "metrics"];
+
+func register(capability: string, plugin: string): void {
+    registry[capability] = plugin;
+}
+
+func validateRegistry(): void {
+    var missing: list[string] = [];
+    for (r in REQUIRED) {
+        if (not registry.contains(r)) {
+            missing.push(r);
+        }
+    }
+    if (missing.length() > 0) {
+        throw StartupError(i"missing required plugins: {$ missing $}");
+    }
+}
+
+register("storage", "s3-store");
+register("auth", "oidc");
+register("metrics", "prometheus");
+register("cache", "redis");
+validateRegistry();
+println(i"startup ok with {$ registry.length() $} plugins");
+registry = {};
+register("storage", "local-disk");
+try {
+    validateRegistry();
+} catch (StartupError as e) {
+    println(i"startup refused: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 55ad59cf-6c4f-5afa-85f2-13a181aee34c
+@@@LOUP_TOPIC a global leaky-bucket limiter shared by threads
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's locks contribute to a thread-safe production limiter on outgoing API calls, where a leaky bucket's level must be read and updated atomically by many worker threads? Implement it with a module-level synchronized object.
+@@@EXPLANATION
+A leaky bucket has two related values (the current level and the last time it leaked) that must change together, which is a job for a `synchronized class`: `tryAdd` drains according to elapsed logical time and then adds, all inside one `modifier` method under the object's lock. Holding the object in a module-level `let` makes it the single process-wide limiter. Logical time is passed in so the example is deterministic. The program has six threads try to make calls at the same instant and then one more after time passes.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class LeakyBucket implements Sendable {
+    var level: int = 0;
+    var lastTick: int = 0;
+    let capacity: int;
+    let leakPerTick: int;
+
+    new(capacity: int, leakPerTick: int) {
+        this.capacity = capacity;
+        this.leakPerTick = leakPerTick;
+    }
+
+    pub modifier func tryAdd(now: int): bool {
+        let leaked = (now - this.lastTick) * this.leakPerTick;
+        this.level = if (this.level > leaked) {
+            this.level - leaked
+        } else {
+            0
+        };
+        this.lastTick = now;
+        if (this.level >= this.capacity) {
+            return false;
+        }
+        this.level = this.level + 1;
+        return true;
+    }
+}
+
+let LIMITER = LeakyBucket(4, 2);
+
+func callApi(now: int): bool {
+    var ok = false;
+    safe {
+        ok = LIMITER.tryAdd(now);
+    }
+    return ok;
+}
+
+var hs: list[ThreadHandle[bool]] = [];
+for (n in 0..6) {
+    hs.push(Thread.spawnWith(func() => callApi(10)));
+}
+
+var allowed = 0;
+for (h in hs) {
+    if (h.join()) {
+        allowed = allowed + 1;
+    }
+}
+
+println(i"at t=10: {$ allowed $} of 6 calls allowed");
+println(i"at t=12: allowed {$ callApi(12) $}");
+@@@END
+
+@@@ROW 5c6db489-976f-573d-b450-a87a2ba43a17
+@@@LOUP_TOPIC a global idempotency set guarded by atomic blocks
+@@@CHECK run
+@@@INSTRUCTION
+How does an `atomic { }`-guarded global set contribute to validating idempotency in an async payment webhook handler, where the same event id may be delivered twice and handlers interleave at `await` points?
+@@@EXPLANATION
+"Have I seen this event id? If not, record it" must happen as one step, or two deliveries of the same event can both pass the check before either records it. Inside `atomic { }` there are no suspension points (`E_ATOMIC_AWAIT`), so the check and the insert into the module-level set cannot be separated by another task; the slow processing is awaited afterwards. Duplicates are therefore rejected cheaply, before any work. The program delivers five webhook events, two of them duplicates.
+@@@CODE
+@mode(host.scripted)
+
+var seenEvents: set[string] = set[string]();
+var charged: int = 0;
+
+async func charge(amount: int): Task[void] {
+    charged = charged + amount;
+}
+
+async func onWebhook(eventId: string, amount: int): Task[string] {
+    var fresh = false;
+    atomic {
+        if (not seenEvents.contains(eventId)) {
+            seenEvents.add(eventId);
+            fresh = true;
+        }
+    }
+    if (not fresh) {
+        return i"{$ eventId $}: duplicate ignored";
+    }
+    await charge(amount);
+    return i"{$ eventId $}: charged {$ amount $}";
+}
+
+for (ev in [("evt_1", 500), ("evt_2", 1200), ("evt_1", 500), ("evt_3", 300), ("evt_2", 1200)]) {
+    println(await onWebhook(ev.0, ev.1));
+}
+
+println(i"total charged: {$ charged $}, events recorded: {$ seenEvents.length() $}");
+@@@END
+
+@@@ROW 5c857416-aec2-53df-9d8c-283dae51ce25
+@@@LOUP_TOPIC boot-time validation of freestanding calibration constants
+@@@CHECK run
+@@@INSTRUCTION
+How do `const` calibration values plus a boot-time check contribute to debugging a freestanding scale controller? A technician once flashed a build where the zero offset was larger than the full-scale value; the firmware should report that at boot instead of weighing wrong.
+@@@EXPLANATION
+Calibration that never changes at run time belongs in `const` declarations, which cost no RAM and cannot be modified by the program. Relationships between them cannot all be expressed in types, so a `checkCalibration()` called first in the boot path validates them and returns a numeric fault code the board can blink or print; a module-level `var` remembers the fault so later code refuses to weigh. The program's `main`, run on the host as the compile check, boots with a consistent set and shows the readings; the faulty combination is evaluated by the same check with alternative values passed in.
+@@@CODE
+@mode(freestanding)
+
+const ZERO_OFFSET = 812
+const FULL_SCALE = 15400
+const GRAMS_AT_FULL = 5000
+
+var calibrationFault: int = 0
+
+func checkCalibration(zero: int, full: int): int {
+    if (zero >= full) {
+        return 1
+    }
+    if (full - zero < 1000) {
+        return 2
+    }
+    return 0
+}
+
+func grams(raw: int): int {
+    if (calibrationFault != 0) {
+        return -1
+    }
+    return (raw - ZERO_OFFSET) * GRAMS_AT_FULL / (FULL_SCALE - ZERO_OFFSET)
+}
+
+func main(): void {
+    calibrationFault = checkCalibration(ZERO_OFFSET, FULL_SCALE)
+    println(calibrationFault)
+    println(grams(812))
+    println(grams(8106))
+    println(checkCalibration(16000, FULL_SCALE))
+}
+@@@END
+
+@@@ROW 5dc4b189-28a9-5ac1-99be-fd1120fdc0e2
+@@@LOUP_TOPIC packing several global flags into one bitfield variable
+@@@CHECK run
+@@@INSTRUCTION
+How does refactoring three separate global `bool` flags into one `uint32` status word with named masks contribute to an imperative freestanding design that can snapshot or report all flags at once? Show the refactor for a pump controller.
+@@@EXPLANATION
+Separate flag variables must be read one by one, so a report can mix values from different moments, and adding a flag means a new global. A single module-level `uint32` status word holds all flags as bits with named mask constants; setting, clearing and testing are one-line helpers, and the whole status is captured by one read, which is also what a status register or telemetry field wants. The program's `main`, run on the host as the compile check, sets and clears flags and reports the word.
+@@@CODE
+@mode(freestanding)
+
+const ST_RUNNING = 0x1u32
+const ST_DRY_RUN = 0x2u32
+const ST_OVERHEAT = 0x4u32
+
+var status: uint32 = 0u32
+
+func setFlag(mask: uint32): void {
+    status = status | mask
+}
+
+func clearFlag(mask: uint32): void {
+    status = status & (mask ^ 0xFFFFFFFFu32)
+}
+
+func isSet(mask: uint32): bool {
+    return (status & mask) != 0u32
+}
+
+func main(): void {
+    setFlag(ST_RUNNING)
+    setFlag(ST_OVERHEAT)
+    println(status)
+    clearFlag(ST_RUNNING)
+    println(isSet(ST_RUNNING))
+    println(isSet(ST_OVERHEAT))
+    println(status)
+}
+@@@END
+
+@@@ROW 6373eba0-804d-5e88-bb4c-15291a2ec88a
+@@@LOUP_TOPIC a byte-budgeted global response cache
+@@@CHECK run
+@@@INSTRUCTION
+How does sizing a global response cache by total bytes (rather than entry count) contribute to memory efficiency in a web server whose responses range from 200 bytes to 200 KB? Orchestrate inserts and evictions under a 300 KB budget.
+@@@EXPLANATION
+An entry-count limit lets a few huge responses blow the memory budget; a byte budget bounds memory directly. The module-level cache tracks total stored bytes and evicts the oldest entries until a new response fits; a response bigger than the whole budget is not cached at all. Keeping the bookkeeping (entries, order, total) private behind `put`/`get` keeps the invariant `total <= budget` in one place. The program inserts six responses and prints what survives.
+@@@CODE
+@mode(host.scripted)
+
+const BUDGET: int = 300000;
+var cache: dict[string, int] = {}; # path -> size (body omitted)
+var order: list[string] = [];
+var totalBytes: int = 0;
+
+func put(path: string, size: int): string {
+    if (size > BUDGET) {
+        return i"{$ path $}: too large to cache";
+    }
+    while (totalBytes + size > BUDGET) {
+        let oldest = order[0];
+        order = order.slice(1, order.length());
+        totalBytes = totalBytes - cache[oldest];
+        cache.remove(oldest);
+    }
+    cache[path] = size;
+    order.push(path);
+    totalBytes = totalBytes + size;
+    return i"{$ path $}: cached ({$ totalBytes $} bytes used)";
+}
+
+let responses = [
+    ("/", 1200),
+    ("/catalog", 180000),
+    ("/img/hero", 90000),
+    ("/api/cart", 400),
+    ("/report.pdf", 150000),
+    ("/backup.tar", 900000),
+];
+for (r in responses) {
+    println(put(r.0, r.1));
+}
+
+println(i"cached paths: {$ order $}");
+@@@END
+
+@@@ROW 679e9674-ba78-57c6-a08f-993a8d20b0d3
+@@@LOUP_TOPIC a declarative global middleware chain
+@@@CHECK run
+@@@INSTRUCTION
+How does declaring the web server's middleware chain once as a module-level list contribute to a declarative implementation, compared with each handler calling auth, logging and compression helpers by hand?
+@@@EXPLANATION
+A module-level `let` list of middleware functions states the processing order in one place; the dispatcher runs every request through the list, so handlers cannot forget a step and the order is the same for all routes. Each middleware is a function value with one signature (request in, request or rejection out), and it is easy to add one. Since the list is never reassigned after startup, all requests can read it without coordination. The program runs three requests through a three-step chain.
+@@@CODE
+@mode(host.scripted)
+
+struct Req {
+    var path: string = "";
+    var token: string = "";
+    var log: list[string] = [];
+    var rejected: string = "";
+}
+
+func authenticate(r: Req): Req {
+    var out = r;
+    if (r.path.startsWith("/admin") and r.token != "secret") {
+        out.rejected = "401";
+    }
+    out.log.push("auth");
+    return out;
+}
+
+func rateLimit(r: Req): Req {
+    var out = r;
+    if (r.path == "/expensive") {
+        out.rejected = "429";
+    }
+    out.log.push("rate");
+    return out;
+}
+
+func stamp(r: Req): Req {
+    var out = r;
+    out.log.push("stamp");
+    return out;
+}
+
+let MIDDLEWARE: list[fn(Req): Req] = [authenticate, rateLimit, stamp];
+
+func dispatch(r: Req): string {
+    var cur = r;
+    for (m in MIDDLEWARE) {
+        cur = m(cur);
+        if (cur.rejected != "") {
+            return i"{$ cur.rejected $} after {$ cur.log $}";
+        }
+    }
+    return i"200 after {$ cur.log $}";
+}
+
+println(dispatch(Req(path = "/home")));
+println(dispatch(Req(path = "/admin/users", token = "guess")));
+println(dispatch(Req(path = "/expensive")));
+@@@END
+
+@@@ROW 70e68f73-1cbe-5be7-bf44-7edcbb1a1b87
+@@@LOUP_TOPIC capacity-limited global registries
+@@@CHECK run
+@@@INSTRUCTION
+On a device with a hard memory ceiling, how does a capacity-limited module-level registry of sensor drivers contribute to safe extensibility? Validate registrations against the limit and against duplicate bus addresses.
+@@@EXPLANATION
+An unbounded global registry lets a misconfiguration (a loop that registers drivers repeatedly) exhaust memory. Declaring the capacity as a `const` and validating every registration (capacity left, address free) keeps the module-level registry bounded and consistent, and each rejection says why. The registry stays extensible: any number of driver types can register, up to the limit. The program registers drivers until it hits a duplicate address and then the capacity limit.
+@@@CODE
+@mode(host.scripted)
+
+class RegistryFull : Exception {}
+class AddressInUse : Exception {}
+const MAX_DRIVERS: int = 4;
+var drivers: dict[int, string] = {};
+
+func registerDriver(addr: int, name: string): void {
+    if (drivers.contains(addr)) {
+        throw AddressInUse(i"bus address {$ addr $} already used by {$ drivers[addr] $}");
+    }
+    if (drivers.length() >= MAX_DRIVERS) {
+        throw RegistryFull(i"cannot add {$ name $}: limit {$ MAX_DRIVERS $} reached");
+    }
+    drivers[addr] = name;
+}
+
+let requests = [
+    (0x40, "ina219"),
+    (0x76, "bme280"),
+    (0x40, "ina219-b"),
+    (0x29, "vl53l0x"),
+    (0x1E, "hmc5883"),
+    (0x68, "mpu6050"),
+];
+for (r in requests) {
+    try {
+        registerDriver(r.0, r.1);
+        println(i"registered {$ r.1 $}");
+    } catch (AddressInUse as e) {
+        println(i"rejected: {$ e.message $}");
+    } catch (RegistryFull as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+
+println(i"drivers: {$ drivers.length() $}/{$ MAX_DRIVERS $}");
+@@@END
+
+@@@ROW 728063ec-807b-5a3a-ae2f-fe16cdb4f2ae
+@@@LOUP_TOPIC a metrics facade over global atomics
+@@@CHECK run
+@@@INSTRUCTION
+How does wrapping a web server's global counters behind a small metrics facade contribute to a high-level design? Handlers should call `metrics.inc("http_requests")`, and the facade should render Prometheus-style text from the module-level atomics.
+@@@EXPLANATION
+Handlers should not know where counters live; a facade with `inc(name)` and `render()` hides the module-level storage (a fixed dictionary of `Atomic[int]` values created at startup), validates names, and produces the exposition format in one place. Because the dictionary is created once and never resized, threads can read it freely, and each counter update is an atomic `fetchAdd`. The program counts requests from three threads and renders the text.
+@@@CODE
+@mode(host.scripted)
+
+class UnknownMetric : Exception {}
+
+let COUNTERS: dict[string, Atomic[int]] = {
+    "http_requests_total": Atomic.new(0),
+    "http_errors_total": Atomic.new(0),
+    "bytes_sent_total": Atomic.new(0),
+};
+
+func inc(name: string, by: int): void {
+    match COUNTERS.get(name) {
+        Some(c) => {
+            c.fetchAdd(by);
+        },
+        None => {
+            throw UnknownMetric(name);
+        },
+    }
+}
+
+func render(): string {
+    var lines: list[string] = [];
+    for (k in COUNTERS.keys()) {
+        lines.push(i"{$ k $} {$ COUNTERS[k].load() $}");
+    }
+    return lines.join("\n");
+}
+
+func handler(status: int, bytes: int): int {
+    inc("http_requests_total", 1);
+    if (status >= 500) {
+        inc("http_errors_total", 1);
+    }
+    inc("bytes_sent_total", bytes);
+    return status;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (r in [(200, 1500), (200, 800), (503, 120)]) {
+    hs.push(Thread.spawnWith(func() => handler(r.0, r.1)));
+}
+for (h in hs) {
+    h.join();
+}
+println(render());
+@@@END
+
+@@@ROW 763b9e3e-9b64-5ef8-b888-56ebd7dc70d1
+@@@LOUP_TOPIC scoped toggling of a global maintenance flag
+@@@CHECK run
+@@@INSTRUCTION
+How does wrapping a global "maintenance mode" flag in a scoped object contribute to safety in a web server? Today, an admin task sets the module-level flag and forgets to clear it when the migration throws; show a version where the flag is restored automatically.
+@@@EXPLANATION
+The flag lives in a module-level `Atomic[int]` so request threads can read it at any time. Turning it on through a `Closeable` object used in a `with` block ties the "on" period to the block: `close()` restores the previous value on every exit path, including an exception from the migration (§1-6.6). The previous value is saved, so nested maintenance windows restore correctly. The program runs one successful and one failing migration and checks the flag after each.
+@@@CODE
+@mode(host.scripted)
+
+class MigrationError : Exception {}
+let MAINTENANCE: Atomic[int] = Atomic.new(0);
+
+class MaintenanceWindow implements Closeable {
+    let previous: int;
+    new() {
+        this.previous = MAINTENANCE.load();
+        MAINTENANCE.store(1);
+    }
+
+    pub func close(): void {
+        MAINTENANCE.store(this.previous);
+    }
+}
+
+func serving(): string {
+    return if (MAINTENANCE.load() == 1) {
+        "503 maintenance"
+    } else {
+        "200"
+    };
+}
+
+func migrate(name: string, fail: bool): void {
+    with (w = MaintenanceWindow()) {
+        println(i"  during {$ name $}: requests get {$ serving() $}");
+        if (fail) {
+            throw MigrationError(i"{$ name $} failed at step 3");
+        }
+    }
+}
+
+migrate("add-index", false);
+println(i"after add-index: {$ serving() $}");
+try {
+    migrate("split-table", true);
+} catch (MigrationError as e) {
+    println(i"error: {$ e.message $}");
+}
+
+println(i"after failed split-table: {$ serving() $}");
+@@@END

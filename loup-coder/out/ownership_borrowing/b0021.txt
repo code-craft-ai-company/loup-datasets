@@ -1,0 +1,1698 @@
+@@@ROW abb45471-49e1-5515-b99a-229fc2f7ca78
+@@@LOUP_TOPIC replacing copy-and-return state updates with an object updated in place
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor a request-stats module in a busy single-threaded web server where every handler does `stats = recordHit(stats, route)`, returning a whole new dict each time? I want the update to happen in place on one shared object without losing track of where it happens.
+@@@EXPLANATION
+Returning a new dict per hit copies the whole table every request, because collections are values (§1-10.3). The refactor moves the table into a `RouteStats` class: handlers share one instance, and `hit(route)` is a `modifier` method that increments the entry in place (`this.counts[route] = ...` writes the field's own storage). Callers mark each update with `safe { }` (§3-2.4.11–12), so the update sites stay easy to find, and the performance cost per hit becomes a single dict store. The program serves a burst of requests with the refactored object.
+@@@CODE
+@mode(host.scripted)
+
+## Before: func recordHit(stats: dict[string, int], route: string): dict[string, int] { var s = stats; ...; return s; }
+
+class RouteStats {
+    var counts: dict[string, int] = {};
+    var total: int = 0;
+
+    pub modifier func hit(route: string): void {
+        this.counts[route] = (this.counts.get(route) ?? 0) + 1;
+        this.total = this.total + 1;
+    }
+
+    pub func top(): string {
+        var best = "";
+        var bestN = 0;
+        for (r in this.counts.keys()) {
+            if (this.counts[r] > bestN) {
+                best = r;
+                bestN = this.counts[r];
+            }
+        }
+        return i"{$ best $} ({$ bestN $} of {$ this.total $})";
+    }
+}
+
+let stats = RouteStats();
+
+func handle(route: string): string {
+    safe {
+        stats.hit(route);
+    }
+    return i"200 {$ route $}";
+}
+
+for (r in ["/", "/search", "/search", "/cart", "/search", "/"]) {
+    handle(r);
+}
+println(i"busiest route: {$ stats.top() $}");
+@@@END
+@@@ROW b5e42870-0134-5092-a0c1-53dafb607a13
+@@@LOUP_TOPIC an allocation-free histogram type with in-place updates
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a library `Histogram` type so `observe(value)` allocates nothing and queries like `percentile(p)` cost nothing extra for readers? Show the Loup design.
+@@@EXPLANATION
+Allocate the bucket list once in the constructor; `observe` is a `modifier` that increments one bucket in place, so it allocates nothing per call (§3-2.4.11). Queries are ordinary methods: they only read, so callers can use them anywhere without `safe`, and helpers that take the histogram as a plain or `borrow` parameter read it with no copy or count (§3-2.4.1). Only callers that record values mark the calls with `safe { }`. The program records 1,000 latency samples and asks for p50 and p99.
+@@@CODE
+@mode(host.scripted)
+
+class Histogram {
+    let bucketMs: int;
+    var buckets: list[int] = [];
+    var count: int = 0;
+
+    new(bucketMs: int, n: int) {
+        this.bucketMs = bucketMs;
+        for (i in 0..n) {
+            this.buckets.push(0);
+        }
+    }
+
+    pub modifier func observe(ms: int): void {
+        var b = ms / this.bucketMs;
+        if (b >= this.buckets.length()) {
+            b = this.buckets.length() - 1;
+        }
+        this.buckets[b] = this.buckets[b] + 1;
+        this.count = this.count + 1;
+    }
+
+    pub func percentile(p: int): int {
+        let target = this.count * p / 100;
+        var seen = 0;
+        for (i in 0..this.buckets.length()) {
+            seen = seen + this.buckets[i];
+            if (seen >= target) {
+                return (i + 1) * this.bucketMs;
+            }
+        }
+        return this.buckets.length() * this.bucketMs;
+    }
+}
+
+func report(borrow h: Histogram): string {
+    return i"p50 <= {$ h.percentile(50) $} ms, p99 <= {$ h.percentile(99) $} ms";
+}
+
+let latency = Histogram(10, 50);
+safe {
+    for (i in 0..1000) {
+        latency.observe((i * 37) % 120 + (if (i % 100 == 0) { 300 } else { 0 }));
+    }
+}
+println(report(borrow latency));
+@@@END
+@@@ROW bd3766ff-6d41-5332-b501-a9a5302f4efe
+@@@LOUP_TOPIC a shared build context that steps add warnings to
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a multi-step build CLI (lint, compile, package) in Loup so each step can add warnings and errors to one shared context, and the run aborts robustly once errors appear, without steps poking at each other's state?
+@@@EXPLANATION
+Give the run one `BuildContext` object and pass it to each step as `edits` in a `safe func`, so every step's signature declares that it may add diagnostics (§3-2.4.9, §3-2.4.12). The context's lists change only through `warn` and `error` `modifier` methods (§3-2.4.11), and the orchestrator checks `failed()` between steps to stop early. Steps never reference one another; they communicate only through the context's methods. The program runs the steps with an error in the compile step, so packaging is skipped.
+@@@CODE
+@mode(host.scripted)
+
+class BuildContext {
+    var warnings: list[string] = [];
+    var errors: list[string] = [];
+
+    pub modifier func warn(step: string, msg: string): void {
+        this.warnings.push(i"{$ step $}: {$ msg $}");
+    }
+
+    pub modifier func error(step: string, msg: string): void {
+        this.errors.push(i"{$ step $}: {$ msg $}");
+    }
+
+    pub func failed(): bool {
+        return this.errors.length() > 0;
+    }
+
+    pub func summary(): string {
+        return i"{$ this.warnings.length() $} warning(s), {$ this.errors.length() $} error(s)";
+    }
+}
+
+safe func lint(edits ctx: BuildContext, files: list[string]): void {
+    for (f in files) {
+        if (f.contains("TODO")) {
+            ctx.warn("lint", i"{$ f $} has a TODO");
+        }
+    }
+}
+
+safe func compile(edits ctx: BuildContext, files: list[string]): void {
+    for (f in files) {
+        if (f.endsWith(".broken")) {
+            ctx.error("compile", i"{$ f $} failed to parse");
+        }
+    }
+}
+
+safe func package(edits ctx: BuildContext): void {
+    println("packaging app.tar.gz");
+    ctx.warn("package", "unsigned build");
+}
+
+let files = ["main.lp", "util.lp TODO", "net.broken"];
+let ctx = BuildContext();
+safe {
+    lint(edits: ctx, files);
+    compile(edits: ctx, files);
+    if (ctx.failed()) {
+        println("aborting before package");
+    } else {
+        package(edits: ctx);
+    }
+}
+println(ctx.summary());
+@@@END
+@@@ROW bf510451-6fe1-5423-9fda-49b516bd909d
+@@@LOUP_TOPIC a synchronized recent-requests ring shared by request threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement a thread-safe "last N requests" buffer for a `host.native` web server's debug page, where every worker thread records requests and an admin endpoint reads them?
+@@@EXPLANATION
+Make the buffer a `synchronized class implements Sendable`: its `var` list and index change behind a shared reference, and each `modifier` method runs under the instance lock, so concurrent records cannot interleave (§3-2.4.13, §2-1.8.1). The read for the debug page is also a `modifier` so it runs under the lock and returns a consistent copy; the returned list is a value, so the admin endpoint holds no reference into the ring. Threads capture the buffer, which stays alive while any of them holds it. The program has three workers record requests and then reads the latest five.
+@@@CODE
+@mode(host.native)
+
+synchronized class RecentRequests implements Sendable {
+    let capacity: int;
+    var slots: list[string] = [];
+    var next: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func record(line: string): void {
+        if (this.slots.length() < this.capacity) {
+            this.slots.push(line);
+        } else {
+            this.slots[this.next] = line;
+        }
+        this.next = (this.next + 1) % this.capacity;
+    }
+
+    pub modifier func latest(): list[string] {
+        var out: list[string] = [];
+        for (i in 0..this.slots.length()) {
+            out.push(this.slots[(this.next + i) % this.slots.length()]);
+        }
+        return out;
+    }
+}
+
+func main(): void {
+    let recent = RecentRequests(5);
+    var threads: list[Thread] = [];
+    for (w in 0..3) {
+        threads.push(Thread.spawn(func(): void {
+            for (i in 0..4) {
+                recent.record(i"w{$ w $} GET /item/{$ i $}");
+            }
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    let lines = recent.latest();
+    println(i"{$ lines.length() $} recent requests kept");
+}
+@@@END
+@@@ROW e2baea0d-a200-520b-8c1d-a3d52648bf72
+@@@LOUP_TOPIC serializing Atomic counters into a metrics payload
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize live counters from a `host.native` web server into a JSON metrics payload at scale, when the counters are `Atomic` fields that request threads keep bumping?
+@@@EXPLANATION
+Each counter is an `Atomic[int]` field of a `Sendable` metrics object, the only way shared counters may change across threads (§2-1.8.1). Serialization reads each counter once with `load()` into local values, then formats them; the locals are plain values that cannot change while the string is built. Separate `load()`s are each atomic but not a joint snapshot, which is fine for monitoring counters; if fields must agree with each other, keep them in a `synchronized class` and serialize in one `modifier` method instead. The program runs workers, then serializes the counters.
+@@@CODE
+@mode(host.native)
+
+class ServerMetrics implements Sendable {
+    pub let requests: Atomic[int] = Atomic.new(0);
+    pub let errors: Atomic[int] = Atomic.new(0);
+    pub let bytes: Atomic[int] = Atomic.new(0);
+}
+
+func q(s: string): string {
+    return "\"" + s + "\"";
+}
+
+func toJson(m: ServerMetrics): string {
+    let r = m.requests.load();
+    let e = m.errors.load();
+    let b = m.bytes.load();
+    return "{" + q("requests") + i": {$ r $}, " + q("errors") + i": {$ e $}, " + q("bytes") + i": {$ b $}}";
+}
+
+func main(): void {
+    let metrics = ServerMetrics();
+    var threads: list[Thread] = [];
+    for (w in 0..4) {
+        threads.push(Thread.spawn(func(): void {
+            for (i in 0..50) {
+                metrics.requests.fetchAdd(1);
+                metrics.bytes.fetchAdd(1200);
+                if ((i + w) % 25 == 0) {
+                    metrics.errors.fetchAdd(1);
+                }
+            }
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    println(toJson(metrics));
+}
+@@@END
+@@@ROW 227aec38-8f94-5bb3-9c89-3d347d8974ce
+@@@LOUP_TOPIC pitfalls with getters, aliases, non-reentrant locks and unchecked element stores
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls with mutable state inside objects in Loup when you're optimizing for a tight memory budget, and how do I avoid them? I've been bitten by "my update didn't stick" and by two components unexpectedly sharing state.
+@@@EXPLANATION
+Pitfall 1: changing a collection returned by a getter. A getter's result is a copy (§1-10.3), so `var g = obj.items(); g.push(x)` does not change the object; add a `modifier` method instead. Pitfall 2: unintended sharing. Two fields or bindings holding the same class instance see each other's changes; give each owner its own instance (a `copy()` method) or use a struct. Pitfall 3: in a `synchronized class`, a `modifier` calling another `modifier` on `this` deadlocks, because the lock is not reentrant (the specification names this `E_SYNCHRONIZED_REENTRANT`). Pitfall 4: forgetting that an element store into a collection field (`this.cache[k] = v`) changes the object too, so the method doing it must be a `modifier`. The program demonstrates pitfalls 1 and 2 and their fixes.
+@@@CODE
+@mode(host.scripted)
+
+class Buffer {
+    var lines: list[string] = [];
+    pub func items(): list[string] {
+        return this.lines;
+    }
+    pub modifier func add(line: string): void {
+        this.lines.push(line);
+    }
+    pub func copy(): Buffer {
+        let b = Buffer();
+        safe {
+            for (l in this.lines) {
+                b.add(l);
+            }
+        }
+        return b;
+    }
+}
+
+println("pitfall 1: mutating a getter's result");
+let log = Buffer();
+var view = log.items();
+view.push("lost");
+println(i"  log has {$ log.items().length() $} line(s); fix: use the modifier");
+safe {
+    log.add("kept");
+}
+println(i"  log has {$ log.items().length() $} line(s)");
+
+println("pitfall 2: two components sharing one object");
+let shared0 = Buffer();
+let uartLog = shared0;
+let spiLog = shared0;
+safe {
+    uartLog.add("uart ready");
+}
+println(i"  spiLog unexpectedly has {$ spiLog.items().length() $} line(s)");
+let spiOwn = shared0.copy();
+safe {
+    uartLog.add("uart rx");
+}
+println(i"  after copy(): spiOwn has {$ spiOwn.items().length() $}, uartLog has {$ uartLog.items().length() $}");
+@@@END
+@@@ROW 8e2905c0-a079-56a7-89fa-3a82334f6ddd
+@@@LOUP_TOPIC pitfalls orchestrating shared device state in firmware-style code
+@@@LIB_NAME robot
+@@@CHECK run
+@@@INSTRUCTION
+I'm orchestrating several device objects (motor, LED, buzzer) from a main loop on a robot. What pitfalls do people hit with mutable object state in Loup in this kind of code, and what's the high-level way to avoid them?
+@@@EXPLANATION
+First pitfall: exposing state as `pub var` so the main loop assigns it directly, which bypasses the clamp a `modifier` would apply; keep the fields private and change them only through modifiers (§3-2.4.11). Second: giving helper functions more access than they need; a check like `balanced` takes the motors as plain parameters, so it provably cannot change them, and only functions that must change a device take it `edits`. Third: commanding a device after it has been shut down; make shutdown a `takes` method, so any later use of the binding is `E_USE_AFTER_TAKE` at compile time. Each device is a `unique class` with one owner, so the loop calls modifiers directly without `safe` blocks. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness drives both motors through three commands, one of which exceeds the right motor's limit, then shuts them down.
+@@@LIB
+@mode(portable)
+
+pub unique class Motor {
+    let maxRpm: int;
+    var rpm: int = 0;
+
+    new(maxRpm: int) {
+        this.maxRpm = maxRpm;
+    }
+
+    ## The only way to set the speed: clamped, so no caller can bypass validation.
+    pub modifier func drive(rpm: int): void {
+        this.rpm = if (rpm > this.maxRpm) { this.maxRpm } else { rpm };
+    }
+
+    pub func speed(): int {
+        return this.rpm;
+    }
+
+    ## Shutting down consumes the motor; returns the speed it stopped from.
+    pub takes func shutdown(): int {
+        return this.rpm;
+    }
+}
+
+pub unique class Led {
+    var on: bool = false;
+    pub modifier func set(on: bool): void {
+        this.on = on;
+    }
+    pub func isOn(): bool {
+        return this.on;
+    }
+}
+
+## Reads the motors only: no verb, so it cannot change them.
+pub func balanced(left: Motor, right: Motor): bool {
+    return left.speed() == right.speed();
+}
+@@@CODE
+@mode(host.scripted)
+
+from robot import (Motor, Led, balanced);
+
+unique let left = Motor(3000);
+unique let right = Motor(2500);
+unique let status = Led();
+for (cmd in [1200, 2800, 0]) {
+    left.drive(cmd);
+    right.drive(cmd);
+    status.set(cmd > 0);
+    println(i"cmd {$ cmd $}: left {$ left.speed() $}, right {$ right.speed() $}, " +
+        i"led {$ status.isOn() $}, balanced {$ balanced(left, right) $}");
+}
+println(i"left stopped from {$ left.shutdown() $} rpm");
+println(i"right stopped from {$ right.shutdown() $} rpm");
+# left.drive(100);   // E_USE_AFTER_TAKE: the motor was shut down
+@@@END
+@@@ROW aa39bf6b-d764-562b-8ea0-2871ac2719f2
+@@@LOUP_TOPIC pitfalls wrapping state: pub var fields, lost getter writes and captured objects
+@@@CHECK run
+@@@INSTRUCTION
+I'm wrapping a CLI's configuration in a `Config` class so plugins can extend it. Which pitfalls around state inside objects should I expect in Loup, and what does a robust wrapper look like?
+@@@EXPLANATION
+Pitfall 1: `pub var` fields. Any code in a safe context can assign them directly, bypassing the validation your modifiers do; make fields private and expose `modifier` methods. Pitfall 2: handing out internal collections through getters and expecting plugin writes to stick; getters return copies (§1-10.3), so plugins must call modifiers. Pitfall 3: closures that capture the config object keep it alive and can mutate it later (through a `safe` block) from wherever the closure is called; register such callbacks deliberately and keep their mutations behind the same modifiers. The program shows a wrapper with private fields, validated modifiers, and a plugin hook that goes through them.
+@@@CODE
+@mode(host.scripted)
+
+class Config {
+    var values: dict[string, string] = {};
+    var rejected: list[string] = [];
+
+    pub modifier func set(key: string, value: string): bool {
+        if (key.length() == 0 or value.contains("\n")) {
+            this.rejected.push(key);
+            return false;
+        }
+        this.values[key] = value;
+        return true;
+    }
+
+    pub func get(key: string): string {
+        return this.values.get(key) ?? "";
+    }
+
+    pub func keys(): list[string] {
+        var out: list[string] = [];
+        for (k in this.values.keys()) {
+            out.push(k);
+        }
+        return out;
+    }
+
+    pub func rejectedKeys(): list[string] {
+        return this.rejected;
+    }
+}
+
+let cfg = Config();
+let plugins: list[fn(edits Config): void] = [
+    func(edits c: Config): void {
+        safe {
+            c.set("theme", "dark");
+        }
+    },
+    func(edits c: Config): void {
+        safe {
+            c.set("", "oops");
+        }
+    },
+];
+for (p in plugins) {
+    p(edits: cfg);
+}
+var keys = cfg.keys();
+keys.push("not-really-added");
+println(i"keys: {$ cfg.keys() $}, theme={$ cfg.get("theme") $}, rejected {$ cfg.rejectedKeys().length() $}");
+@@@END
+@@@ROW 073930de-3d81-596e-98a2-f040ab90eb13
+@@@LOUP_TOPIC parameter verbs deciding who may call modifier methods
+@@@CHECK run
+@@@INSTRUCTION
+Describe how ownership and interior mutability relate in Loup, as it matters for implementing a library of shared counters: which functions may call a counter's `modifier` methods, which may keep the counter, and how is that tied to memory safety?
+@@@EXPLANATION
+The parameter verbs decide what a function may do with a counter it receives (§3-2.4.9). With the default `reads`, it may look but not call modifiers (`E_READS_MUTATION`). With `edits`, it may call modifiers, inside a `safe func`, and the caller acknowledges `edits:`. With `shares`, it may keep the counter after returning, and that kept reference keeps the object alive under ARC, so a retained counter can never dangle (§1-8.1.1). Interior mutability is therefore always attached to a visible ownership decision. The program has one function of each kind.
+@@@CODE
+@mode(host.scripted)
+
+class Counter {
+    pub let name: string;
+    var n: int = 0;
+    new(name: string) {
+        this.name = name;
+    }
+    pub modifier func inc(): void {
+        this.n = this.n + 1;
+    }
+    pub func value(): int {
+        return this.n;
+    }
+}
+
+func show(c: Counter): string {
+    return i"{$ c.name $}={$ c.value() $}";
+}
+
+safe func bump(edits c: Counter, times: int): void {
+    for (i in 0..times) {
+        c.inc();
+    }
+}
+
+class Dashboard {
+    var tracked: list[Counter] = [];
+    pub modifier func track(shares c: Counter): void {
+        this.tracked.push(c);
+    }
+    pub func render(): string {
+        var parts: list[string] = [];
+        for (c in this.tracked) {
+            parts.push(show(c));
+        }
+        return parts.join(" ");
+    }
+}
+
+let logins = Counter("logins");
+let dash = Dashboard();
+safe {
+    dash.track(shares: logins);
+    bump(edits: logins, 3);
+}
+println(i"reads view: {$ show(logins) $}");
+println(i"dashboard (kept reference): {$ dash.render() $}");
+@@@END
+@@@ROW 084c87b1-9b81-5d97-ad1b-fae7d92f39f0
+@@@LOUP_TOPIC the Sendable rule as the boundary of interior mutability across threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Describe the relationship between interior mutability and memory safety once threads are involved, for a memory-constrained parallel image filter in `host.native`. What is allowed to change inside a shared object, and what isn't?
+@@@EXPLANATION
+Within one thread, `modifier` methods and `safe` contexts are a compile-time proof that changes to a shared object are deliberate. That proof stops at a thread boundary, so Loup narrows what can change inside an object that threads share: the class must implement `Sendable`, and every mutable field must be `Atomic[T]`, `Mutex[T]` or `RwLock[T]` (`E_SENDABLE_UNPROTECTED_VAR`), or the class must be `synchronized` (§2-1.8.1, §3-2.4.13). Plain `var` fields cannot be changed concurrently, which rules out torn or lost writes, and shared objects stay alive while any thread holds them. The program filters image rows in parallel, with only an atomic "rows done" counter shared and the pixel data returned as values.
+@@@CODE
+@mode(host.native)
+
+class FilterProgress implements Sendable {
+    pub let rowsDone: Atomic[int] = Atomic.new(0);
+}
+
+func blurRow(row: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..row.length()) {
+        let l = if (i > 0) { row[i - 1] } else { row[i] };
+        let r = if (i + 1 < row.length()) { row[i + 1] } else { row[i] };
+        out.push((l + row[i] * 2 + r) / 4);
+    }
+    return out;
+}
+
+func main(): void {
+    let image = [[0, 0, 255, 0, 0], [10, 20, 30, 40, 50], [255, 255, 0, 255, 255]];
+    let progress = FilterProgress();
+    var handles: list[ThreadHandle[list[int]]] = [];
+    for (row in image) {
+        handles.push(Thread.spawnWith(func(): list[int] {
+            let out = blurRow(row);
+            progress.rowsDone.fetchAdd(1);
+            return out;
+        }));
+    }
+    for (h in handles) {
+        println(h.join());
+    }
+    println(i"rows done: {$ progress.rowsDone.load() $}");
+}
+@@@END
+@@@ROW 46d62a24-c45d-52b3-bdfc-4024e1daf3a1
+@@@LOUP_TOPIC a synchronized work queue that threads claim tasks from
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Explain how interior mutability relates to memory safety when several `host.native` threads orchestrate work through one shared queue object: threads claim tasks from it and report results back into it.
+@@@EXPLANATION
+The queue's contents must change while every thread holds the same reference, which is interior mutability across threads. A `synchronized class implements Sendable` makes that safe: each `modifier` method (`claim`, `finish`) runs under the instance lock, so two threads can never claim the same task or corrupt the results dict, and the object stays alive while any thread references it (§3-2.4.13, §2-1.8.1). `claim` returns `Option[string]`, so an empty queue is an explicit `None` and workers exit their loop cleanly. The program runs three workers over seven tasks.
+@@@CODE
+@mode(host.native)
+
+synchronized class WorkQueue implements Sendable {
+    var pending: list[string] = [];
+    var results: dict[string, int] = {};
+
+    pub modifier func add(task: string): void {
+        this.pending.push(task);
+    }
+
+    pub modifier func claim(): Option[string] {
+        if (this.pending.length() == 0) {
+            return None;
+        }
+        return Some(this.pending.pop());
+    }
+
+    pub modifier func finish(task: string, result: int): void {
+        this.results[task] = result;
+    }
+
+    pub modifier func doneCount(): int {
+        return this.results.length();
+    }
+}
+
+func main(): void {
+    let q = WorkQueue();
+    for (t in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]) {
+        q.add(t);
+    }
+    var workers: list[ThreadHandle[int]] = [];
+    for (w in 0..3) {
+        workers.push(Thread.spawnWith(func(): int {
+            var mine = 0;
+            while (true) {
+                match q.claim() {
+                    Some(task) => {
+                        q.finish(task, task.length());
+                        mine = mine + 1;
+                    },
+                    None => break,
+                }
+            }
+            return mine;
+        }));
+    }
+    var claimed = 0;
+    for (h in workers) {
+        claimed = claimed + h.join();
+    }
+    println(i"claimed {$ claimed $}, finished {$ q.doneCount() $}");
+}
+@@@END
+@@@ROW 50f89b8e-2f64-5641-9f44-db0fad080d9c
+@@@LOUP_TOPIC handing a mutable session object to a new owner with takes
+@@@LIB_NAME flashsession
+@@@CHECK run
+@@@INSTRUCTION
+In a firmware-update flow on an embedded gateway, a `FlashSession` object accumulates written blocks and is finally handed to a verifier. Describe how ownership transfer relates to the object's mutable state: once the verifier owns it, the writer must not be able to add more blocks. Keep it extensible for a future "resume" step.
+@@@EXPLANATION
+While the writer owns the session, it adds blocks through the `modifier` method `write`; the session is a `unique class`, so it has one owner and no `safe` block is needed (§1-8.11). Handing it to the verifier with a `takes` parameter transfers ownership: the writer's binding is consumed and any later `write` is `E_USE_AFTER_TAKE` at compile time (§3-2.4.9). So the period during which the writer may mutate the object is delimited by ownership, not by a run-time flag. A future "resume" step fits the same shape: a function that takes the session and returns it, handing ownership back explicitly. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness writes three blocks and verifies them; the commented line is the write the compiler rejects.
+@@@LIB
+@mode(portable)
+
+pub const MAX_BLOCKS: int = 16;
+
+pub unique class FlashSession {
+    pub let imageId: int;
+    pub var count: int = 0;
+    var blocks: buffer[int, 16];
+
+    new(imageId: int) {
+        this.imageId = imageId;
+    }
+
+    pub modifier func write(checksum: int): void {
+        this.blocks[this.count] = checksum;
+        this.count = this.count + 1;
+    }
+
+    pub func digest(): int {
+        var d = 0;
+        for (i in 0..this.count) {
+            d = (d * 31 + this.blocks[i]) % 65521;
+        }
+        return d;
+    }
+}
+
+pub enum Verdict { Verified(int), Mismatch(int) }
+
+## The verifier takes ownership: the writer can no longer add blocks.
+pub func verify(takes s: FlashSession, expected: int): Verdict {
+    if (s.digest() == expected) {
+        return Verdict.Verified(s.count);
+    }
+    return Verdict.Mismatch(s.digest());
+}
+@@@CODE
+@mode(host.scripted)
+
+from flashsession import (FlashSession, Verdict, verify);
+
+unique let session = FlashSession(231);
+session.write(101);
+session.write(202);
+session.write(303);
+match verify(takes: session, 38105) {
+    Verdict.Verified(n) => println(i"image 231: {$ n $} blocks verified"),
+    Verdict.Mismatch(d) => println(i"image 231: digest {$ d $} does not match"),
+}
+# session.write(404);   // E_USE_AFTER_TAKE: the verifier owns the session now
+@@@END
+@@@ROW 6bd5cd7a-6a6f-5b4f-ada8-aecde4661100
+@@@LOUP_TOPIC wrapping a list so only invariant-preserving modifiers can change it
+@@@CHECK run
+@@@INSTRUCTION
+Describe how wrapping a collection in a class relates interior mutability to memory and logical safety, using a sorted, de-duplicated list of open port numbers in a firewall tool as the wrapped type.
+@@@EXPLANATION
+The wrapper holds the list in a private `var` field, so the only way to change it is through the class's `modifier` methods (§3-2.4.11), which keep it sorted and free of duplicates. Readers get copies from getters (§1-10.3), so nothing outside can reorder or append behind the wrapper's back, and there are no references into the internal list that could be invalidated when it changes. Memory safety comes from the language (checked indexing, values); logical safety (the invariant) comes from funnelling every mutation through modifiers. The program opens and closes ports and checks the invariant.
+@@@CODE
+@mode(host.scripted)
+
+class PortSet {
+    var ports: list[int] = [];
+
+    pub modifier func open(port: int): bool {
+        if (port < 1 or port > 65535 or this.ports.contains(port)) {
+            return false;
+        }
+        var i = 0;
+        while (i < this.ports.length() and this.ports[i] < port) {
+            i = i + 1;
+        }
+        this.ports.push(port);
+        var j = this.ports.length() - 1;
+        while (j > i) {
+            this.ports[j] = this.ports[j - 1];
+            j = j - 1;
+        }
+        this.ports[i] = port;
+        return true;
+    }
+
+    pub modifier func close(port: int): bool {
+        let i = this.ports.indexOf(port);
+        if (i < 0) {
+            return false;
+        }
+        this.ports.remove(i);
+        return true;
+    }
+
+    pub func list(): list[int] {
+        return this.ports;
+    }
+
+    pub func sorted(): bool {
+        for (i in 1..this.ports.length()) {
+            if (this.ports[i - 1] >= this.ports[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+let fw = PortSet();
+safe {
+    for (p in [443, 22, 8080, 22, 80, 70000]) {
+        println(i"open {$ p $}: {$ fw.open(p) $}");
+    }
+    fw.close(8080);
+}
+println(i"ports {$ fw.list() $}, invariant holds: {$ fw.sorted() $}");
+@@@END
+@@@ROW bc11e6d0-83f4-5c5c-8b2a-64dba5e20597
+@@@LOUP_TOPIC zero-cost borrowed reads combined with modifier writes on a matrix type
+@@@CHECK run
+@@@INSTRUCTION
+Describe the relationship between borrowing and interior mutability in a zero-cost linear-algebra library design: a `Matrix` class with an in-place `scale` and read-only helpers like `trace` and `norm1`.
+@@@EXPLANATION
+Read-only helpers take the matrix as `borrow`: no copy, no reference counting, and no ability to call modifiers, so they are both free and provably non-mutating (§3-2.4.1). In-place operations such as `scale` are `modifier` methods that update the element list where it lives (§3-2.4.11), so no temporary matrix is allocated; their callers mark the calls with `safe { }`. The two features fit together: borrowing describes who may look, `modifier` describes who may change, and the library needs no defensive copies. The program scales a 3×3 matrix in place and computes its trace and 1-norm before and after.
+@@@CODE
+@mode(host.scripted)
+
+class Matrix {
+    pub let n: int;
+    var cells: list[int] = [];
+
+    new(n: int, values: list[int]) {
+        this.n = n;
+        for (v in values) {
+            this.cells.push(v);
+        }
+    }
+
+    pub func at(r: int, c: int): int {
+        return this.cells[r * this.n + c];
+    }
+
+    pub modifier func scale(k: int): void {
+        for (i in 0..this.cells.length()) {
+            this.cells[i] = this.cells[i] * k;
+        }
+    }
+}
+
+func trace(borrow m: Matrix): int {
+    var t = 0;
+    for (i in 0..m.n) {
+        t = t + m.at(i, i);
+    }
+    return t;
+}
+
+func norm1(borrow m: Matrix): int {
+    var best = 0;
+    for (c in 0..m.n) {
+        var col = 0;
+        for (r in 0..m.n) {
+            let v = m.at(r, c);
+            col = col + (if (v < 0) { -v } else { v });
+        }
+        if (col > best) {
+            best = col;
+        }
+    }
+    return best;
+}
+
+let m = Matrix(3, [2, -1, 0, 4, 3, 1, 0, 5, -2]);
+println(i"trace {$ trace(borrow m) $}, norm1 {$ norm1(borrow m) $}");
+safe {
+    m.scale(3);
+}
+println(i"after scale(3): trace {$ trace(borrow m) $}, norm1 {$ norm1(borrow m) $}");
+@@@END
+@@@ROW dbba4d76-7305-5acc-954d-81e670077e63
+@@@LOUP_TOPIC invariant-checking modifier methods on a ledger
+@@@CHECK run
+@@@INSTRUCTION
+Describe how Loup's interior mutability supports robust validation in systems code: a kernel-style memory ledger tracks bytes reserved per process and must never go negative or exceed physical memory. Show the validation living inside the mutation methods.
+@@@EXPLANATION
+Since a class's `var` fields can only be written by its `modifier` methods (§3-2.4.11), putting the checks inside those methods means no code path can leave the ledger invalid: `reserve` refuses over-commitment, `free` refuses freeing more than reserved, and both throw before writing anything. Memory safety is separate and comes for free (no dangling references, checked indexing); the modifier rule gives the logical safety. Callers wrap calls in `safe { }` (§3-2.4.12), so every mutation is visible during review. The program runs valid and invalid operations and verifies the totals.
+@@@CODE
+@mode(host.scripted)
+
+class MemLedger {
+    let physical: int;
+    var byPid: dict[int, int] = {};
+    var total: int = 0;
+
+    new(physical: int) {
+        this.physical = physical;
+    }
+
+    pub modifier func reserve(pid: int, bytes: int): void {
+        if (bytes <= 0) {
+            throw ValueError(i"pid {$ pid $}: reserve of {$ bytes $} bytes");
+        }
+        if (this.total + bytes > this.physical) {
+            throw ValueError(i"pid {$ pid $}: would exceed {$ this.physical $} bytes");
+        }
+        this.byPid[pid] = (this.byPid.get(pid) ?? 0) + bytes;
+        this.total = this.total + bytes;
+    }
+
+    pub modifier func free(pid: int, bytes: int): void {
+        let have = this.byPid.get(pid) ?? 0;
+        if (bytes > have) {
+            throw ValueError(i"pid {$ pid $}: frees {$ bytes $} but holds {$ have $}");
+        }
+        this.byPid[pid] = have - bytes;
+        this.total = this.total - bytes;
+    }
+
+    pub func consistent(): bool {
+        var sum = 0;
+        for (pid in this.byPid.keys()) {
+            sum = sum + this.byPid[pid];
+        }
+        return sum == this.total and this.total <= this.physical;
+    }
+
+    pub func used(): int {
+        return this.total;
+    }
+}
+
+let ledger = MemLedger(4096);
+let ops = [("reserve", 1, 1024), ("reserve", 2, 2048), ("reserve", 3, 2048), ("free", 1, 4000), ("free", 2, 1024)];
+for (op in ops) {
+    try {
+        safe {
+            if (op.0 == "reserve") {
+                ledger.reserve(op.1, op.2);
+            } else {
+                ledger.free(op.1, op.2);
+            }
+        }
+        println(i"{$ op.0 $} pid {$ op.1 $} {$ op.2 $}: ok");
+    } catch (ValueError as e) {
+        println(i"{$ op.0 $}: refused ({$ e.message $})");
+    }
+}
+println(i"used {$ ledger.used() $} bytes, consistent: {$ ledger.consistent() $}");
+@@@END
+@@@ROW dd4d4600-9601-5b00-afa6-82fc0d0ca2bb
+@@@LOUP_TOPIC a Closeable writer object that accumulates and flushes on close
+@@@CHECK run
+@@@INSTRUCTION
+In production we write audit records through a writer object that buffers lines and flushes them to a file. Describe how its internal mutable buffer relates to memory and resource safety in Loup, and show an imperative implementation where the flush always happens.
+@@@EXPLANATION
+The writer's buffer is a `var` list that changes through a `write` `modifier` method (§3-2.4.11); callers hold one writer and the buffer grows inside it. Resource safety comes from implementing `Closeable` and using the writer in a `with` block: `close()` runs on every exit from the block, including a thrown exception, so buffered lines are always flushed (§1-6.6). After the block the writer's name is out of scope, so nothing can write to a closed writer. The program writes two batches, the second interrupted by an error, and shows both were flushed.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+class AuditWriter implements Closeable {
+    let path: string;
+    var pending: list[string] = [];
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub modifier func write(event: string): void {
+        this.pending.push(event);
+    }
+
+    pub func close(): void {
+        let existing = if (exists(this.path)) { readText(this.path) } else { "" };
+        writeText(this.path, existing + this.pending.join("\n") + "\n");
+        println(i"flushed {$ this.pending.length() $} record(s)");
+    }
+}
+
+with (w = AuditWriter("audit.log")) {
+    safe {
+        w.write("login alice");
+        w.write("export report-7");
+    }
+}
+try {
+    with (w = AuditWriter("audit.log")) {
+        safe {
+            w.write("delete bucket logs-old");
+        }
+        throw RuntimeError("permission check failed");
+    }
+} catch (RuntimeError as e) {
+    println(i"error: {$ e.message $}");
+}
+print(readText("audit.log"));
+remove("audit.log");
+@@@END
+@@@ROW e75d32ed-e312-5189-8ec6-0279a4f50bd6
+@@@LOUP_TOPIC a capacity-checked string builder used by a serializer
+@@@CHECK run
+@@@INSTRUCTION
+Describe, for a memory-limited telemetry node, how a `StringBuilder` object with an internal parts list and a hard capacity relates interior mutability to memory safety. The serializer appends fields to it and must fail cleanly instead of growing past 128 characters.
+@@@EXPLANATION
+The builder's parts and length are `var` fields changed only by its `append` `modifier`, which checks the capacity before appending and returns `false` rather than growing (§3-2.4.11). The serializer takes the builder as `edits` in a `safe func`, so its signature says it fills the caller's builder (§3-2.4.9, §3-2.4.12). Memory use is bounded by the check, and nothing outside can append without going through it, because the fields are private. `build()` returns a new string, so callers never hold the builder's internal list. The program serializes a small record successfully and a large one that hits the limit.
+@@@CODE
+@mode(host.scripted)
+
+class StringBuilder {
+    let capacity: int;
+    var parts: list[string] = [];
+    var length: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func append(s: string): bool {
+        if (this.length + s.length() > this.capacity) {
+            return false;
+        }
+        this.parts.push(s);
+        this.length = this.length + s.length();
+        return true;
+    }
+
+    pub func build(): string {
+        return this.parts.join("");
+    }
+}
+
+safe func serialize(edits sb: StringBuilder, fields: dict[string, string]): bool {
+    var keys: list[string] = [];
+    for (k in fields.keys()) {
+        keys.push(k);
+    }
+    keys.sort(func(a: string, b: string) => a.compareTo(b));
+    for (k in keys) {
+        if (not sb.append(i"{$ k $}={$ fields[k] $};")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+let small = StringBuilder(128);
+let big = StringBuilder(128);
+var huge: dict[string, string] = {};
+for (i in 0..20) {
+    huge[i"sensor{$ i $}"] = "1023";
+}
+safe {
+    println(i"small ok: {$ serialize(edits: small, {"t": "21", "h": "40"}) $} -> {$ small.build() $}");
+    println(i"big ok: {$ serialize(edits: big, huge) $} ({$ big.build().length() $} chars kept)");
+}
+@@@END
+@@@ROW ff7a5f65-95be-5fc2-b527-65e4b6e5108f
+@@@LOUP_TOPIC single-threaded async servers needing only modifier and atomic blocks
+@@@CHECK run
+@@@INSTRUCTION
+For a performant async web server written as a Loup script, do I need locks for state shared between request tasks? Describe how interior mutability, `atomic { }` and the scripted runtime relate, with a design for a per-user quota object.
+@@@EXPLANATION
+A script's async tasks take turns on one thread and only switch at `await` points, so a shared object needs no lock; it needs its changes marked (`modifier` methods called in `safe { }`, §3-2.4.11–12) and its check-then-act sequences kept free of suspension. `atomic { }` guarantees the latter at compile time (`E_ATOMIC_AWAIT` if an `await` slips in, §2-1.7). Locks or atomics come into play only when real threads share the object (`host.native` with `Thread`). The quota object below checks and consumes a user's quota in one atomic region after the request's awaited work.
+@@@CODE
+@mode(host.scripted)
+
+class Quota {
+    var remaining: dict[string, int] = {};
+    pub modifier func grant(user: string, n: int): void {
+        this.remaining[user] = n;
+    }
+    pub modifier func spend(user: string): bool {
+        let left = this.remaining.get(user) ?? 0;
+        if (left == 0) {
+            return false;
+        }
+        this.remaining[user] = left - 1;
+        return true;
+    }
+}
+
+let quota = Quota();
+safe {
+    quota.grant("free-user", 2);
+    quota.grant("pro-user", 100);
+}
+
+async func render(path: string): Task[string] {
+    return i"<html>{$ path $}</html>";
+}
+
+async func serve(user: string, path: string): Task[string] {
+    let body = await render(path);
+    var allowed = false;
+    atomic {
+        safe {
+            allowed = quota.spend(user);
+        }
+    }
+    if (not allowed) {
+        return i"{$ user $}: 429 quota exhausted";
+    }
+    return i"{$ user $}: 200 ({$ body.length() $} bytes)";
+}
+
+for (u in ["free-user", "free-user", "free-user", "pro-user"]) {
+    println(await serve(u, "/report"));
+}
+@@@END
+@@@ROW 00cb2654-229b-5b58-9b68-fb16bc416f02
+@@@LOUP_TOPIC a deployment orchestrator with registered stage hooks
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of an extensible production deploy orchestrator in Loup: teams register hook functions for stages (pre-deploy, post-deploy), and the orchestrator object tracks which stages ran and which hooks failed.
+@@@EXPLANATION
+The orchestrator holds hooks and run state in `var` fields; `register` and `run` are `modifier` methods because they change them (§3-2.4.11). Teams extend behaviour only by registering hooks, never by touching the fields. Each hook returns `Result[string, string]`, so a failure is a value the orchestrator records instead of an exception that aborts the run. The program registers three hooks, one of which fails, and runs a deployment.
+@@@CODE
+@mode(host.scripted)
+
+class Orchestrator {
+    var hooks: dict[string, list[fn(string): Result[string, string]]] = {};
+    var log: list[string] = [];
+
+    pub modifier func register(stage: string, hook: fn(string): Result[string, string]): void {
+        if (not this.hooks.contains(stage)) {
+            this.hooks[stage] = [];
+        }
+        this.hooks[stage].push(hook);
+    }
+
+    pub modifier func run(stage: string, release: string): void {
+        for (h in this.hooks.get(stage) ?? []) {
+            match h(release) {
+                Ok(msg) => this.log.push(i"{$ stage $} ok: {$ msg $}"),
+                Err(msg) => this.log.push(i"{$ stage $} FAILED: {$ msg $}"),
+            }
+        }
+    }
+
+    pub func report(): list[string] {
+        return this.log;
+    }
+}
+
+let deployer = Orchestrator();
+safe {
+    deployer.register("pre", func(r: string): Result[string, string] { return Ok(i"migrations checked for {$ r $}"); });
+    deployer.register(
+        "pre",
+        func(r: string): Result[string, string] { return Err("feature flag service unreachable"); }
+    );
+    deployer.register("post", func(r: string): Result[string, string] { return Ok(i"smoke tests passed on {$ r $}"); });
+    deployer.run("pre", "v5.12.0");
+    deployer.run("post", "v5.12.0");
+}
+for (line in deployer.report()) {
+    println(line);
+}
+@@@END
+@@@ROW 0156156c-9cd9-5320-b04d-c682fcbff30d
+@@@LOUP_TOPIC an async retry wrapper that records attempts on itself
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative async example: a `Retrier` object wraps calls to a flaky inventory API, retries up to 3 times, and records attempts and failures on itself for later inspection.
+@@@EXPLANATION
+The retrier's counters are `var` fields updated by a `modifier` method each time an attempt is made (§3-2.4.11). The async `call` function receives the retrier as an `edits` parameter (a plain parameter could not call its modifier, `E_READS_MUTATION`) and records each attempt after its `await`; a function with an `edits` parameter is already a safe context, so the modifier call needs no block, and the top level anchors the call with `safe { }` before awaiting the task (§3-2.4.12). The flaky API is simulated deterministically. The program performs two calls, one of which needs retries.
+@@@CODE
+@mode(host.scripted)
+
+class Retrier {
+    pub let maxAttempts: int;
+    var attempts: int = 0;
+    var failures: int = 0;
+    new(maxAttempts: int) {
+        this.maxAttempts = maxAttempts;
+    }
+    pub modifier func note(ok: bool): void {
+        this.attempts = this.attempts + 1;
+        if (not ok) {
+            this.failures = this.failures + 1;
+        }
+    }
+    pub func stats(): string {
+        return i"{$ this.attempts $} attempts, {$ this.failures $} failures";
+    }
+}
+
+var flakyBudget = 2;
+
+async func fetchStock(sku: string): Task[Option[int]] {
+    global flakyBudget;
+    if (sku == "widget" and flakyBudget > 0) {
+        flakyBudget = flakyBudget - 1;
+        return None;
+    }
+    return Some(sku.length() * 4);
+}
+
+async func call(edits r: Retrier, sku: string): Task[string] {
+    for (tryNo in 1..r.maxAttempts + 1) {
+        let result = await fetchStock(sku);
+        r.note(result.is_some());
+        match result {
+            Some(n) => return i"{$ sku $}: {$ n $} in stock (attempt {$ tryNo $})",
+            None => {},
+        }
+    }
+    return i"{$ sku $}: gave up";
+}
+
+let retrier = Retrier(3);
+for (sku in ["gadget", "widget"]) {
+    var lookup: Task[string];
+    safe {
+        lookup = call(edits: retrier, sku);
+    }
+    println(await lookup);
+}
+println(retrier.stats());
+@@@END
+@@@ROW 1740c9d5-0daf-57f4-b530-01cf6e8e6c40
+@@@LOUP_TOPIC debugging an aliasing bug between two sensors sharing a calibration object
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of debugging an aliasing problem on a memory-constrained sensor board: two `Sensor` objects were constructed with the same `Calibration` instance, and recalibrating one silently changed the other. Reproduce it, explain it, and show the safe fix.
+@@@EXPLANATION
+A class instance is shared by reference, so both sensors' `cal` fields name the same object, and a `modifier` call through one is visible through the other (§1-8.1.1, §3-2.4.11). The reproduction prints the second sensor's offset before and after recalibrating the first. Two safe fixes: give each sensor its own calibration object (a `copy()` method), or, since calibration is just data, make it a struct, which is copied whenever it is stored, so each sensor automatically has its own (§1-10.3). The memory cost of the fix is one small object per sensor. The program shows the bug and the struct-based fix.
+@@@CODE
+@mode(host.scripted)
+
+class Calibration {
+    pub var offset: int;
+    new(offset: int) {
+        this.offset = offset;
+    }
+    pub modifier func adjust(delta: int): void {
+        this.offset = this.offset + delta;
+    }
+}
+
+class Sensor {
+    pub let name: string;
+    pub let cal: Calibration;
+    new(name: string, cal: Calibration) {
+        this.name = name;
+        this.cal = cal;
+    }
+}
+
+let factory = Calibration(12);
+let temp = Sensor("temp", factory);
+let humid = Sensor("humid", factory);
+println(i"before: humid offset {$ humid.cal.offset $}");
+safe {
+    temp.cal.adjust(-5);
+}
+println(i"after recalibrating temp: humid offset {$ humid.cal.offset $} (aliased!)");
+
+struct CalValue {
+    var offset: int;
+}
+
+class SensorV2 {
+    pub let name: string;
+    pub var cal: CalValue;
+    new(name: string, cal: CalValue) {
+        this.name = name;
+        this.cal = cal;
+    }
+    pub modifier func adjust(delta: int): void {
+        this.cal.offset = this.cal.offset + delta;
+    }
+}
+
+let defaults = CalValue(offset = 12);
+let temp2 = SensorV2("temp", defaults);
+let humid2 = SensorV2("humid", defaults);
+safe {
+    temp2.adjust(-5);
+}
+println(i"fixed: temp {$ temp2.cal.offset $}, humid {$ humid2.cal.offset $}");
+@@@END
+@@@ROW 183c1d31-741f-5efd-b347-2568a51988b6
+@@@LOUP_TOPIC refactoring module-level counters used by async handlers into an object
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of refactoring async request handlers that bump module-level `var` counters (with `global` declarations sprinkled around) into a scalable design where handlers receive a `Metrics` object and update it explicitly.
+@@@EXPLANATION
+Module-level `var`s can be changed by any function, and nothing in a handler's signature says it does. Moving the counters into a `Metrics` class makes them private fields changed only by `modifier` methods (§3-2.4.11); handlers take the object as an `edits` parameter, so their signatures say they change it and callers write `edits: api`, and the `edits` parameter makes each handler body a safe context, so it records right after its awaited work; the caller anchors each call with `safe { }` and awaits the task after the block (§3-2.4.9, §3-2.4.12). Adding a metric is adding a field and a modifier, and handlers for different services can share or receive different `Metrics` objects. The program runs four requests through the refactored handlers.
+@@@CODE
+@mode(host.scripted)
+
+## Before: var requestCount = 0; var errorCount = 0; ... global requestCount; requestCount = requestCount + 1;
+
+class Metrics {
+    var requests: int = 0;
+    var errors: int = 0;
+    var slowest: int = 0;
+
+    pub modifier func record(ms: int, ok: bool): void {
+        this.requests = this.requests + 1;
+        if (not ok) {
+            this.errors = this.errors + 1;
+        }
+        if (ms > this.slowest) {
+            this.slowest = ms;
+        }
+    }
+
+    pub func line(): string {
+        return i"{$ this.requests $} requests, {$ this.errors $} errors, slowest {$ this.slowest $} ms";
+    }
+}
+
+async func work(path: string): Task[int] {
+    return path.length() * 7;
+}
+
+async func handle(edits m: Metrics, path: string): Task[void] {
+    let ms = await work(path);
+    m.record(ms, not path.contains("missing"));
+}
+
+let api = Metrics();
+for (p in ["/users", "/missing", "/orders/42", "/search?q=lamp"]) {
+    var request: Task[void];
+    safe {
+        request = handle(edits: api, p);
+    }
+    await request;
+}
+println(api.line());
+@@@END
+@@@ROW 2e154cdc-8219-56ff-96a4-9bc6dbd2a532
+@@@LOUP_TOPIC an undo/redo stack object in a library
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example of a text-editing library's undo/redo history in Loup: the history object is shared by the editor and the menu bar, and its stacks change as edits, undos and redos are orchestrated.
+@@@EXPLANATION
+The history is one class instance shared by the editor and the menu bar; its `undoStack` and `redoStack` are `var` fields changed only by `record`, `undo` and `redo` `modifier` methods (§3-2.4.11). The invariant (recording a new edit clears the redo stack) lives in `record`, so no caller can break it. `undo` and `redo` return `Option[string]`, so an empty stack is handled explicitly. The menu bar reads availability through ordinary methods. The program types, undoes, redoes, and types again.
+@@@CODE
+@mode(host.scripted)
+
+class History {
+    var undoStack: list[string] = [];
+    var redoStack: list[string] = [];
+
+    pub modifier func record(text: string): void {
+        this.undoStack.push(text);
+        this.redoStack.clear();
+    }
+
+    pub modifier func undo(): Option[string] {
+        if (this.undoStack.length() <= 1) {
+            return None;
+        }
+        this.redoStack.push(this.undoStack.pop());
+        return Some(this.undoStack[this.undoStack.length() - 1]);
+    }
+
+    pub modifier func redo(): Option[string] {
+        if (this.redoStack.length() == 0) {
+            return None;
+        }
+        let text = this.redoStack.pop();
+        this.undoStack.push(text);
+        return Some(text);
+    }
+
+    pub func menu(): string {
+        return i"undo:{$ this.undoStack.length() > 1 $} redo:{$ this.redoStack.length() > 0 $}";
+    }
+}
+
+let history = History();
+let menuBar = history;
+safe {
+    history.record("");
+    history.record("Hel");
+    history.record("Hello");
+    println(i"undo -> '{$ history.undo() ?? "<none>" $}'  [{$ menuBar.menu() $}]");
+    println(i"undo -> '{$ history.undo() ?? "<none>" $}'  [{$ menuBar.menu() $}]");
+    println(i"redo -> '{$ history.redo() ?? "<none>" $}'  [{$ menuBar.menu() $}]");
+    history.record("Help");
+    println(i"redo after new edit -> '{$ history.redo() ?? "<none>" $}'  [{$ menuBar.menu() $}]");
+}
+@@@END
+@@@ROW 32988da5-3a4c-5c7c-bd13-29d2fac690a4
+@@@LOUP_TOPIC a process table object serialized to a proc-style listing
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of a maintainable process table for a hobby OS written in Loup: processes are spawned and their states change over time, and a `ps`-style command serializes the table. Keep mutation and serialization clearly separated.
+@@@EXPLANATION
+The table is a class whose process list holds structs (values); state changes go through `modifier` methods such as `spawn` and `setState`, which write the list's elements in place (§3-2.4.11, §1-10.3). Serialization is an ordinary method: it reads the current list and builds a text listing, and because it cannot change anything, `ps` can be called from anywhere without `safe`. Separating the two keeps the code maintainable: anyone changing the state machine edits the modifiers; anyone changing the output format edits the serializer. The program spawns three processes, changes states, and prints the listing.
+@@@CODE
+@mode(host.scripted)
+
+struct Proc {
+    pid: int;
+    name: string;
+    var state: string;
+}
+
+class ProcTable {
+    var procs: list[Proc] = [];
+    var nextPid: int = 1;
+
+    pub modifier func spawn(name: string): int {
+        let pid = this.nextPid;
+        this.procs.push(Proc(pid = pid, name = name, state = "ready"));
+        this.nextPid = this.nextPid + 1;
+        return pid;
+    }
+
+    pub modifier func setState(pid: int, state: string): bool {
+        for (i in 0..this.procs.length()) {
+            if (this.procs[i].pid == pid) {
+                this.procs[i].state = state;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub func ps(): string {
+        var lines = ["PID  STATE    NAME"];
+        for (p in this.procs) {
+            var state = p.state;
+            while (state.length() < 8) {
+                state = state + " ";
+            }
+            lines.push(i"{$ p.pid $}    {$ state $} {$ p.name $}");
+        }
+        return lines.join("\n");
+    }
+}
+
+let table = ProcTable();
+safe {
+    let init = table.spawn("init");
+    let sh = table.spawn("sh");
+    table.spawn("cron");
+    table.setState(init, "running");
+    table.setState(sh, "blocked");
+}
+println(table.ps());
+@@@END
+@@@ROW 482f5e10-4622-55ab-82d3-2888c072305f
+@@@LOUP_TOPIC wrapping a Mutex in a balance class with checked withdrawals
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Show a thread-safe, memory-light `host.native` example: wrap a `Mutex[int]` in a `Balance` class whose `withdraw(n)` only succeeds if funds suffice, with several threads withdrawing concurrently.
+@@@EXPLANATION
+The balance is the only mutable state, held in a `Mutex[int]` field of a class that `implements Sendable` (§2-1.8.1). `withdraw` does its check and update inside one `withLock` closure, so no other thread can slip in between the check and the write, which an `Atomic` load-then-store would allow; the closure returns `true` or `false` through `withLock`. The class hides the mutex, so callers cannot lock it incorrectly. The program has four threads try to withdraw more than the balance in total; the sum withdrawn never exceeds it.
+@@@CODE
+@mode(host.native)
+
+class Balance implements Sendable {
+    let cents: Mutex[int] = Mutex.new(0);
+
+    new(initial: int) {
+        this.cents.withLock(func(g: MutexGuard[int]): void { g.set(initial); });
+    }
+
+    pub func withdraw(n: int): bool {
+        return this.cents.withLock(func(g: MutexGuard[int]): bool {
+            if (g.get() < n) {
+                return false;
+            }
+            g.set(g.get() - n);
+            return true;
+        });
+    }
+
+    pub func current(): int {
+        return this.cents.withLock(func(g: MutexGuard[int]) => g.get());
+    }
+}
+
+func main(): void {
+    let account = Balance(1000);
+    var handles: list[ThreadHandle[int]] = [];
+    for (t in 0..4) {
+        handles.push(Thread.spawnWith(func(): int {
+            var got = 0;
+            for (i in 0..5) {
+                if (account.withdraw(70)) {
+                    got = got + 70;
+                }
+            }
+            return got;
+        }));
+    }
+    var withdrawn = 0;
+    for (h in handles) {
+        withdrawn = withdrawn + h.join();
+    }
+    println(i"withdrawn {$ withdrawn $}, left {$ account.current() $}, total {$ withdrawn + account.current() $}");
+}
+@@@END
+@@@ROW 4b147fc2-0fd5-5d27-aa81-aad7e624edd8
+@@@LOUP_TOPIC a synchronized connection-limit manager
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Show how to manage a production connection limit in `host.native` Loup: worker threads must acquire a slot before talking to a downstream API (max 3 at once) and release it afterwards, with the limiter shared safely by all workers.
+@@@EXPLANATION
+The limiter is a `synchronized class implements Sendable`: `tryAcquire` and `release` are `modifier` methods, so each check-and-update of the in-use count happens under the instance lock and two threads can never both take the last slot (§3-2.4.13). A worker that fails to acquire backs off and retries. The peak count is tracked inside the same lock, so it is accurate. The program runs five workers that each make two downstream calls and reports the peak concurrency, which never exceeds the limit.
+@@@CODE
+@mode(host.native)
+
+synchronized class Limiter implements Sendable {
+    let max: int;
+    var inUse: int = 0;
+    var peak: int = 0;
+    var waits: int = 0;
+
+    new(max: int) {
+        this.max = max;
+    }
+
+    pub modifier func tryAcquire(): bool {
+        if (this.inUse >= this.max) {
+            this.waits = this.waits + 1;
+            return false;
+        }
+        this.inUse = this.inUse + 1;
+        if (this.inUse > this.peak) {
+            this.peak = this.inUse;
+        }
+        return true;
+    }
+
+    pub modifier func release(): void {
+        this.inUse = this.inUse - 1;
+    }
+
+    pub modifier func report(): string {
+        return i"peak {$ this.peak $}/{$ this.max $}, in use now {$ this.inUse $}";
+    }
+}
+
+func main(): void {
+    let limiter = Limiter(3);
+    var threads: list[Thread] = [];
+    for (w in 0..5) {
+        threads.push(Thread.spawn(func(): void {
+            var calls = 0;
+            while (calls < 2) {
+                if (limiter.tryAcquire()) {
+                    limiter.release();
+                    calls = calls + 1;
+                }
+            }
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    println(limiter.report());
+}
+@@@END
+@@@ROW 4f1fec97-fa10-51c6-8cc1-bcece5de415c
+@@@LOUP_TOPIC an async event bus whose handlers update a shared state object
+@@@CHECK run
+@@@INSTRUCTION
+Show an extensible async example: an order-events bus dispatches `created`, `paid` and `shipped` events to handler functions, and handlers update a shared `OrderBoard` object. New event types should only need a new handler.
+@@@EXPLANATION
+The board is a class instance; its order states change only through a `modifier` method, `move`, which rejects transitions it does not expect (§3-2.4.11). Handlers are entries in a dict from event type to function; each receives the board as an `edits` parameter (the function type is `fn(edits OrderBoard, string): void`) and makes its update in a `safe { }` block, and the dispatcher passes the board `edits:` inside `safe { }` (§3-2.4.9, §3-2.4.12). The async dispatcher awaits each event's (simulated) enrichment before handing it to the handler, so state changes happen after the awaited work. Adding an event type is one more dict entry. The program dispatches events for two orders, including an unknown event.
+@@@CODE
+@mode(host.scripted)
+
+class OrderBoard {
+    var states: dict[string, string] = {};
+    pub modifier func move(id: string, state: string): void {
+        this.states[id] = state;
+    }
+    pub func show(): string {
+        var ids: list[string] = [];
+        for (k in this.states.keys()) {
+            ids.push(k);
+        }
+        ids.sort(func(a: string, b: string) => a.compareTo(b));
+        var parts: list[string] = [];
+        for (id in ids) {
+            parts.push(i"{$ id $}:{$ this.states[id] $}");
+        }
+        return parts.join(" ");
+    }
+}
+
+let board = OrderBoard();
+let handlers: dict[string, fn(edits OrderBoard, string): void] = {
+    "created": func(edits b: OrderBoard, id: string): void { safe { b.move(id, "new"); } },
+    "paid": func(edits b: OrderBoard, id: string): void { safe { b.move(id, "paid"); } },
+    "shipped": func(edits b: OrderBoard, id: string): void { safe { b.move(id, "shipped"); } },
+};
+
+async func enrich(id: string): Task[string] {
+    return id.toUpperCase();
+}
+
+async func dispatch(kind: string, id: string): Task[void] {
+    let key = await enrich(id);
+    match handlers.get(kind) {
+        Some(h) => {
+            safe {
+                h(edits: board, key);
+            }
+        },
+        None => println(i"no handler for '{$ kind $}'"),
+    }
+}
+
+for ((kind, id) in [("created", "o-1"), ("created", "o-2"), ("paid", "o-1"), ("refunded", "o-2"), ("shipped", "o-1")]) {
+    await dispatch(kind, id);
+}
+println(board.show());
+@@@END
+@@@ROW 5284797b-61bb-5e17-907c-7be48f4d167a
+@@@LOUP_TOPIC a sensor config object serialized to key=value lines
+@@@LIB_NAME aqconfig
+@@@CHECK run
+@@@INSTRUCTION
+Show an example for an embedded air-quality monitor: a `SensorConfig` object is updated at runtime by a provisioning tool (sample rate, thresholds, extra vendor keys) and serialized to `key=value` lines for flash storage. New vendor keys should be possible without changing the class.
+@@@EXPLANATION
+Fixed fields and a small table of vendor slots are `var` fields changed only through `modifier` methods (§3-2.4.11), so provisioning goes through validated setters, and new vendor keys are added through one generic `setExtra` keyed by an id, without changing the class. Reading the configuration out is an ordinary method that cannot change the object, so it can run at any time. The config is a `unique class` with fixed buffers, so it has one owner, needs no `safe` block, and never grows beyond its slots. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The `key=value` text is produced by the harness, which plays the provisioning tool; the device stores numbers.
+@@@LIB
+@mode(portable)
+
+pub const EXTRA_SLOTS: int = 4;
+
+## Fixed fields plus open-ended vendor slots (key id, value) that need no schema change.
+pub unique class SensorConfig {
+    pub var sampleSeconds: int = 60;
+    pub var co2Alarm: int = 1200;
+    pub var extraCount: int = 0;
+    var extraKeys: buffer[int, 4];
+    var extraValues: buffer[int, 4];
+
+    pub modifier func setSampleSeconds(s: int): bool {
+        if (s < 5 or s > 3600) {
+            return false;
+        }
+        this.sampleSeconds = s;
+        return true;
+    }
+
+    pub modifier func setCo2Alarm(ppm: int): void {
+        this.co2Alarm = ppm;
+    }
+
+    pub modifier func setExtra(key: int, value: int): bool {
+        for (i in 0..this.extraCount) {
+            if (this.extraKeys[i] == key) {
+                this.extraValues[i] = value;
+                return true;
+            }
+        }
+        if (this.extraCount == EXTRA_SLOTS) {
+            return false;
+        }
+        this.extraKeys[this.extraCount] = key;
+        this.extraValues[this.extraCount] = value;
+        this.extraCount = this.extraCount + 1;
+        return true;
+    }
+
+    pub func extra(i: int): (int, int) {
+        return (this.extraKeys[i], this.extraValues[i]);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from aqconfig import (SensorConfig);
+
+## The provisioning tool's names for vendor key ids.
+let vendorKeys = {101: "vendor.led", 102: "vendor.fan_curve"};
+
+func serialize(cfg: SensorConfig): string {
+    var lines = [i"sample_s={$ cfg.sampleSeconds $}", i"co2_alarm={$ cfg.co2Alarm $}"];
+    for (i in 0..cfg.extraCount) {
+        let (key, value) = cfg.extra(i);
+        lines.push(i"x.{$ vendorKeys.get(key) ?? "unknown" $}={$ value $}");
+    }
+    return lines.join("; ");
+}
+
+unique let cfg = SensorConfig();
+println(i"sample 1s accepted: {$ cfg.setSampleSeconds(1) $}");
+cfg.setSampleSeconds(30);
+cfg.setCo2Alarm(1000);
+cfg.setExtra(101, 2);
+cfg.setExtra(102, 1);
+println(serialize(cfg));
+@@@END
+@@@ROW 535b185e-ac2f-5289-b36b-6fa4820ea04a
+@@@LOUP_TOPIC a debounced button object
+@@@LIB_NAME debounce
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise Loup example of handling a bouncy button on a microcontroller: a `Button` object remembers its last stable state and timestamp and reports a press only after 20 ms of stable input.
+@@@EXPLANATION
+The button's stable state and last-change time are `var` fields updated by one `modifier` method, `sample`, which returns `true` only on a debounced press (§3-2.4.11). The button is a `unique class`, so it has one owner and the polling loop calls `sample` directly, with no `safe` block. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness feeds a noisy sample sequence and prints the detected presses.
+@@@LIB
+@mode(portable)
+
+pub const STABLE_MS: int = 20;
+
+pub unique class Button {
+    var stable: int = 0;
+    var candidate: int = 0;
+    var since: int = 0;
+
+    ## Returns true only on a debounced press.
+    pub modifier func sample(level: int, ms: int): bool {
+        if (level != this.candidate) {
+            this.candidate = level;
+            this.since = ms;
+            return false;
+        }
+        if (level != this.stable and ms - this.since >= STABLE_MS) {
+            this.stable = level;
+            return level == 1;
+        }
+        return false;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from debounce import (Button);
+
+unique let btn = Button();
+let samples = [(0, 0), (1, 5), (0, 7), (1, 9), (1, 20), (1, 30), (1, 40), (0, 60), (0, 85)];
+for ((level, ms) in samples) {
+    if (btn.sample(level, ms)) {
+        println(i"press at {$ ms $} ms");
+    }
+}
+@@@END
+@@@ROW 6575c231-2bb3-572e-92a8-142a4d7ff82c
+@@@LOUP_TOPIC a verbosity setting object raised by repeated flags
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise example for a CLI where each `-v` flag raises verbosity and log calls anywhere check it: one shared `Verbosity` object, changed only while parsing.
+@@@EXPLANATION
+The level is a `var` field raised by a `modifier` method during argument parsing (inside `safe { }`), and every log call reads it through an ordinary method (§3-2.4.11–12). Everyone holding the object sees the parsed level. The program parses two `-v` flags and filters three log lines.
+@@@CODE
+@mode(host.scripted)
+
+class Verbosity {
+    var level: int = 0;
+    pub modifier func raise(): void {
+        this.level = this.level + 1;
+    }
+    pub func atLeast(n: int): bool {
+        return this.level >= n;
+    }
+}
+
+let verbosity = Verbosity();
+safe {
+    for (a in ["-v", "build", "-v"]) {
+        if (a == "-v") {
+            verbosity.raise();
+        }
+    }
+}
+for ((level, text) in [(1, "info: building"), (2, "debug: cache hit"), (3, "trace: hashing src/")]) {
+    if (verbosity.atLeast(level)) {
+        println(text);
+    }
+}
+@@@END

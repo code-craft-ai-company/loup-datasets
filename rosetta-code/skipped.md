@@ -1,0 +1,86 @@
+# Skipped Rosetta Code Tasks
+
+Tasks skipped because they require capabilities outside Loup v1.20 script mode (82 total):
+
+- `active-directory-connect` (Active Directory/Connect) — Requires LDAP/Active Directory network protocol and client library, which Loup v1.20 script mode does not provide.
+- `active-directory-search-for-a-user` (Active Directory/Search for a user) — Requires LDAP / Active Directory network protocol and server connectivity, which Loup v1.20 script mode does not support.
+- `active-object` (Active object) — Requires concurrent background multi-threading (an active object with its own thread of control continuously integrating over wall-clock time), which Loup v1.20 script mode does not support.
+- `add-a-variable-to-a-class-instance-at-runtime` (Add a variable to a class instance at runtime) — Loup is statically typed with fixed class field layouts and does not support runtime reflection or dynamically adding variables to class instances.
+- `address-of-a-variable` (Address of a variable) — Skipped: task fundamentally requires obtaining and setting raw memory pointer addresses of variables, which Loup v1.20 script mode does not support.
+- `animation` (Animation) — Requires a native OS GUI window displaying rotating text and live mouse-click input to reverse direction, which Loup v1.20 script mode does not support.
+- `arbitrary-precision-integers-included` (Arbitrary-precision integers (included)) — Loup v1.20 script mode does not have working built-in or stdlib arbitrary-precision integers (bigint lacks arithmetic operators and string formatting).
+- `atomic-updates` (Atomic updates) — Loup v1.20 script mode is single-threaded and does not support concurrent multi-threading with synchronization required for parallel bucket updates.
+- `break-oo-privacy` (Break OO privacy) — Loup v1.20 script mode strictly enforces member visibility and has no runtime reflection, eval, or raw memory pointer access to bypass OO encapsulation.
+- `call-a-foreign-language-function` (Call a foreign-language function) — Requires C FFI / dynamic shared library loading (e.g., calling C's strdup), which Loup v1.20 script mode does not support.
+- `call-a-function-in-a-shared-library` (Call a function in a shared library) — Loup v1.20 @mode(host.scripted) does not support C FFI or dynamic shared library loading (dlopen/dlsym); FFI is restricted to native compilation mode.
+- `chat-server` (Chat server) — Requires a live concurrent multi-client TCP server (OS threads or async event loop); Loup v1.20 script mode and net.tcp only support single-connection blocking accept loops without threads or an event loop.
+- `check-input-device-is-a-terminal` (Check input device is a terminal) — Loup v1.20 script mode has no OS TTY/file-descriptor query API (isatty/isTerminal) or C FFI; stdin only exposes line reading.
+- `check-output-device-is-a-terminal` (Check output device is a terminal) — Loup v1.20 script mode does not expose an OS file-descriptor or isatty API to check whether stdout is attached to a terminal device.
+- `checkpoint-synchronization` (Checkpoint synchronization) — Loup v1.20 script mode (@mode(host.scripted)) is single-threaded and does not provide preemptive OS multi-threading or concurrent barrier synchronization across parallel worker threads.
+- `chrome-simulated-search` (Chrome simulated search) — Requires programmatically launching Google Chrome (native OS GUI web browser / process automation and live web search), which is not supported in Loup v1.20 script mode.
+- `clipboard-manager-display` (Clipboard manager/display) — Requires native OS system clipboard access and/or GUI display widgets, which Loup v1.20 script mode does not provide.
+- `color-of-a-screen-pixel` (Color of a screen pixel) — Requires reading the RGB color of a pixel from the native OS display/screen framebuffer, which Loup v1.20 script mode does not support.
+- `colour-pinstripe-printer` (Colour pinstripe/Printer) — Requires sending graphical colour pinstripes directly to a physical printer / OS print spooler API, which Loup v1.20 script mode does not provide.
+- `create-a-file-on-magnetic-tape` (Create a file on magnetic tape) — Requires writing directly to magnetic tape drive hardware/device nodes (e.g., /dev/tape, /dev/st0, or mainframe JCL tape volume allocation), which is not supported in Loup v1.20 script mode.
+- `create-an-object-at-a-given-address` (Create an object at a given address) — Loup v1.20 script mode does not support raw memory pointer addresses or placement construction at arbitrary memory addresses.
+- `dining-philosophers` (Dining philosophers) — Requires concurrent multi-threading and synchronization primitives (locks/mutexes across parallel philosopher threads), which Loup v1.20 script mode does not support.
+- `distributed-programming` (Distributed programming) — Requires multi-process or network RPC/socket communication between distributed nodes; Loup v1.20 script mode has no multi-threading, non-blocking sockets, or distributed RPC runtime, and scripts run self-contained without network access.
+- `dns-query` (DNS query) — Requires live network DNS resolution / OS DNS resolver API (net.dns is not available in Loup v1.20 script mode).
+- `draw-a-pixel` (Draw a pixel) — Requires creating a 320x240 native OS GUI window and drawing a red pixel at (100, 100) on screen, which Loup v1.20 script mode does not support (no native GUI window/widget API).
+- `dynamic-variable-names` (Dynamic variable names) — Loup v1.20 is statically compiled and lacks runtime eval or reflection to create local variables with dynamically determined identifiers.
+- `echo-server` (Echo server) — Requires a live concurrent multi-client TCP server listening on port 12321 with OS threads or an async event loop; Loup v1.20 script mode and net.tcp only support single-connection blocking accept loops.
+- `events` (Events) — Rosetta Code 'Events' requires concurrent multi-threading or preemptive/interleaved task scheduling so one task blocks on an event while another sleeps and signals it; Loup script mode runs eagerly on a single thread with no OS threads or concurrent task scheduler.
+- `fork` (Fork) — Requires POSIX fork() to duplicate the current running process into independent parent and child processes; Loup v1.20 script mode only provides external command execution (exec/io.proc) and has no process-forking syscall or C FFI.
+- `ftp` (FTP) — Requires connecting to an external FTP server over the network, which Loup v1.20 script mode does not support.
+- `gui-component-interaction` (GUI component interaction) — Requires native OS GUI windows, interactive buttons, text input, and confirmation dialog widgets, which Loup v1.20 script mode does not support.
+- `gui-enabling-disabling-of-controls` (GUI enabling/disabling of controls) — Requires native OS GUI window and interactive widget controls (text input, increment/decrement buttons with dynamic enable/disable state), which Loup v1.20 script mode does not support.
+- `gui-maximum-window-dimensions` (GUI/Maximum window dimensions) — Requires native OS GUI windowing/display server APIs to query screen and maximum window dimensions, which Loup v1.20 script mode does not provide.
+- `handle-a-signal` (Handle a signal) — Loup script mode does not provide POSIX/OS signal handling (e.g., SIGINT handler registration).
+- `hello-world-graphical` (Hello world/Graphical) — Requires native OS GUI window/widget capabilities not available in Loup v1.20 script mode.
+- `hello-world-line-printer` (Hello world/Line printer) — Requires physical line printer device (/dev/lp0) or OS print spooler access, which is not available in deterministic Loup v1.20 script mode.
+- `honeycombs` (Honeycombs) — Requires an interactive native GUI window with hexagonal polygon rendering and live mouse/keyboard input, which Loup v1.20 script mode does not provide.
+- `http` (HTTP) — Requires an HTTP client and outbound network access to fetch a live web page; Loup v1.20 net.http is server-only and script mode runs offline without HTTP client support.
+- `https` (HTTPS) — Loup v1.20 script mode has no TLS/HTTPS client in stdlib and tasks must not make live network calls.
+- `https-authenticated` (HTTPS/Authenticated) — Loup script mode does not provide a TLS/HTTPS client with authentication, and scripts cannot make live network requests.
+- `https-client-authenticated` (HTTPS/Client-authenticated) — Loup v1.20 script mode has no TLS/HTTPS client or X.509 client-certificate (mutual TLS) authentication API, and scripts cannot make external network connections.
+- `image-noise` (Image noise) — Requires a live graphical display window to continuously render 320x240 random noise frames and report real-time FPS, which Loup v1.20 script mode does not provide.
+- `introspection` (Introspection) — Loup v1.20 is statically typed and has no runtime reflection API to inspect global scope variables or check symbol existence at runtime.
+- `joystick-position` (Joystick position) — Requires live joystick hardware input and interactive GUI/crosshair display, which are not available in Loup v1.20 script mode.
+- `keyboard-input-flush-the-keyboard-buffer` (Keyboard input/Flush the keyboard buffer) — Requires raw terminal / live keyboard input buffer control (e.g., tcflush/termios), which Loup v1.20 script mode does not provide.
+- `keyboard-input-keypress-check` (Keyboard input/Keypress check) — Requires non-blocking live keyboard/raw terminal keypress polling, which Loup v1.20 script mode does not support.
+- `keyboard-input-obtain-a-y-or-n-response` (Keyboard input/Obtain a Y or N response) — Requires live raw keyboard/TTY input (flushing the keyboard buffer and reading a single Y/N keypress without pressing Enter), which Loup v1.20 script mode does not support.
+- `keyboard-macros` (Keyboard macros) — Requires registering live OS/GUI keyboard macros and intercepting real-time key events, which Loup v1.20 script mode does not support.
+- `machine-code` (Machine code) — Requires allocating executable raw memory (mmap PROT_EXEC) and invoking raw CPU machine code bytes via a function pointer / C FFI, which Loup v1.20 script mode does not support.
+- `metered-concurrency` (Metered concurrency) — Requires concurrent multi-threading or preemptive/interleaved task scheduling with a counting semaphore so multiple worker threads simultaneously acquire, hold, and release semaphore permits; Loup v1.20 script mode (@mode(host.scripted)) executes eagerly on a single thread without OS threads or a concurrent task scheduler.
+- `mouse-position` (Mouse position) — Requires native OS GUI / live mouse cursor input, which Loup v1.20 script mode does not support.
+- `musical-scale` (Musical scale) — Requires audio/MIDI sound output hardware to play a musical scale, which Loup v1.20 script mode does not have.
+- `ole-automation` (OLE automation) — Requires Windows COM/OLE inter-process automation (IDispatch/ActiveX/C FFI), which Loup v1.20 script mode does not support.
+- `on-screen-keyboard` (On-screen keyboard) — Requires native OS GUI window/widgets and live mouse input to render and interact with a virtual keyboard, which Loup v1.20 script mode does not provide.
+- `opengl` (OpenGL) — Loup v1.20 script mode does not provide OpenGL or native GPU/window rendering bindings.
+- `play-recorded-sounds` (Play recorded sounds) — Requires OS audio hardware playback APIs, which Loup v1.20 script mode does not provide.
+- `record-sound` (Record sound) — Requires native audio capture hardware and OS microphone input APIs, which Loup script mode does not provide.
+- `reflection-get-source` (Reflection/Get source) — Loup v1.20 script mode does not support runtime reflection or source-code introspection.
+- `reflection-list-methods` (Reflection/List methods) — Loup script mode does not expose a runtime reflection API (core.reflect, system.reflect, or runtime.reflect()) to enumerate an object's or class's methods at runtime.
+- `reflection-list-properties` (Reflection/List properties) — Loup v1.20 script mode does not expose a runtime reflection module (`core.reflect` and `system.reflect` are unavailable in `loup-bootstrap`) to dynamically enumerate object properties/fields at runtime.
+- `respond-to-an-unknown-method-call` (Respond to an unknown method call) — Loup v1.20 is statically typed and has no dynamic method dispatch hook (method_missing / doesNotUnderstand) or runtime reflection to intercept unknown method calls.
+- `runtime-evaluation` (Runtime evaluation) — Loup v1.20 script mode does not support dynamic runtime eval() of arbitrary source code strings.
+- `runtime-evaluation-in-an-environment` (Runtime evaluation/In an environment) — Loup script mode does not support runtime eval of arbitrary source code strings within a dynamic variable environment.
+- `send-an-unknown-method-call` (Send an unknown method call) — Loup v1.20 has no runtime reflection or dynamic method invocation by string name.
+- `send-email` (Send email) — Requires SMTP client/server network transport to send email, which Loup v1.20 script mode does not provide (and scripts must be offline/self-contained).
+- `shell-one-liner` (Shell one-liner) — Loup CLI (loup-bootstrap) does not support an inline eval flag (such as -e or -c) for executing shell one-liners; scripts must be executed from a .loup file.
+- `simple-windowed-application` (Simple windowed application) — Requires a native OS GUI window, label widget, button widget, and interactive event loop, which Loup v1.20 script mode does not support.
+- `simulate-input-keyboard` (Simulate input/Keyboard) — Requires OS-level synthetic keyboard input injection (e.g., X11/Win32/CGEvent), which Loup v1.20 script mode does not support.
+- `simulate-input-mouse` (Simulate input/Mouse) — Requires native OS GUI / synthetic mouse input injection (moving and clicking the real OS cursor via X11/CGEvent/SendInput), which Loup v1.20 script mode does not support.
+- `sine-wave` (Sine wave) — Requires audio hardware playback (generating and playing a 440 Hz tone for 5 seconds), which Loup v1.20 script mode does not support.
+- `sorting-algorithms-sleep-sort` (Sorting algorithms/Sleep sort) — Requires true concurrent multi-threading or non-blocking async timers; Loup v1.20 script mode executes spawn tasks sequentially on a single thread with blocking sleepNs, emitting values in input order rather than sorted order.
+- `speech-synthesis` (Speech synthesis) — Requires OS text-to-speech / audio hardware capabilities not available in Loup v1.20 script mode.
+- `terminal-control-positional-read` (Terminal control/Positional read) — Requires reading characters back from the OS terminal screen buffer (e.g., curses mvinch, Win32 ReadConsoleOutputCharacter, or /dev/vcsa), which Loup script mode does not support without native terminal/C FFI bindings.
+- `unicode-variable-names` (Unicode variable names) — Loup's lexer only accepts ASCII identifiers and rejects non-ASCII Unicode variable names (e.g., `let Δ = 1`) with E0001: invalid character.
+- `use-another-language-to-call-a-function` (Use another language to call a function) — Requires C/external-language FFI and shared library exports not available in Loup v1.20 script mode.
+- `user-input-graphical` (User input/Graphical) — Requires native OS GUI dialog/window widgets not available in Loup v1.20 script mode.
+- `variable-size-get` (Variable size/Get) — Requires raw memory / sizeof introspection of variable storage sizes not exposed in Loup v1.20 script mode.
+- `video-display-modes` (Video display modes) — Requires OS video/display hardware APIs not available in Loup v1.20 script mode.
+- `window-creation` (Window creation) — Requires native OS GUI window creation APIs not available in Loup v1.20 script mode.
+- `window-creation-x11` (Window creation/X11) — Requires X11 GUI library / C FFI not available in Loup v1.20 script mode.
+- `window-management` (Window management) — Requires native OS GUI window management APIs not available in Loup v1.20 script mode.
+- `write-to-windows-event-log` (Write to Windows event log) — Requires Windows Event Log OS APIs not available in Loup v1.20 script mode.

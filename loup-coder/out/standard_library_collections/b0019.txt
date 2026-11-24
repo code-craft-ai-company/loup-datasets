@@ -1,0 +1,1342 @@
+@@@ROW 95c22bd9-53a3-5f41-b4af-d2d3f9fd558d
+@@@LOUP_TOPIC JSON vs CSV vs length-prefixed binary for persisted library data
+@@@CHECK run
+@@@INSTRUCTION
+My library persists a small cache of (key, hit count) pairs between runs. Compare saving it as JSON with system.json and as a length-prefixed binary blob built with ByteWriter, focusing on how robustly each one reacts when the file on disk is corrupted.
+@@@EXPLANATION
+JSON is self-describing: `system.json.parse` returns `Result`, so truncated or mangled text is an `Err` with a position, and the typed accessor `getInt` turns a wrong field type into another `Err` instead of a bad number. A custom binary format is smaller, but the bytes carry no structure of their own, so robustness depends entirely on the decoder: this one checks `remaining()` before every length-prefixed read and reports truncation instead of misreading garbage. The program saves the same cache both ways, damages each copy (cut short, and a number replaced by text in the JSON), and shows what each reader reports.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify, parse, getInt);
+from io.streams import (ByteWriter, ByteReader);
+
+let cache = {"alpha": 12, "beta": 7};
+
+func readJson(text: string): string {
+    return match parse(text) {
+        Ok(v) => match getInt(v, "alpha") {
+            Ok(n) => i"alpha={$ n $}",
+            Err(msg) => i"rejected field: {$ msg $}",
+        },
+        Err(msg) => i"rejected document: {$ msg $}",
+    };
+}
+
+let json = stringify(cache);
+println(i"json ok:        {$ readJson(json) $}");
+println(i"json truncated: {$ readJson(json.substring(0, json.length() - 3)) $}");
+println(i"json bad type:  {$ readJson(json.replace("12", "\"12x\"")) $}");
+
+# Binary: count, then [len][key][hits] per entry; the decoder checks remaining().
+let w = ByteWriter();
+safe {
+    w.writeByte(cache.length());
+    for ((k, v) in cache.entries()) {
+        w.writeByte(k.byteLength());
+        w.writeString(k);
+        w.writeByte(v);
+    }
+}
+
+func decode(edits r: ByteReader): string {
+    let count = r.readByte();
+    var n = 0;
+    for (i in 0..count) {
+        if (r.remaining() < 1) {
+            return "truncated";
+        }
+        let len = r.readByte();
+        if (r.remaining() < len + 1) {
+            return "truncated";
+        }
+        r.readBytes(len + 1);
+        n = n + 1;
+    }
+    return i"{$ n $} entries";
+}
+
+let blob = w.toBytes();
+var whole = ByteReader(blob);
+var cut = ByteReader(blob.slice(0, 7));
+println(i"binary ok:      {$ decode(edits: whole) $}");
+println(i"binary cut:     {$ decode(edits: cut) $}");
+@@@END
+
+@@@ROW cca5f8d6-5139-5e26-9ca6-90d0460e03e0
+@@@LOUP_TOPIC ByteReader cursor vs manual indexing over bytes for frame parsing
+@@@HOST_SIDE the instruction asks for a host-side decoder
+@@@CHECK run
+@@@INSTRUCTION
+For a host-side decoder of soil-sensor radio frames ([0xAA][id][len][payload...][checksum]), compare implementing the parser imperatively with a manual index into the bytes versus using io.streams.ByteReader. Which one fails more safely on a short frame?
+@@@EXPLANATION
+With manual indexing you keep an `int` position and read `frame[pos]`; Loup still bounds-checks every index, so a short frame throws `IndexError` rather than reading past the buffer, but you must remember to advance `pos` correctly at every step. `ByteReader` keeps the position for you (`readByte`, `readBytes`, `remaining`) and throws `EndOfStreamError` with a message saying how many bytes were wanted and how many were left, which is a more useful diagnostic. Both are memory-safe; the cursor version is shorter and harder to get subtly wrong. The program parses a good frame and a truncated one both ways.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader, EndOfStreamError);
+
+func parseManual(frame: bytes): string {
+    var pos = 0;
+    if (frame[pos] != 0xAA) {
+        return "bad sync";
+    }
+    pos = pos + 1;
+    let id = frame[pos];
+    pos = pos + 1;
+    let len = frame[pos];
+    pos = pos + 1;
+    var sum = 0;
+    for (i in 0..len) {
+        sum = sum + frame[pos + i];
+    }
+    pos = pos + len;
+    let ok = (sum % 256) == frame[pos];
+    return i"sensor {$ id $}, {$ len $} bytes, checksum ok={$ ok $}";
+}
+
+func parseCursor(frame: bytes): string {
+    let r = ByteReader(frame);
+    safe {
+        if (r.readByte() != 0xAA) {
+            return "bad sync";
+        }
+        let id = r.readByte();
+        let len = r.readByte();
+        let payload = r.readBytes(len);
+        var sum = 0;
+        for (i in 0..payload.length()) {
+            sum = sum + payload[i];
+        }
+        let ok = (sum % 256) == r.readByte();
+        return i"sensor {$ id $}, {$ len $} bytes, checksum ok={$ ok $}";
+    }
+}
+
+let good = bytesFromInts([0xAA, 7, 3, 10, 20, 30, 60]);
+let short = bytesFromInts([0xAA, 7, 3, 10]);
+println(i"manual good: {$ parseManual(good) $}");
+println(i"cursor good: {$ parseCursor(good) $}");
+try {
+    println(parseManual(short));
+} catch (IndexError as e) {
+    println(i"manual short: IndexError {$ e.message $}");
+}
+
+try {
+    println(parseCursor(short));
+} catch (EndOfStreamError as e) {
+    println(i"cursor short: {$ e.message $}");
+}
+@@@END
+
+@@@ROW e45a33fd-f7a1-57c2-84b6-b307428f416b
+@@@LOUP_TOPIC writeText vs appendText vs write-and-rename for an audit trail
+@@@CHECK run
+@@@INSTRUCTION
+We're implementing an audit trail for a production admin panel. Compare three Loup approaches for persisting entries: rewriting the whole file with writeText each time, appending with io.fs.appendText, and writing a new copy then renaming it into place. Which is safest for which situation?
+@@@EXPLANATION
+`writeText` replaces the whole file: simple, but each save rewrites every earlier entry, and a crash mid-write can truncate history. `appendText` adds only the new entry, so earlier entries are never rewritten; that is the natural fit for an append-only audit log, and a crash can at worst leave the last line incomplete. Write-then-`rename` replaces the file in one step, which is the safe choice when the whole document must be consistent (a snapshot or index), at the cost of rewriting it. The program implements all three and shows the resulting files.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (appendText, rename, remove);
+
+let entries = ["ana disabled user 42", "ben rotated api key", "cy exported report"];
+
+# 1. Rewrite everything each time.
+var all: list[string] = [];
+for (e in entries) {
+    all.push(e);
+    writeText("b19_audit_rewrite.log", all.join("\n") + "\n");
+}
+
+# 2. Append only the new entry.
+writeText("b19_audit_append.log", "");
+for (e in entries) {
+    appendText("b19_audit_append.log", e + "\n");
+}
+
+# 3. Snapshot replaced atomically.
+for (i in 1..entries.length() + 1) {
+    writeText("b19_audit_snap.tmp", i"entries={$ i $}" + "\n" + i"last={$ entries[i - 1] $}" + "\n");
+    rename("b19_audit_snap.tmp", "b19_audit_snap.txt");
+}
+
+for (f in ["b19_audit_rewrite.log", "b19_audit_append.log", "b19_audit_snap.txt"]) {
+    println(i"== {$ f $} ({$ readText(f).length() $} chars)");
+    print(readText(f));
+    remove(f);
+}
+@@@END
+
+@@@ROW e52af12e-25de-5373-8568-30277325b2c2
+@@@LOUP_TOPIC println vs printErr vs a debug log file vs repr when debugging
+@@@HOST_SIDE a host-side simulation/tooling script; device code is not part of the task
+@@@CHECK run
+@@@INSTRUCTION
+Our gateway simulator for a fleet of 2,000 embedded meters needs debugging output that doesn't drown the real results. Compare println, printErr, writing debug lines to a log file, and using repr, and show a setup that scales to thousands of devices.
+@@@EXPLANATION
+`println` goes to standard output, which is where results belong; debug lines there break any consumer that parses the output. `printErr` goes to standard error, so it is separated from results and still visible on a terminal, but thousands of lines scroll away. A debug log file (built in memory and written once) scales: it keeps everything, can be searched afterwards, and costs one write. `repr` is about content rather than destination: it quotes strings and spells out `Some`/`None`, so empty or whitespace values are visible. The program prints only the summary to stdout, one warning to stderr, and the per-device detail to a file.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+var debugLines: list[string] = [];
+var faulty = 0;
+for (id in 0..2000) {
+    let reading: Option[string] = if (id % 397 == 0) {
+        Some(" ")
+    } else if (id % 211 == 0) {
+        None
+    } else {
+        Some(str(id % 50))
+    };
+    let ok = match reading {
+        Some(v) => v.trim().length() > 0,
+        None => false,
+    };
+    if (not ok) {
+        faulty = faulty + 1;
+        debugLines.push(i"meter {$ id $}: reading={$ repr(reading) $}");
+    }
+}
+
+writeText("b19_gateway_debug.log", debugLines.join("\n") + "\n");
+printErr(i"warning: {$ faulty $} meters reported unusable readings (see b19_gateway_debug.log)");
+println(i"polled 2000 meters, {$ 2000 - faulty $} usable");
+println(i"first debug lines: {$ debugLines[:2] $}");
+remove("b19_gateway_debug.log");
+@@@END
+
+@@@ROW 0a039804-ac10-5d56-b364-b9250319899d
+@@@LOUP_TOPIC capability-gated host I/O through the runtime root
+@@@CHECK run
+@@@INSTRUCTION
+Explain to me, as someone coming from Node.js, how a Loup program is allowed to do I/O at all: where do readText, exec and friends get their authority, and what does that mean for a web server whose request handlers run on several threads and each write their own access log?
+@@@EXPLANATION
+Loup has no ambient authority: every file, process or socket operation goes through the `runtime` root object and its capabilities (`fs`, `proc`, `net`, `entropy`, `debug`). Prelude helpers such as `readText` and `exec` are thin wrappers over `runtime.fs()` and `runtime.proc()`, and the runner decides which capabilities a program gets (`loup run` grants `fs`, `proc` and `entropy` by default, and `--allow-*` / `--deny-*` flags adjust the set, Vol 2 §2-5). Handlers on threads use the same capabilities as the rest of the program. The idiomatic way to parallelize logging is for each handler thread to write its own file and for the main thread to merge them, so no two threads append to one file.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func handleBatch(worker: int, paths: list[string]): string {
+    var lines: list[string] = [];
+    for (p in paths) {
+        let status = if (p.startsWith("/admin")) { 403 } else { 200 };
+        lines.push(i"w{$ worker $} GET {$ p $} {$ status $}");
+    }
+    let file = i"b19_access_{$ worker $}.log";
+    writeText(file, lines.join("\n") + "\n");     # runtime.fs() under the hood
+    return file;
+}
+
+let batches = [["/", "/cart"], ["/admin", "/search"], ["/"]];
+var handles: list[ThreadHandle[string]] = [];
+for (id in 0..batches.length()) {
+    let b = batches[id];
+    handles.push(Thread.spawnWith(func() => handleBatch(id, b)));
+}
+
+var merged = "";
+for (h in handles) {
+    let file = h.join();
+    merged = merged + readText(file);
+    remove(file);
+}
+print(merged);
+println(i"platform capability check: proc works -> {$ exec(["echo", "ok"]).stdout.decode().trim() $}");
+@@@END
+
+@@@ROW 0ed6bb3d-df1f-5a69-a783-c2ff800613b1
+@@@LOUP_TOPIC returning text from threads instead of printing concurrently
+@@@CHECK run
+@@@INSTRUCTION
+Quick explanation please: if several threads call println at the same time, what output do I get in Loup, and what's the concise way to manage console output from worker threads?
+@@@EXPLANATION
+Each `println` writes one complete line, but the order of lines from different threads depends on scheduling, so a report printed from inside workers can come out in a different order on every run. The concise fix is to make workers return their text and let the main thread print after `join()`, in the order you joined. That keeps all I/O on one thread and makes the output deterministic and testable. Workers that must report progress live should send it to `printErr` so it doesn't mix with results.
+@@@CODE
+@mode(host.scripted)
+
+func checkHost(host: string): string {
+    let latency = host.length() * 7;
+    return i"{$ host $}: {$ latency $} ms";
+}
+
+let hosts = ["db.internal", "cache.internal", "api.example.com"];
+var handles: list[ThreadHandle[string]] = [];
+for (h in hosts) {
+    handles.push(Thread.spawnWith(func() => checkHost(h)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 16a82c2f-c52d-5495-bd4d-a53ba2111f3e
+@@@LOUP_TOPIC whole-file I/O model with appendText and size-based rotation
+@@@CHECK run
+@@@INSTRUCTION
+I'm used to opening a file handle, writing to it, and closing it. Can you explain Loup's model for file writing, since the prelude seems to have only whole-file functions, and show how I'd manage a production log that rotates when it gets too big?
+@@@EXPLANATION
+The prelude and `io.fs` work on whole files per call: `writeText`/`writeBytes` replace a file, `appendText` adds to the end, and `readText`/`readBytes` load all of it; each call opens and closes the file internally, so there is no handle to leak or forget to close. For streaming-style code, `io.streams` provides `Readable`/`Writable` objects you can wrap around your own sinks. Rotation then becomes plain imperative logic: before appending, check the current size and, past the limit, `rename` the file to a numbered backup and start a new one. The program writes 40 entries with a 200-byte limit and lists the resulting files.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (appendText, rename, remove);
+
+let LOG = "b19_app.log";
+let LIMIT = 200;
+var rotations = 0;
+
+func logLine(line: string): void {
+    if (exists(LOG) and readBytes(LOG).length() + line.length() + 1 > LIMIT) {
+        rotations = rotations + 1;
+        rename(LOG, i"{$ LOG $}.{$ rotations $}");
+    }
+    appendText(LOG, line + "\n");
+}
+
+for (i in 0..40) {
+    logLine(i"2026-11-18T10:{$ i $} request served");
+}
+
+var files = [LOG];
+for (r in 1..rotations + 1) {
+    files.push(i"{$ LOG $}.{$ r $}");
+}
+for (f in files) {
+    println(i"{$ f $}: {$ readBytes(f).length() $} bytes, {$ readText(f).trim().split("\n").length() $} lines");
+    remove(f);
+}
+@@@END
+
+@@@ROW 1c4437bd-5e4c-5498-863b-c8e4c9bfbd76
+@@@LOUP_TOPIC the Readable/Writable read(n) and write contract
+@@@CHECK run
+@@@INSTRUCTION
+Explain the Readable and Writable interfaces in Loup's io.streams for someone writing a performance-sensitive library: what exactly must read(n) and write(b) do, and how do the stdlib helpers rely on that contract?
+@@@EXPLANATION
+`Readable.read(n)` returns up to `n` bytes; returning fewer is allowed at any time, and returning empty `bytes` means the source is exhausted; it does not throw at the end. `Writable.write(b)` accepts the bytes and returns how many it took. That small contract is what lets `BufferedReader`, `copyStream` and `concat` work with any source or sink: they loop on `read` until it returns nothing. A performance-minded implementation returns as much as it cheaply can per call. The program defines a source that deliberately returns short reads and shows that `copyStream` still moves every byte.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteWriter, copyStream);
+
+## A source that never returns more than 3 bytes per call (like a slow socket).
+class Trickle implements Readable {
+    let data: bytes;
+    var pos: int = 0;
+    pub var calls: int = 0;
+
+    new(data: bytes) {
+        this.data = data;
+    }
+
+    pub modifier func read(n: int): bytes {
+        this.calls = this.calls + 1;
+        let take = if (n < 3) { n } else { 3 };
+        let end = if (this.pos + take > this.data.length()) { this.data.length() } else { this.pos + take };
+        let out = this.data.slice(this.pos, end);
+        this.pos = end;
+        return out;               # empty bytes means "exhausted"
+    }
+}
+
+let src = Trickle(b"short reads are legal");
+let sink = ByteWriter();
+let copied = copyStream(src, sink, 64);
+println(i"copied {$ copied $} bytes in {$ src.calls $} read calls");
+println(sink.toBytes().decode());
+@@@END
+
+@@@ROW 24a137db-1c92-56b5-8edd-5203144a2e0e
+@@@LOUP_TOPIC BufferedReader buffer size and the number of underlying reads
+@@@CHECK run
+@@@INSTRUCTION
+What does BufferedReader's buffer size actually change? I'm optimizing a CLI that reads line-oriented input from a source where every read call is expensive, and I'd like to see the effect measured.
+@@@EXPLANATION
+`BufferedReader(inner, bufSize)` asks the inner `Readable` for up to `bufSize` bytes at a time and serves `readLine()` calls from that buffer. With a tiny buffer, every few bytes cost a call to the inner source; with a larger one, a single call can cover many lines. The lines you get back are identical either way, so the buffer size is a pure performance knob. The program wraps a counting source and reads the same 200 lines with buffer sizes 8, 256 and 8192.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader, BufferedReader);
+from system.text import (toBytes);
+
+class CountingSource implements Readable {
+    let inner: ByteReader;
+    pub var calls: int = 0;
+
+    new(data: bytes) {
+        this.inner = ByteReader(data);
+    }
+
+    pub modifier func read(n: int): bytes {
+        this.calls = this.calls + 1;
+        var out = b"";
+        safe {
+            out = this.inner.read(n);
+        }
+        return out;
+    }
+}
+
+var text: list[string] = [];
+for (i in 0..200) {
+    text.push(i"line {$ i $} with some payload");
+}
+let data = toBytes(text.join("\n") + "\n");
+
+for (size in [8, 256, 8192]) {
+    let src = CountingSource(data);
+    let reader = BufferedReader(src, size);
+    var lines = 0;
+    safe {
+        while (reader.readLine().is_some()) {
+            lines = lines + 1;
+        }
+    }
+    println(i"bufSize {$ size $}: {$ lines $} lines, {$ src.calls $} reads from the source");
+}
+@@@END
+
+@@@ROW 33e433f0-a8e4-5dc2-900e-89cc3f8482fd
+@@@LOUP_TOPIC str vs repr vs interpolation when turning values into output
+@@@CHECK run
+@@@INSTRUCTION
+In a code review I flagged log lines built with str() that made an empty string, a missing Option and a string "None" look identical. Explain how Loup turns values into text for output (str, repr, i-strings) and which one belongs in logs that people debug from.
+@@@EXPLANATION
+`str(value)`, `println` and `i"{$ value $}"` all use the user-facing renderer: strings appear without quotes, `Some(v)` as `v` and `None` as nothing, so `""`, `None` and `Some("")` all render as empty text. `repr(value)` is the diagnostic renderer: it quotes strings, spells out `Some(...)`, `None`, `Ok(...)` and `Err(...)`, and never throws. For maintainable logs that someone will debug from, interpolate `repr(x)` for any value whose emptiness or type matters, and keep `str` for human-facing messages. The program renders the same values both ways.
+@@@CODE
+@mode(host.scripted)
+
+let samples: list[Option[string]] = [Some(""), None, Some("None"), Some(" padded ")];
+
+for (v in samples) {
+    println(i"str:  [{$ str(v) $}]    repr: {$ repr(v) $}");
+}
+
+struct Order {
+    id: int;
+    note: string;
+}
+let o = Order(id = 7, note = "");
+println(i"user-facing: {$ o $}");
+println(i"diagnostic:  {$ repr(o) $}");
+
+let r: Result[int, string] = Ok(3);
+println(i"result via repr: {$ repr(r) $}");
+@@@END
+
+@@@ROW 34acab84-9b6e-56c2-888f-b73b222cef09
+@@@LOUP_TOPIC IoError: what it carries and where to catch it
+@@@CHECK run
+@@@INSTRUCTION
+Teach me how I/O failures surface in Loup. In review I keep seeing `catch (Exception as e)` around readText calls and I want to explain to the team what IoError is, what its message contains, and where catching it makes sense.
+@@@EXPLANATION
+File and process helpers report failure by throwing `IoError`, whose `message` names the operation, the path and the operating system's reason (for example `read_text failed on 'x': No such file or directory (os error 2)`). Catching `IoError` specifically, rather than `Exception`, keeps real bugs (an `IndexError` in your parsing, say) from being swallowed as "file problems". Catch it where you can act: skip the file, use a default, or report and exit with a status; let it propagate otherwise, and the uncaught report will show the message and the stack. The program shows the message for a missing file and a directory, and that a parsing bug is not caught by the `IoError` handler.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, remove);
+
+func firstField(path: string): string {
+    let text = readText(path);
+    return text.split(",")[3];       # a latent bug for short lines
+}
+
+createDir("b19_dir");
+writeText("b19_short.csv", "a,b\n");
+for (path in ["b19_missing.csv", "b19_dir", "b19_short.csv"]) {
+    try {
+        try {
+            println(firstField(path));
+        } catch (IoError as e) {
+            println(i"IoError -> {$ e.message $}");
+        }
+    } catch (IndexError as e) {
+        println(i"not an I/O problem, a bug -> IndexError: {$ e.message $}");
+    }
+}
+removeDir("b19_dir");
+remove("b19_short.csv");
+@@@END
+
+@@@ROW 410205d1-2f61-5f42-be26-c52cbeb5c171
+@@@LOUP_TOPIC async functions around I/O with an orchestrating caller
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing an async loader for a dashboard that reads several data files. Explain at a high level how async functions and await relate to I/O in Loup, and show a sensible design where an orchestrator decides the order of the loads and how failures are reported.
+@@@EXPLANATION
+An `async func` returns `Task[T]`, and `await` gives back the `T`; structuring loaders this way documents which calls may wait on the outside world and lets the code move to a truly concurrent runtime unchanged. Awaiting one load and then the next makes the order explicit, which is what the trace lines show; the prelude also specifies async file functions such as `readTextAsync` for loaders that should not block the scheduler. The design below keeps each loader small and returns typed data, and the orchestrator decides order and error handling. Order of the trace lines shows the sequential execution.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+from system.text import (parseInt);
+from system.collections import (sum);
+
+async func loadMetric(path: string): Task[int] {
+    println(i"  start {$ path $}");
+    let values: list[int] = [parseInt(l).unwrap_or(0) for l in readText(path).trim().split("\n")];
+    let total = sum(values);
+    println(i"  done  {$ path $}");
+    return total;
+}
+
+async func dashboard(): Task[string] {
+    let visits = await loadMetric("b19_visits.txt");
+    let signups = await loadMetric("b19_signups.txt");
+    return i"visits={$ visits $} signups={$ signups $} conversion={$ signups * 100 // visits $}%";
+}
+
+writeText("b19_visits.txt", "1200\n900\n1500\n");
+writeText("b19_signups.txt", "40\n31\n52\n");
+println(await dashboard());
+remove("b19_visits.txt");
+remove("b19_signups.txt");
+@@@END
+
+@@@ROW 41dba4f5-d526-52c6-8645-094f049aaa27
+@@@LOUP_TOPIC immutable bytes values shared safely by parser threads
+@@@CHECK run
+@@@INSTRUCTION
+Explain why it's safe in Loup to hand the same `bytes` buffer (a 64 KB capture from a logic analyzer) to several parser threads, and show a thin wrapper that lets each thread decode a different channel without copying the buffer.
+@@@EXPLANATION
+`bytes` is an immutable value: nothing can write into it after it is created, so any number of threads can read the same buffer without locks and without one thread observing another's changes. Indexing is bounds-checked, so a thread with a wrong offset gets an `IndexError` instead of reading memory outside the capture. The wrapper `channelBits` takes the buffer and a channel number and only reads; each thread produces a small summary. No slice of the 64 KB buffer is made per thread, which matters when memory is tight.
+@@@CODE
+@mode(host.scripted)
+
+func channelBits(capture: bytes, channel: int): string {
+    let mask = 1 << channel;
+    var high = 0;
+    var edges = 0;
+    var prev = 0;
+    for (i in 0..capture.length()) {
+        let bit = if ((capture[i] & mask) != 0) { 1 } else { 0 };
+        high = high + bit;
+        if (i > 0 and bit != prev) {
+            edges = edges + 1;
+        }
+        prev = bit;
+    }
+    return i"ch{$ channel $}: {$ high * 100 // capture.length() $}% high, {$ edges $} edges";
+}
+
+var raw: list[int] = [];
+for (i in 0..65536) {
+    raw.push(((i // 3) % 2) | (((i // 50) % 2) << 1) | (if (i % 1000 < 10) { 4 } else { 0 }));
+}
+let capture = bytesFromInts(raw);
+
+var handles: list[ThreadHandle[string]] = [];
+for (ch in 0..3) {
+    handles.push(Thread.spawnWith(func() => channelBits(capture, ch)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 4509d81f-46a5-5843-8893-ee9bf053574f
+@@@LOUP_TOPIC validating declared lengths against remaining bytes before reading
+@@@CHECK run
+@@@INSTRUCTION
+I receive length-prefixed messages from an untrusted peer on a device with very little memory. Explain how to validate the declared length before acting on it in Loup, imperatively, so a lying header can't make me allocate or read too much.
+@@@EXPLANATION
+Never trust a length field: compare it with a hard maximum you choose and with what is actually available, `ByteReader.remaining()`, before calling `readBytes(len)`. If either check fails, reject the message without reading further, so a header claiming 4 GB costs nothing. Loup's bounds checks would stop an over-read anyway (with `EndOfStreamError`), but explicit validation turns that into a clean protocol error and avoids partial processing. The program feeds a good message, one whose header exceeds the maximum, and one that claims more than was sent.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader);
+
+let MAX_PAYLOAD = 64;
+
+func readMessage(packet: bytes): Result[string, string] {
+    let r = ByteReader(packet);
+    var payload = b"";
+    safe {
+        if (r.remaining() < 2) {
+            return Err("header missing");
+        }
+        let declared = (r.readByte() << 8) | r.readByte();
+        if (declared > MAX_PAYLOAD) {
+            return Err(i"declared {$ declared $} bytes exceeds max {$ MAX_PAYLOAD $}");
+        }
+        if (declared > r.remaining()) {
+            return Err(i"declared {$ declared $} bytes but only {$ r.remaining() $} present");
+        }
+        payload = r.readBytes(declared);
+    }
+    return Ok(payload.decode());
+}
+
+let good = bytesFromInts([0, 5, 104, 101, 108, 108, 111]);
+let huge = bytesFromInts([0xFF, 0xFF, 1, 2, 3]);
+let lying = bytesFromInts([0, 20, 65, 66]);
+for (p in [good, huge, lying]) {
+    match readMessage(p) {
+        Ok(text) => println(i"ok: {$ text $}"),
+        Err(msg) => println(i"rejected: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW 61e888f4-e052-5c9f-b8e7-2956ba2277a7
+@@@LOUP_TOPIC with + Closeable for guaranteed release of an output resource
+@@@CHECK run
+@@@INSTRUCTION
+Can you explain how Loup makes sure a resource gets closed even if code in the middle throws? I'm wrapping a "journal" writer for a systems tool that must always flush its buffered entries to disk, and I want the safest pattern.
+@@@EXPLANATION
+A `with (name = expr) { ... }` block calls the resource's exit hook on every way out of the block: normal completion, `return`, or an exception. A class takes part by declaring `implements Closeable` and providing `close()`; having a `close` method without the declaration is rejected (`E_WITH_NOT_SCOPED`). Here `Journal.close()` writes the buffered entries in one `writeText`, so even when the work throws halfway, the entries recorded so far reach the disk and the exception still propagates to the caller. This is the safe wrapper pattern: acquisition and release live in one class, and callers cannot forget the release.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+class Journal implements Closeable {
+    let path: string;
+    var entries: list[string] = [];
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub modifier func record(entry: string): void {
+        this.entries.push(entry);
+    }
+
+    pub func close(): void {
+        writeText(this.path, this.entries.join("\n") + "\n");
+        println(i"journal flushed {$ this.entries.length() $} entries");
+    }
+}
+
+try {
+    with (j = Journal("b19_journal.txt")) {
+        safe {
+            j.record("mount /data");
+            j.record("fsck /data: clean");
+        }
+        throw RuntimeError("resize2fs failed");
+    }
+} catch (RuntimeError as e) {
+    println(i"caught: {$ e.message $}");
+}
+print(readText("b19_journal.txt"));
+remove("b19_journal.txt");
+@@@END
+
+@@@ROW 6861fe22-6adb-5e2d-9c65-e147b896d99d
+@@@LOUP_TOPIC line-oriented record files with io.fs readLines/writeLines
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to work with line-oriented system files in Loup (think /etc/passwd or /etc/hosts style: one record per line, colon-separated fields, comments) and show a maintainable reader and writer for such a format.
+@@@EXPLANATION
+`io.fs.readLines(path)` returns the file as a `list[string]` without the line terminators, and `writeLines(path, lines)` writes one element per line, which is exactly the shape of these formats. A maintainable reader parses each line into a struct, skips blank and `#` lines, and reports malformed lines with their line number instead of guessing. The writer turns structs back into lines in one place, so the format is defined once in each direction. The program round-trips a small passwd-style file.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (readLines, writeLines, remove);
+from system.text import (parseInt);
+
+struct Account {
+    name: string;
+    uid: int;
+    home: string;
+    shell: string;
+}
+
+func toLine(a: Account): string {
+    return i"{$ a.name $}:{$ a.uid $}:{$ a.home $}:{$ a.shell $}";
+}
+
+func parseAccounts(path: string): (list[Account], list[string]) {
+    var accounts: list[Account] = [];
+    var errors: list[string] = [];
+    var n = 0;
+    for (line in readLines(path)) {
+        n = n + 1;
+        if (line.trim().length() == 0 or line.startsWith("#")) {
+            continue;
+        }
+        let f = line.split(":");
+        if (f.length() != 4) {
+            errors.push(i"line {$ n $}: expected 4 fields, got {$ f.length() $}");
+            continue;
+        }
+        match parseInt(f[1]) {
+            Ok(uid) => accounts.push(Account(name = f[0], uid = uid, home = f[2], shell = f[3])),
+            Err(msg) => errors.push(i"line {$ n $}: uid {$ msg $}"),
+        }
+    }
+    return (accounts, errors);
+}
+
+writeLines(
+    "b19_passwd",
+    [
+        "# local accounts",
+        "root:0:/root:/bin/sh",
+        "ana:1000:/home/ana:/bin/zsh",
+        "broken-line",
+        "svc:998:/var/svc:/sbin/nologin"
+    ]
+);
+let (accounts, errors) = parseAccounts("b19_passwd");
+for (a in accounts) {
+    println(i"{$ a.name $} (uid {$ a.uid $}) -> {$ a.shell $}");
+}
+for (e in errors) {
+    println(i"skipped {$ e $}");
+}
+writeLines("b19_passwd", [toLine(a) for a in accounts if a.uid >= 1000]);
+println(readLines("b19_passwd"));
+remove("b19_passwd");
+@@@END
+
+@@@ROW 789733d6-7ae2-589e-8c0f-0484f1de0599
+@@@LOUP_TOPIC running child processes with exec from worker threads
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked me to explain how running external programs works in Loup before approving a PR that checks several git repositories in parallel threads. Walk through exec, ProcResult and decoding, imperatively, with a runnable example.
+@@@EXPLANATION
+`exec(argv)` starts `argv[0]` directly (no shell, so no quoting issues), waits for it, and returns a `ProcResult` with `exit_code`, `stdout` and `stderr`; the two output fields are `bytes` because nothing guarantees a program prints valid text, so you call `.decode()` to get a `string`. A program that cannot be started at all comes back as a `ProcResult` with exit code 127, as a shell reports it (stdlib §21.13). Each worker thread can call `exec` independently and return its own summary; the main thread prints in join order. The demo uses `sh -c` with `echo` so it runs without git installed.
+@@@CODE
+@mode(host.scripted)
+
+func status(repo: string): string {
+    let script = if (repo == "infra") {
+        "echo ' M main.tf'; exit 0"
+    } else if (repo == "web") {
+        "exit 0"
+    } else {
+        "echo 'fatal: not a git repository' >&2; exit 128"
+    };
+    let r = exec(["sh", "-c", script]);
+    if (r.exit_code != 0) {
+        return i"{$ repo $}: error {$ r.exit_code $} ({$ r.stderr.decode().trim() $})";
+    }
+    let changes = r.stdout.decode().trim();
+    return if (changes.length() == 0) { i"{$ repo $}: clean" } else { i"{$ repo $}: dirty [{$ changes $}]" };
+}
+
+let repos = ["infra", "web", "scratch"];
+var handles: list[ThreadHandle[string]] = [];
+for (repo in repos) {
+    handles.push(Thread.spawnWith(func() => status(repo)));
+}
+for (h in handles) {
+    println(h.join());
+}
+
+let missing = exec(["definitely-not-installed-xyz"]);
+println(i"cannot start: exit {$ missing.exit_code $}");
+@@@END
+
+@@@ROW 83ba80a6-0786-5fbb-9809-93f7d4f3384a
+@@@LOUP_TOPIC copyStream with a fixed chunk size between Readable and Writable
+@@@CHECK run
+@@@INSTRUCTION
+Explain io.streams.copyStream to me: how does the chunk argument relate to memory use, and why is it the scalable way to move data between two stream objects on a box with strict memory limits?
+@@@EXPLANATION
+`copyStream(src, dst, chunk)` repeatedly calls `src.read(chunk)` and writes each piece to `dst` until the source returns empty bytes, then returns the total copied. Only one chunk is in flight at a time, so the copy's working memory is bounded by `chunk` regardless of how much data flows through. That makes it the scalable primitive when both ends are streams (sockets, custom readers, buffers); it does not help when a whole file has already been loaded with `readBytes`. The demo uses a generator source and a sink that records the largest write it ever received.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (copyStream);
+
+class Generator implements Readable {
+    let total: int;
+    var produced: int = 0;
+    new(total: int) {
+        this.total = total;
+    }
+    pub modifier func read(n: int): bytes {
+        let left = this.total - this.produced;
+        let take = if (n < left) { n } else { left };
+        this.produced = this.produced + take;
+        var out: list[int] = [];
+        for (i in 0..take) {
+            out.push(65 + i % 26);
+        }
+        return bytesFromInts(out);
+    }
+}
+
+class PeakSink implements Writable {
+    pub var bytesSeen: int = 0;
+    pub var peak: int = 0;
+    pub modifier func write(data: bytes): int {
+        this.bytesSeen = this.bytesSeen + data.length();
+        if (data.length() > this.peak) {
+            this.peak = data.length();
+        }
+        return data.length();
+    }
+}
+
+for (chunk in [64, 1024]) {
+    let sink = PeakSink();
+    let n = copyStream(Generator(10000), sink, chunk);
+    println(i"chunk {$ chunk $}: copied {$ n $} bytes, largest single write {$ sink.peak $}");
+}
+@@@END
+
+@@@ROW 840c900d-cff0-54df-a1cd-75ac598cdfa6
+@@@LOUP_TOPIC io.fs directory operations driven by a declarative rule table
+@@@CHECK run
+@@@INSTRUCTION
+Explain the directory side of Loup's file API (walk, createDir, rename, isDir and friends) by building a small declarative "inbox sorter" for a systems admin: rules map file extensions to destination folders.
+@@@EXPLANATION
+`io.fs.walk(dir)` lists every file under a directory as relative paths in sorted order, `createDir` makes a folder, `isDir` checks one, and `rename` moves a file; `io.path.join` and `extname` handle the path strings. The sorter's behaviour lives in a rules `dict[string, string]` from extension to folder, so the code that walks and moves never changes when rules do. Files without a rule are reported and left in place. The demo builds an inbox, sorts it, and walks the result.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (walk, createDir, isDir, rename, remove, removeDir);
+from io.path import (join, extname, basename);
+
+let RULES: dict[string, string] = {".pdf": "docs", ".png": "images", ".jpg": "images", ".log": "logs"};
+let inbox = "b19_inbox";
+
+createDir(inbox);
+for (f in ["report.pdf", "cat.png", "boot.log", "photo.jpg", "notes.md"]) {
+    writeText(join([inbox, f]), f);
+}
+
+for (rel in walk(inbox)) {
+    let dest = match RULES.get(extname(rel)) {
+        Some(d) => d,
+        None => {
+            println(i"no rule for {$ rel $}, left in place");
+            continue;
+        }
+    };
+    let folder = join([inbox, dest]);
+    if (not isDir(folder)) {
+        createDir(folder);
+    }
+    rename(join([inbox, rel]), join([folder, basename(rel)]));
+}
+println(walk(inbox));
+
+for (rel in walk(inbox)) {
+    remove(join([inbox, rel]));
+}
+for (d in ["docs", "images", "logs"]) {
+    removeDir(join([inbox, d]));
+}
+removeDir(inbox);
+@@@END
+
+@@@ROW 8ca28616-1edb-568a-9752-0d597373ef19
+@@@LOUP_TOPIC args(), stdout and exit status for a CLI filter
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup and want to build a little `grep -c`-style CLI. Explain how a script gets its arguments, prints results, and signals success or failure to the shell, and implement it so I can see each piece.
+@@@EXPLANATION
+`args()` returns the arguments after the script name as a `list[string]`; check its length before indexing. Results go to standard output with `println`, problems to standard error with `printErr`. `exit(n)` ends the script with status `n` after flushing output: here 0 when the pattern was found, 1 when it wasn't (the `grep` convention) and 2 for a usage error. The parent program writes the tool, runs it with `exec` in three situations, and prints what the shell would see.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+writeText("b19_count.lpscr", """
+@mode(host.scripted)
+let a = args();
+if (a.length() != 2) {
+    printErr("usage: count PATTERN FILE");
+    exit(2);
+}
+let pattern = a[0];
+var n = 0;
+for (line in readText(a[1]).split("\n")) {
+    if (line.contains(pattern)) {
+        n = n + 1;
+    }
+}
+println(n);
+exit(if (n > 0) { 0 } else { 1 });
+""");
+writeText("b19_server.log", "GET / 200\nGET /x 500\nPOST /y 500\n");
+
+for (argv in [["500", "b19_server.log"], ["404", "b19_server.log"], ["500"]]) {
+    let r = exec(["loup", "run", "b19_count.lpscr", *argv]);
+    println(i"count {$ argv $} -> exit {$ r.exit_code $}, stdout {$ repr(r.stdout.decode().trim()) $}, stderr "
+        + i"{$ repr(r.stderr.decode().trim()) $}");
+}
+remove("b19_count.lpscr");
+remove("b19_server.log");
+@@@END
+
+@@@ROW 8d74fb95-9ff3-5277-8abe-88b0d077317b
+@@@LOUP_TOPIC io.path string helpers for portable path handling
+@@@CHECK run
+@@@INSTRUCTION
+In a few sentences and a short program: what does Loup's io.path module give a library author for handling file paths, and why use it instead of string concatenation?
+@@@EXPLANATION
+`io.path` works on path strings only (no filesystem access, so no capability needed): `join` assembles parts with the right separators, `basename`/`dirname` split a path, `extname` and `splitExt` handle extensions, `normalize` resolves `.` and `..`, and `isAbsolute` tells rooted paths apart. Using them avoids doubled or missing slashes and lets a library manage user-supplied paths uniformly. The program shows each on a messy input.
+@@@CODE
+@mode(host.scripted)
+
+from io.path import (join, basename, dirname, extname, splitExt, normalize, isAbsolute);
+
+let messy = "data/./raw/../processed/2026-11/report.final.csv";
+let clean = normalize(messy);
+println(i"normalize: {$ clean $}");
+println(i"dirname:   {$ dirname(clean) $}");
+println(i"basename:  {$ basename(clean) $}");
+println(i"extname:   {$ extname(clean) $}");
+println(i"splitExt:  {$ splitExt(basename(clean)) $}");
+println(i"join:      {$ join([dirname(clean), "summary.json"]) $}");
+println(i"absolute?  {$ isAbsolute(clean) $} / {$ isAbsolute("/var/lib") $}");
+@@@END
+
+@@@ROW 95e90b04-40c8-505f-8334-861b0fced8ee
+@@@LOUP_TOPIC hex dumps of bytes for debugging I/O
+@@@CHECK run
+@@@INSTRUCTION
+When a systems tool reads a file and the parsing goes wrong, how do I look at what was actually read? Explain the idiomatic debugging tools for bytes in Loup and show a small hexdump function.
+@@@EXPLANATION
+Read the raw data with `readBytes` so nothing is decoded or normalised on the way in. `bytes.toHex()` gives the whole buffer as hex, `b[i]` gives one byte as an `int`, and `slice(a, b)` takes a window. A classic hexdump (offset, hex, printable ASCII) built from those makes CRLF line endings, byte-order marks, tabs and stray NULs obvious. `repr` on the decoded string is the quick text-level equivalent. The demo dumps a file that contains a BOM, a tab and Windows line endings.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func hexdump(data: bytes, width: int): list[string] {
+    let digits = "0123456789abcdef";
+    var lines: list[string] = [];
+    var off = 0;
+    while (off < data.length()) {
+        let end = if (off + width < data.length()) { off + width } else { data.length() };
+        var hexParts: list[string] = [];
+        var ascii = "";
+        for (i in off..end) {
+            let b = data[i];
+            hexParts.push(digits[b // 16] + digits[b % 16]);
+            ascii = ascii + (if (b >= 32 and b < 127) { char.of(b).unwrap().toString() } else { "." });
+        }
+        lines.push(i"{$ off $}: {$ hexParts.join(" ") $}  |{$ ascii $}|");
+        off = end;
+    }
+    return lines;
+}
+
+writeText("b19_dump.txt", "\u{FEFF}id\tname\r\n1\tAna\r\n");
+let raw = readBytes("b19_dump.txt");
+for (l in hexdump(raw, 8)) {
+    println(l);
+}
+println(i"decoded: {$ repr(raw.decode()) $}");
+remove("b19_dump.txt");
+@@@END
+
+@@@ROW 9d849dc6-a995-5c00-9594-d6ed90e9dadf
+@@@LOUP_TOPIC ByteReader seek, peekByte and readUntil for protocol parsing
+@@@CHECK run
+@@@INSTRUCTION
+Explain the low-level cursor operations on io.streams.ByteReader (readUntil, peekByte, seek, position) by using them to parse an HTTP/1.1 request head in a small protocol library.
+@@@EXPLANATION
+`ByteReader` keeps a position into an immutable `bytes` value. `readUntil(delim)` returns the bytes before the next delimiter and moves past it, which splits on spaces and newlines without building intermediate strings; `peekByte()` looks at the next byte without consuming it (handy to detect the blank line that ends the head); `position()` and `seek(pos)` let a parser remember a point and come back. The parser below reads the request line, then header lines until the empty line, then reports where the body starts.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader);
+from system.text import (toBytes);
+
+let raw = toBytes("POST /api/upload HTTP/1.1\r\nHost: files.local\r\nContent-Length: 5\r\n\r\nhello");
+let SP = 32;
+let LF = 10;
+let CR = 13;
+
+let r = ByteReader(raw);
+safe {
+    let method = r.readUntil(SP).decode();
+    let target = r.readUntil(SP).decode();
+    let version = r.readUntil(LF).decode().trim();
+    println(i"{$ method $} {$ target $} ({$ version $})");
+
+    var headers: dict[string, string] = {};
+    while (r.peekByte() != CR) {
+        let line = r.readUntil(LF).decode().trim();
+        let colon = line.indexOf(":");
+        headers[line.substring(0, colon).toLowerCase()] = line.substring(colon + 1, line.length()).trim();
+    }
+    r.readUntil(LF);                       # the blank line
+    let bodyStart = r.position();
+    println(i"headers: {$ headers $}");
+    println(i"body starts at byte {$ bodyStart $}: {$ r.readAll().decode() $}");
+
+    r.seek(0);                             # rewind to re-read the method
+    println(i"rewound, first token again: {$ r.readUntil(SP).decode() $}");
+}
+@@@END
+
+@@@ROW a59fa3fe-5af5-56ea-8613-694cab1a1178
+@@@LOUP_TOPIC io.streams.concat reading several sources back to back
+@@@CHECK run
+@@@INSTRUCTION
+I have a function that concatenates three log shards into one big bytes value before parsing, which doubles memory. Explain io.streams.concat and refactor the function to read the shards back to back instead, with the shards produced by worker threads.
+@@@EXPLANATION
+`concat(sources)` returns a `ConcatReader` that implements `Readable` by reading from the first source until it is exhausted, then the next, and so on, so no combined buffer is ever built. A `Readable` may return fewer bytes than asked (including at a shard boundary), so consumers loop until `read` returns empty, or wrap it in a `BufferedReader` to get lines across boundaries. In the refactor, each worker thread returns its shard as `bytes`, the main thread wraps them in `ByteReader`s, and the parser consumes one logical stream.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader, BufferedReader, concat);
+from system.text import (toBytes);
+
+func shard(id: int): bytes {
+    var lines: list[string] = [];
+    for (i in 0..3) {
+        lines.push(i"shard{$ id $} event{$ i $}");
+    }
+    return toBytes(lines.join("\n") + "\n");
+}
+
+var handles: list[ThreadHandle[bytes]] = [];
+for (id in 0..3) {
+    handles.push(Thread.spawnWith(func() => shard(id)));
+}
+var sources: list[Readable] = [];
+for (h in handles) {
+    sources.push(ByteReader(h.join()));
+}
+
+let lines = BufferedReader(concat(sources), 16);
+var count = 0;
+var last = "";
+safe {
+    while (true) {
+        match lines.readLine() {
+            Some(line) => {
+                count = count + 1;
+                last = line;
+            }
+            None => { break; }
+        }
+    }
+}
+println(i"read {$ count $} lines across shards; last = {$ last $}");
+@@@END
+
+@@@ROW ac33dbdb-c4ad-5495-8e04-e6309ad9bd04
+@@@LOUP_TOPIC EndOfStreamError vs short reads in io.streams
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging a decoder that sometimes throws EndOfStreamError and sometimes silently gets fewer bytes than it asked for. Explain the two different end-of-data behaviours in Loup's io.streams and when each one applies.
+@@@EXPLANATION
+There are two contracts. The cursor methods of `ByteReader` (`readByte`, `readBytes(n)`, `readUntil`) promise exactly what they say, so asking for more than is left throws `EndOfStreamError` with a message like `wanted 8 bytes, 3 left`. The generic `Readable.read(n)` contract never throws at the end: it returns fewer bytes, then empty `bytes`. A decoder that calls `read(n)` and assumes it got `n` bytes silently mis-decodes; a decoder using `readBytes(n)` fails loudly. The program shows both on the same 3-byte input and a correct `read` loop.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteReader, EndOfStreamError);
+
+let data = b"abc";
+
+let strict = ByteReader(data);
+safe {
+    try {
+        strict.readBytes(8);
+    } catch (EndOfStreamError as e) {
+        println(i"readBytes(8): EndOfStreamError: {$ e.message $}");
+    }
+}
+
+let lenient = ByteReader(data);
+safe {
+    let got = lenient.read(8);
+    println(i"read(8): got {$ got.length() $} bytes, no exception");
+    println(i"read(8) again: got {$ lenient.read(8).length() $} bytes (exhausted)");
+}
+
+# Correct use of read(): loop until empty.
+let src = ByteReader(b"0123456789");
+var total = 0;
+safe {
+    var chunk = src.read(4);
+    while (chunk.length() > 0) {
+        total = total + chunk.length();
+        chunk = src.read(4);
+    }
+}
+println(i"loop over read(4): {$ total $} bytes");
+@@@END
+
+@@@ROW b12c3750-f1bf-5ea7-a1fb-39a6885c5f60
+@@@LOUP_TOPIC one output file per worker thread, merged afterwards
+@@@CHECK run
+@@@INSTRUCTION
+Explain the safe way for several Loup worker threads to produce file output on a small appliance: why not have them all append to one results file, and what's the wrapper pattern that keeps memory low?
+@@@EXPLANATION
+Appends from several threads to one file interleave unpredictably, and a crash leaves a file mixing partial outputs from different workers. Giving each worker its own output file removes the shared resource: a worker writes its results and returns only the file name, so its in-memory buffers are released when it finishes rather than piling up in the main thread. A wrapper function `runToFile` packages that pattern. The main thread merges the part files in a fixed order with `appendText` and deletes them.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (appendText, remove);
+
+func runToFile(worker: int, items: list[int]): string {
+    let path = i"b19_part_{$ worker $}.txt";
+    var lines: list[string] = [];
+    for (x in items) {
+        lines.push(i"{$ x $} squared is {$ x * x $}");
+    }
+    writeText(path, lines.join("\n") + "\n");
+    return path;
+}
+
+let work = [[1, 2, 3], [4, 5], [6, 7, 8, 9]];
+var handles: list[ThreadHandle[string]] = [];
+for (w in 0..work.length()) {
+    let items = work[w];
+    handles.push(Thread.spawnWith(func() => runToFile(w, items)));
+}
+
+writeText("b19_results.txt", "");
+for (h in handles) {
+    let part = h.join();
+    appendText("b19_results.txt", readText(part));
+    remove(part);
+}
+print(readText("b19_results.txt"));
+remove("b19_results.txt");
+@@@END
+
+@@@ROW b852448b-4b54-5dc8-ad83-398c388b5824
+@@@LOUP_TOPIC building binary output incrementally with ByteWriter
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to produce binary output in Loup without building a giant list of ints first. I'm writing a library that emits a simple chunked container format ([4-byte tag][2-byte length][data]) and want a memory-efficient wrapper around the writer.
+@@@EXPLANATION
+`io.streams.ByteWriter` accumulates bytes as you write them (`writeByte`, `writeBytes`, `writeString`) and hands back one `bytes` value from `toBytes()`, so the caller never keeps a parallel `list[int]`. Its write methods change the writer, so they are called inside `safe`. The library wraps it in a `ChunkWriter` class that knows the format, validates chunk sizes and offers one `chunk(tag, data)` method; callers cannot produce a malformed header. The program writes two chunks and prints the result in hex.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteWriter);
+from system.text import (toBytes);
+
+class ChunkWriter {
+    let out: ByteWriter;
+    pub var chunks: int = 0;
+
+    new() {
+        this.out = ByteWriter();
+    }
+
+    pub modifier func chunk(tag: string, data: bytes): void {
+        if (tag.length() != 4) {
+            throw ValueError(i"tag must be 4 characters, got {$ repr(tag) $}");
+        }
+        if (data.length() > 0xFFFF) {
+            throw ValueError("chunk too large");
+        }
+        safe {
+            this.out.writeString(tag);
+            this.out.writeByte(data.length() >> 8);
+            this.out.writeByte(data.length() & 0xFF);
+            this.out.writeBytes(data);
+        }
+        this.chunks = this.chunks + 1;
+    }
+
+    pub func finish(): bytes {
+        return this.out.toBytes();
+    }
+}
+
+let w = ChunkWriter();
+safe {
+    w.chunk("HEAD", b"v1");
+    w.chunk("DATA", toBytes("temperature=21.5"));
+    try {
+        w.chunk("XX", b"");
+    } catch (ValueError as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+let blob = w.finish();
+println(i"{$ w.chunks $} chunks, {$ blob.length() $} bytes");
+println(blob.toHex());
+@@@END
+
+@@@ROW c6bf6ca2-87c3-5395-a4fb-ab2f82c79522
+@@@LOUP_TOPIC byte-level run-length encoding over independent blocks on threads
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to do low-level byte manipulation in Loup (indexing bytes, building them with bytesFromInts) by writing a run-length encoder for a monochrome display framebuffer, compressing independent 64-byte blocks in parallel to fit a small flash budget.
+@@@EXPLANATION
+Indexing a `bytes` value gives each byte as an `int` (0..255), bounds-checked; `bytesFromInts(list)` builds a new `bytes` from ints. The encoder emits `[count, value]` pairs with runs capped at 255. Because each 64-byte block is encoded independently, blocks can go to different threads and the encoded blocks are simply concatenated (as int lists, since `bytes` has no `+` operator); a decoder can also start at any block. The program checks the round trip and prints the compression ratio.
+@@@CODE
+@mode(host.scripted)
+
+func rle(block: bytes): bytes {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < block.length()) {
+        let v = block[i];
+        var run = 1;
+        while (i + run < block.length() and block[i + run] == v and run < 255) {
+            run = run + 1;
+        }
+        out.push(run);
+        out.push(v);
+        i = i + run;
+    }
+    return bytesFromInts(out);
+}
+
+func unrle(data: bytes): list[int] {
+    var out: list[int] = [];
+    for (i in 0..data.length() // 2) {
+        for (k in 0..data[2 * i]) {
+            out.push(data[2 * i + 1]);
+        }
+    }
+    return out;
+}
+
+var fb: list[int] = [];
+for (i in 0..512) {
+    fb.push(if ((i // 64) % 3 == 0 and i % 64 > 20 and i % 64 < 40) { 0xFF } else { 0x00 });
+}
+let frame = bytesFromInts(fb);
+
+var handles: list[ThreadHandle[bytes]] = [];
+for (b in 0..8) {
+    let block = frame.slice(b * 64, b * 64 + 64);
+    handles.push(Thread.spawnWith(func() => rle(block)));
+}
+var encodedInts: list[int] = [];
+for (h in handles) {
+    encodedInts = encodedInts + h.join().toList();
+}
+let encoded = bytesFromInts(encodedInts);
+let restored = unrle(encoded);
+println(i"framebuffer {$ frame.length() $} bytes -> {$ encoded.length() $} bytes");
+println(i"round trip ok: {$ restored.length() == fb.length() and restored.toString() == fb.toString() $}");
+@@@END
+
+@@@ROW c788e82e-ed2e-575c-a86c-c3915a4e4a4a
+@@@LOUP_TOPIC rendering per-device config files from a template fence
+@@@HOST_SIDE a provisioning tool on a workstation that generates config files for devices
+@@@CHECK run
+@@@INSTRUCTION
+We provision 50 thermostats and each needs its own small config file. Explain how Loup's template fences render text output and show a maintainable generator that renders and writes the files from worker threads.
+@@@EXPLANATION
+A template fence (`` ```(text):(none) ... ``` ``) is an expression whose value is a `Template`; `render({})` produces the string, with `{$ expr $}` interpolation and `{% if %}`/`{% for %}` directives, and names resolve in the surrounding scope, so putting the fence in a function makes its parameters the template's inputs. The generator function renders one device's config and writes it to its own file, which makes it safe to call from several threads. The demo renders three devices on threads and prints one result.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+struct Device {
+    id: string;
+    room: string;
+    setpoint: int;
+    eco: bool;
+}
+
+func renderConfig(d: Device): string {
+    let t = ```(text):(none)
+    device_id = {$ d.id $}
+    room = {$ d.room | title $}
+    setpoint_c = {$ d.setpoint $}
+    {% if (d.eco) %}
+    mode = eco
+    {% else %}
+    mode = comfort
+    {% end %}
+    ```;
+    return t.render({});
+}
+
+func writeConfig(d: Device): string {
+    let path = i"b19_{$ d.id $}.conf";
+    writeText(path, renderConfig(d));
+    return path;
+}
+
+let devices = [
+    Device(id = "th-001", room = "kitchen", setpoint = 21, eco = false),
+    Device(id = "th-002", room = "guest room", setpoint = 17, eco = true),
+    Device(id = "th-003", room = "office", setpoint = 20, eco = false),
+];
+var handles: list[ThreadHandle[string]] = [];
+for (d in devices) {
+    handles.push(Thread.spawnWith(func() => writeConfig(d)));
+}
+var paths = [h.join() for h in handles];
+print(readText(paths[1]));
+for (p in paths) {
+    remove(p);
+}
+println(i"wrote {$ paths.length() $} config files");
+@@@END
+
+@@@ROW ccb0d455-8d8a-57a5-af07-1960e0823ba4
+@@@LOUP_TOPIC Scoped[T] temporary directory with guaranteed cleanup
+@@@CHECK run
+@@@INSTRUCTION
+Explain the Scoped[T] protocol in Loup and implement a robust TempDir helper for a packaging tool: the with-block receives the directory path, and the directory and everything in it are removed afterwards, even if the build step throws.
+@@@EXPLANATION
+`Scoped[T]` is the general protocol behind `with`: `scope_enter()` runs at the start and returns the value bound by the `with` (here the directory's path, not the helper object), and `scope_exit(error)` runs on every exit, receiving the exception if there was one; returning `false` lets that exception continue. `TempDir` creates the directory on enter and, on exit, walks it with `io.fs.walk`, removes every file and subdirectory, then the directory itself. The demo runs one successful build and one that throws, and shows nothing is left behind.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, walk, remove, removeDir, isDir);
+from io.path import (join, dirname);
+
+class TempDir implements Scoped[string] {
+    let path: string;
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub func scope_enter(): string {
+        createDir(this.path);
+        return this.path;
+    }
+
+    pub func scope_exit(error: Option[Any]): bool {
+        var dirs: list[string] = [];
+        for (rel in walk(this.path)) {
+            remove(join([this.path, rel]));
+            let d = dirname(rel);
+            if (d != "." and d.length() > 0 and not dirs.contains(d)) {
+                dirs.push(d);
+            }
+        }
+        dirs.sort(func(a: string, b: string) => b.length() - a.length());
+        for (d in dirs) {
+            removeDir(join([this.path, d]));
+        }
+        removeDir(this.path);
+        return false;
+    }
+}
+
+func build(dir: string, fail: bool): void {
+    createDir(join([dir, "bin"]));
+    writeText(join([dir, "bin", "tool"]), "#!/bin/sh\n");
+    writeText(join([dir, "MANIFEST"]), "tool 1.0\n");
+    if (fail) {
+        throw RuntimeError("signing failed");
+    }
+    println(i"built: {$ walk(dir) $}");
+}
+
+with (dir = TempDir("b19_pkg_ok")) {
+    build(dir, false);
+}
+try {
+    with (dir = TempDir("b19_pkg_fail")) {
+        build(dir, true);
+    }
+} catch (RuntimeError as e) {
+    println(i"build failed: {$ e.message $}");
+}
+println(i"leftovers: {$ isDir("b19_pkg_ok") or isDir("b19_pkg_fail") $}");
+@@@END

@@ -1,0 +1,1201 @@
+@@@ROW 8ee01e12-5ce9-5455-8a21-ae95340fa759
+@@@LOUP_TOPIC designing allocation-free Option lookups in firmware
+@@@LIB_NAME calslots
+@@@CHECK run
+@@@INSTRUCTION
+How does `Option` support an imperative, memory-tight firmware design? Show a fixed-size lookup table of up to 8 calibration slots where `find` returns `Option[int]` instead of a sentinel offset.
+@@@EXPLANATION
+The table is compiled in: `slot(i)` returns the `i`-th `(sensor id, offset)` pair, or `None` for an unused one of the 8 slots, and `find` walks the slots with an index loop, returning `Some(offset)` on a match or `None` at the end. Because `None` is its own case, no offset value has to be reserved as a "not calibrated" marker. The table and lookup are a `@mode(portable)` library (§1-2.4.7), the firmware itself; the host harness looks up three sensor ids and prints whether each is calibrated.
+@@@LIB
+@mode(portable)
+
+pub func slot(i: int): Option[(uint8, int)] {
+    return match i {
+        0 => Some((16u8, 0)),
+        1 => Some((17u8, -4)),
+        2 => Some((32u8, 7)),
+        _ => None,
+    };
+}
+
+pub func find(sensorId: uint8): Option[int] {
+    var i = 0;
+    while (i < 8) {
+        match slot(i) {
+            Some((id, offset)) => { if (id == sensorId) { return Some(offset); } },
+            None => {},
+        }
+        i = i + 1;
+    }
+    return None;
+}
+@@@CODE
+@mode(host.scripted)
+
+from calslots import (find);
+
+for (id in [0x10u8, 0x11u8, 0x30u8]) {
+    match find(id) {
+        Some(o) => println(i"sensor {$ id $}: offset {$ o $}"),
+        None => println(i"sensor {$ id $}: not calibrated, using raw values"),
+    }
+}
+@@@END
+@@@ROW 9c0963bc-b2b8-5b00-a7eb-3b1011e0ccf9
+@@@LOUP_TOPIC extensible Result-based retry policies for threaded work
+@@@CHECK run
+@@@INSTRUCTION
+How do `Result` values make an optimized, extensible retry layer possible for a threaded crawler? The crawler should only re-fetch URLs whose failures are retryable, and new failure kinds should plug into the policy.
+@@@EXPLANATION
+Each fetch thread returns `Result[int, FetchError]`, so the coordinator knows exactly which URLs failed and why. A policy function maps each error kind to "retry" or "drop", and only retryable URLs go into the next round of threads, which avoids wasted work. New failure kinds are a variant plus a line in the policy; the compiler flags the policy until it's updated.
+@@@CODE
+@mode(host.scripted)
+
+enum FetchError {
+    Timeout,
+    NotFound,
+    Throttled(seconds: int),
+}
+
+func retryable(e: FetchError): bool {
+    return match e {
+        Timeout => true,
+        NotFound => false,
+        Throttled(_) => true,
+    };
+}
+
+func fetch(url: string, round: int): Result[int, FetchError] {
+    if (url.endsWith("/gone")) {
+        return Err(FetchError.NotFound);
+    }
+    if (url.contains("slow") and round == 1) {
+        return Err(FetchError.Timeout);
+    }
+    if (url.contains("busy") and round == 1) {
+        return Err(FetchError.Throttled(seconds = 2));
+    }
+    return Ok(url.length() * 100);
+}
+
+var pending = ["https://a/", "https://slow/x", "https://b/gone", "https://busy/y"];
+for (round in 1..3) {
+    let hs = pending.map(func(u: string) => Thread.spawnWith(func() => fetch(u, round)));
+    var next: list[string] = [];
+    for (i in 0..pending.length()) {
+        match hs[i].join() {
+            Ok(bytes) => println(i"round {$ round $}: {$ pending[i] $} {$ bytes $} bytes"),
+            Err(e) => {
+                println(i"round {$ round $}: {$ pending[i] $} {$ e $}");
+                if (retryable(e)) {
+                    next.push(pending[i]);
+                }
+            },
+        }
+    }
+    pending = next;
+}
+@@@END
+@@@ROW a0c21ff5-0580-5343-a9f1-fcce4bc733fe
+@@@LOUP_TOPIC reviewing extensible parallel checks that return Result
+@@@CHECK run
+@@@INSTRUCTION
+During review of a release-gating tool, explain how `Result` lets new parallel checks be added without touching the aggregation code, and show the aggregation.
+@@@EXPLANATION
+Every check has the same shape, `fn(): Result[string, string]`, so the aggregator runs any list of checks on threads and partitions their results. A new check is a new list entry; the aggregator's code is unchanged and still sees every failure, because failures come back as values. The reviewer only needs to check that a new check honours the `Result` contract.
+@@@CODE
+@mode(host.scripted)
+
+let checks: list[(string, fn(): Result[string, string])] = [
+    ("unit tests", func(): Result[string, string] { return Ok("412 passed"); }),
+    ("license scan", func(): Result[string, string] { return Err("GPL dependency in vendor/x"); }),
+    ("changelog", func(): Result[string, string] { return Ok("entry found"); }),
+];
+
+let hs = checks.map(func(c: (string, fn(): Result[string, string])) => (c.0, Thread.spawnWith(c.1)));
+var blocked: list[string] = [];
+for ((name, h) in hs) {
+    match h.join() {
+        Ok(msg) => println(i"pass  {$ name $}: {$ msg $}"),
+        Err(e) => {
+            blocked.push(name);
+            println(i"FAIL  {$ name $}: {$ e $}");
+        },
+    }
+}
+println(if (blocked.length() == 0) { "release allowed" } else { i"release blocked by {$ blocked $}" });
+@@@END
+@@@ROW a39cdc84-ddc5-5095-8980-63cfd9cda83d
+@@@LOUP_TOPIC scalable validation pipelines built on Result
+@@@CHECK run
+@@@INSTRUCTION
+How does `Result` help a production ingestion service validate records at scale, so that a few bad records don't stop the stream and the error rate is measurable?
+@@@EXPLANATION
+Validating each record to `Result[Record, string]` turns bad records into values the stream can count and route to a dead-letter list while good records continue. The error rate is derived from the results, and the stream never throws. Because validation is a pure function per record, it scales by splitting the stream across threads, as the program does with two chunks.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct Record {
+    device: string;
+    temp: int;
+}
+
+func validate(line: string): Result[Record, string] {
+    let f = line.split(",");
+    if (f.length() != 2) {
+        return Err(i"malformed: '{$ line $}'");
+    }
+    return match parseInt(f[1]) {
+        Ok(t) => Ok(Record(device = f[0], temp = t)),
+        Err(_) => Err(i"bad temperature in '{$ line $}'"),
+    };
+}
+
+let stream = ["d1,21", "d2,22", "garbage", "d3,x", "d4,19", "d5,20"];
+let hs = [stream[0:3], stream[3:]].map(func(c: list[string]) => Thread.spawnWith(func() => c.map(validate)));
+var good = 0;
+var deadLetter: list[string] = [];
+for (h in hs) {
+    for (r in h.join()) {
+        match r {
+            Ok(_) => {
+                good = good + 1;
+            },
+            Err(e) => deadLetter.push(e),
+        }
+    }
+}
+
+println(
+    i"accepted {$ good $}, rejected {$ deadLetter.length() $} ({$ deadLetter.length() * 100 / stream.length() $}% "
+        + i"error rate)"
+);
+println(deadLetter);
+@@@END
+@@@ROW a5fff5ed-8a50-5e55-a6db-7c62da38a038
+@@@LOUP_TOPIC cheap Option checks replacing exception-based validation in review
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer measured that our phone-number validator spends time unwinding exceptions on bad input. How does returning `Option` instead contribute to performance, and what does the replacement look like?
+@@@EXPLANATION
+Throwing and catching an exception for every invalid input sends each rejection through the exception machinery (§1-18), and the caller needs a `try` around every call; for validation, where invalid input is common, that work and that noise are avoidable. Returning `Option[string]` makes "invalid" an ordinary return value that the caller handles with `match` or `??`. The normalized number comes back in `Some`, so callers also avoid re-parsing. Both versions are shown on the same inputs.
+@@@CODE
+@mode(host.scripted)
+
+func normalizeThrowing(raw: string): string {
+    let digits = raw.chars().filter(func(c: string) => "0123456789".contains(c)).join("");
+    if (digits.length() != 8) {
+        throw ValueError(i"bad number '{$ raw $}'");
+    }
+    return "+47" + digits;
+}
+
+func normalize(raw: string): Option[string] {
+    let digits = raw.chars().filter(func(c: string) => "0123456789".contains(c)).join("");
+    return if (digits.length() == 8) {
+        Some("+47" + digits)
+    } else {
+        None
+    };
+}
+
+let inputs = ["400 00 000", "12-34", "915 55 123"];
+var ok = 0;
+for (r in inputs) {
+    try {
+        normalizeThrowing(r);
+        ok = ok + 1;
+    } catch (ValueError) {}
+}
+
+println(i"exception version accepted {$ ok $} (each rejection threw and was caught)");
+println(inputs.map(func(r: string) => repr(normalize(r))));
+@@@END
+@@@ROW b518fc83-cd24-58d2-b05e-a6ce88e8d751
+@@@LOUP_TOPIC maintainable connection management with Option state
+@@@CHECK run
+@@@INSTRUCTION
+How does `Option` keep connection management maintainable in a high-concurrency server? Each worker holds an optional upstream connection that may not be established yet; show the reconnect logic built around `Option`.
+@@@EXPLANATION
+The worker's upstream is `Option[Upstream]`: `None` before connecting or after a drop, `Some` when usable. Every use goes through one `ensureConnected` method that matches the option, connecting if needed, so there is exactly one place that knows how to (re)connect. Code that sends requests can't forget the not-connected case because it never touches the raw field.
+@@@CODE
+@mode(host.scripted)
+
+struct Upstream {
+    host: string;
+    generation: int;
+}
+
+class Worker {
+    var upstream: Option[Upstream] = None;
+    var generation: int = 0;
+
+    pub modifier func ensureConnected(): Upstream {
+        match this.upstream {
+            Some(u) => {
+                return u;
+            }
+            None => {
+                this.generation = this.generation + 1;
+                let u = Upstream(host = "api-pool:443", generation = this.generation);
+                this.upstream = Some(u);
+                println(i"  connected (generation {$ this.generation $})");
+                return u;
+            }
+        }
+    }
+
+    pub modifier func drop(): void {
+        this.upstream = None;
+    }
+
+    pub modifier func send(path: string): string {
+        let u = this.ensureConnected();
+        return i"{$ path $} via {$ u.host $} gen {$ u.generation $}";
+    }
+}
+
+let w = Worker();
+safe {
+    println(w.send("/a"));
+    println(w.send("/b"));
+    w.drop();
+    println(w.send("/c"));
+}
+@@@END
+@@@ROW c074d82e-d0d5-5a5e-88ed-8514889fad30
+@@@LOUP_TOPIC robust async fallbacks with Result and Option combined
+@@@CHECK run
+@@@INSTRUCTION
+How do `Option` and `Result` together make an async price service robust and fast? Prefer a fresh cache entry, fall back to the live API, and fall back to a stale cache entry if the API fails.
+@@@EXPLANATION
+The cache lookup returns `Option[(int, int)]` (price and age) and the API call returns `Result[int, string]`; the async function combines them in an explicit order: fresh cache hit, then live API, then stale cache, then an error. Each fallback is a `match`, so every path is visible and tested, and the fast path (fresh cache) returns without awaiting the API at all.
+@@@CODE
+@mode(host.scripted)
+
+let cache = {"tea": (450, 30), "mug": (1200, 7200)};
+
+async func api(sku: string, apiUp: bool): Task[Result[int, string]] {
+    if (not apiUp) {
+        return Err("pricing API unavailable");
+    }
+    return Ok(sku.length() * 150);
+}
+
+async func price(sku: string, apiUp: bool): Task[Result[(int, string), string]] {
+    let cached = cache.get(sku);
+    match cached {
+        Some((p, age)) => {
+            if (age < 300) {
+                return Ok((p, "fresh cache"));
+            }
+        },
+        None => {},
+    }
+    match await api(sku, apiUp) {
+        Ok(p) => {
+            return Ok((p, "live"));
+        }
+        Err(e) => {
+            return match cached {
+                Some((p, _)) => Ok((p, "stale cache")),
+                None => Err(e),
+            };
+        }
+    }
+}
+
+for ((sku, up) in [("tea", false), ("mug", true), ("mug", false), ("hat", false)]) {
+    println(i"{$ sku $} (api up: {$ up $}): {$ repr(await price(sku, up)) $}");
+}
+@@@END
+@@@ROW cbb81e88-d43b-5699-ae9b-d9d033d2e8b7
+@@@LOUP_TOPIC safe orchestration with Result-returning steps and rollback
+@@@CHECK run
+@@@INSTRUCTION
+How does `Result` contribute to safe orchestration of a production database failover: promote replica, repoint DNS, verify writes, with automatic rollback if any step fails?
+@@@EXPLANATION
+Each step returns `Result[string, string]`; the orchestrator runs them in order and keeps a list of completed steps. On the first `Err` it runs the rollback for each completed step in reverse, so the system never stays half-failed-over. Because errors are values, rollback is ordinary code, and the final `Result` tells the operator exactly which step failed.
+@@@CODE
+@mode(host.scripted)
+
+func runFailover(verifyOk: bool): Result[string, string] {
+    let steps: list[(string, fn(): Result[string, string], string)] = [
+        ("promote replica", func(): Result[string, string] { return Ok("db-2 is primary"); }, "demote db-2"),
+        ("repoint DNS", func(): Result[string, string] { return Ok("db.internal -> db-2"); }, "repoint DNS to db-1"),
+        ("verify writes", func(): Result[string, string] { return if (verifyOk) {
+            Ok("test write ok")
+        } else {
+            Err("write timed out")
+        }; }, "nothing to undo"),
+    ];
+    var done: list[string] = [];
+    for ((name, step, undo) in steps) {
+        match step() {
+            Ok(msg) => {
+                println(i"  {$ name $}: {$ msg $}");
+                done.push(undo);
+            },
+            Err(e) => {
+                var i = done.length() - 1;
+                while (i >= 0) {
+                    println(i"  rollback: {$ done[i] $}");
+                    i = i - 1;
+                }
+                return Err(i"{$ name $} failed: {$ e $}");
+            },
+        }
+    }
+    return Ok("failover complete");
+}
+
+println(repr(runFailover(true)));
+println(repr(runFailover(false)));
+@@@END
+@@@ROW cdbfd23a-0231-5e28-a48c-3b0749c505d4
+@@@LOUP_TOPIC Result-returning decoders without exception overhead in systems code
+@@@CHECK run
+@@@INSTRUCTION
+How does `Result` keep a systems-level message decoder's success path straight-line code while still reporting malformed input precisely? Show a TLV decoder for a routing protocol.
+@@@EXPLANATION
+On success the decoder returns `Ok(value)`; malformed input is reported as `Err` with the offset and reason, and the failure is visible in the signature, so callers need no `try`. The decoder chains field reads with `?`, which returns the first `Err` immediately (§1-5.7), so the success path reads as straight-line code.
+@@@CODE
+@mode(host.scripted)
+
+struct Route {
+    prefixLen: int;
+    metric: int;
+}
+
+func readByte(b: list[int], at: int): Result[int, string] {
+    return if (at < b.length()) {
+        Ok(b[at])
+    } else {
+        Err(i"truncated at offset {$ at $}")
+    };
+}
+
+func decodeRoute(b: list[int]): Result[Route, string] {
+    let t = readByte(b, 0)?;
+    if (t != 0x52) {
+        return Err(i"unexpected type byte {$ t $}");
+    }
+    let len = readByte(b, 1)?;
+    let metric = readByte(b, 2)?;
+    if (len > 32) {
+        return Err(i"prefix length {$ len $} > 32");
+    }
+    return Ok(Route(prefixLen = len, metric = metric));
+}
+
+println(repr(decodeRoute([0x52, 24, 10])));
+println(repr(decodeRoute([0x52, 40, 10])));
+println(repr(decodeRoute([0x52, 24])));
+@@@END
+@@@ROW 072430dd-63dd-515f-ba3e-c1cafd9ca784
+@@@LOUP_TOPIC implementing Result-returning workers for low-level parallel checks
+@@@LIB_NAME blockcrc
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement low-level parallel checksum verification of firmware blocks so each worker reports `Ok(block)` or `Err((block, expected, actual))`, and the main thread prints a verification table?
+@@@EXPLANATION
+`crc8Step` folds one byte into the checksum and `verify` returns `Result[int, (int, int, int)]`: the block number on success, or a tuple with the block number and both checksums on failure, so the error carries everything the report needs. These are the bootloader's routines, kept in a `@mode(portable)` library (§1-2.4.7). The host harness starts one worker thread per block, each folding its bytes and calling `verify`, and the main thread joins them in order and prints the table.
+@@@LIB
+@mode(portable)
+
+pub func crc8Step(c: int, b: int): int {
+    return (c * 7 + b) % 256;
+}
+
+pub func verify(block: int, expected: int, actual: int): Result[int, (int, int, int)] {
+    return if (actual == expected) {
+        Ok(block)
+    } else {
+        Err((block, expected, actual))
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from blockcrc import (crc8Step, verify);
+
+let image = [([1, 2, 3], 66), ([9, 9, 9], 0), ([255], 255)];
+var hs: list[ThreadHandle[Result[int, (int, int, int)]]] = [];
+for (i in 0..image.length()) {
+    let (data, expected) = image[i];
+    let block = i;
+    hs.push(Thread.spawnWith(func() => verify(block, expected, data.reduce(0, crc8Step))));
+}
+for (h in hs) {
+    match h.join() {
+        Ok(b) => println(i"block {$ b $}: ok"),
+        Err((b, e, a)) => println(i"block {$ b $}: MISMATCH expected {$ e $} got {$ a $}"),
+    }
+}
+@@@END
+@@@ROW 1896318b-28fd-5abe-ade9-3e3e3d361e2b
+@@@LOUP_TOPIC validating packed sensor frames into Option without copies
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate packed 4-byte sensor frames on a memory-tight board, returning `Option[(uint8, int16)]` (sensor id and value) for valid frames and `None` for corrupt ones, without building intermediate lists?
+@@@EXPLANATION
+Validate in place: read the bytes by index, check the frame marker and the parity byte, and only then assemble the id and the signed value with shifts and checked narrowing. Returning `Option` makes a corrupt frame a normal outcome, and no intermediate list is created per frame. The caller counts valid and dropped frames.
+@@@CODE
+@mode(host.scripted)
+
+func decode(f: list[int]): Option[(uint8, int16)] {
+    if (f.length() != 4 or f[0] >> 4 != 0xA) {
+        return None;
+    }
+    if ((f[0] ^ f[1] ^ f[2]) != f[3]) {
+        return None;
+    }
+    let raw = (f[1] << 8) | f[2];
+    let signed = if (raw >= 32768) {
+        raw - 65536
+    } else {
+        raw
+    };
+    return Some(((f[0] & 0x0F) as uint8, signed as int16));
+}
+
+let frames = [[0xA3, 0x00, 0xD7, 0x74], [0xA3, 0x00, 0xD7, 0x00], [0xB1, 0, 0, 0xB1], [0xA1, 0xFF, 0x38, 0x66]];
+var dropped = 0;
+for (f in frames) {
+    match decode(f) {
+        Some((id, v)) => println(i"sensor {$ id $}: {$ v $}"),
+        None => {
+            dropped = dropped + 1;
+        },
+    }
+}
+
+println(i"{$ dropped $} corrupt frame(s) dropped");
+@@@END
+@@@ROW 30b83bac-ae5f-53df-99b8-df251956ecc6
+@@@LOUP_TOPIC concise Result handling in request handlers
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle a `Result` concisely in a web handler when you just need "the value or a 400 with the message"?
+@@@EXPLANATION
+Match once at the handler boundary; inside helpers use `?`. One `match` turns `Ok` into a 200 and `Err` into a 400 with the message.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func parseLimit(q: string): Result[int, string] {
+    let bad = i"limit must be 1..100, got '{$ q $}'";
+    return match parseInt(q) {
+        Ok(n) => if (n >= 1 and n <= 100) { Ok(n) } else { Err(bad) },
+        Err(_) => Err(bad),
+    };
+}
+
+for (q in ["25", "500", "abc"]) {
+    println(match parseLimit(q) { Ok(n) => i"200 showing {$ n $} items", Err(e) => i"400 {$ e $}", });
+}
+@@@END
+@@@ROW 3a60cd01-e9f2-569e-b31c-421dcf80489d
+@@@LOUP_TOPIC safe validation of production inputs with accumulated errors
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate a production webhook payload safely, returning either a fully valid typed event or every problem found, so partially valid events are never processed?
+@@@EXPLANATION
+Validate all fields, collect problems in a list, and only construct the typed `WebhookEvent` when the list is empty; the function returns `Result[WebhookEvent, list[string]]`. Because the struct is built only after all checks pass, downstream code can trust every field, and the sender gets all problems at once.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct WebhookEvent {
+    kind: string;
+    orderId: int;
+    amount: int;
+}
+
+func validate(p: dict[string, string]): Result[WebhookEvent, list[string]] {
+    var problems: list[string] = [];
+    let kind = p.get("type") ?? "";
+    if (not ["order.paid", "order.refunded"].contains(kind)) {
+        problems.push(i"unknown type '{$ kind $}'");
+    }
+    let orderId = match parseInt(p.get("order_id") ?? "") {
+        Ok(n) => n,
+        Err(_) => {
+            problems.push("order_id must be numeric");
+            0
+        },
+    };
+    let amount = match parseInt(p.get("amount") ?? "") {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    if (amount <= 0) {
+        problems.push("amount must be a positive integer");
+    }
+    if (problems.length() > 0) {
+        return Err(problems);
+    }
+    return Ok(WebhookEvent(kind = kind, orderId = orderId, amount = amount));
+}
+
+println(repr(validate({"type": "order.paid", "order_id": "4471", "amount": "1999"})));
+println(repr(validate({"type": "order.lost", "order_id": "x", "amount": "-5"})));
+@@@END
+@@@ROW 3d0f02ef-9534-5e68-a6bc-f2d56a1be656
+@@@LOUP_TOPIC debugging Option results from worker threads step by step
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug, step by step, why some worker threads in a search tool return `None`? Our parallel symbol search finds nothing for names that clearly exist.
+@@@EXPLANATION
+Make each worker return its `Option` result together with the inputs that produced it, and print them with `repr` after joining, so `None` cases can be inspected one by one. Here the trace shows the bug: the search compares names case-sensitively, so `Parse` isn't found as `parse`. Fixing the comparison and re-running the same trace confirms the fix.
+@@@CODE
+@mode(host.scripted)
+
+let symbols = [["parse", "lex"], ["emit", "optimize"]];
+
+func searchBuggy(shard: list[string], name: string): Option[int] {
+    let i = shard.indexOf(name);
+    return if (i >= 0) {
+        Some(i)
+    } else {
+        None
+    };
+}
+
+func searchFixed(shard: list[string], name: string): Option[int] {
+    let lowered = shard.map(func(s: string) => s.toLowerCase());
+    let i = lowered.indexOf(name.toLowerCase());
+    return if (i >= 0) {
+        Some(i)
+    } else {
+        None
+    };
+}
+
+for (name in ["Parse", "emit"]) {
+    var steps: list[(int, Option[int], Option[int])] = [];
+    for (s in 0..symbols.length()) {
+        let shard = symbols[s];
+        let hb = Thread.spawnWith(func() => searchBuggy(shard, name));
+        let hf = Thread.spawnWith(func() => searchFixed(shard, name));
+        steps.push((s, hb.join(), hf.join()));
+    }
+    for ((s, b, f) in steps) {
+        println(i"{$ name $} shard {$ s $}: buggy {$ repr(b) $}, fixed {$ repr(f) $}");
+    }
+}
+@@@END
+@@@ROW 50e2576b-ba31-5e3f-9045-1279f6d0ab25
+@@@LOUP_TOPIC managing optional resources with Option in systems code
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage optional resources in a maintainable way in systems code? Our log rotator may or may not have an open compressor process; show the rotation logic with `Option` instead of a nullable-style flag plus field.
+@@@EXPLANATION
+Keep the optional resource as `Option[Compressor]` instead of a `hasCompressor` bool next to a possibly-stale field. Rotation code matches the option: compress through it when present, otherwise rotate uncompressed. There is no way for the flag and the field to disagree, which is the maintainability win.
+@@@CODE
+@mode(host.scripted)
+
+struct Compressor {
+    pid: int;
+    level: int;
+}
+
+class Rotator {
+    var compressor: Option[Compressor] = None;
+    var generation: int = 0;
+
+    pub modifier func enableCompression(level: int): void {
+        this.compressor = Some(Compressor(pid = 4000 + level, level = level));
+    }
+
+    pub modifier func disableCompression(): void {
+        this.compressor = None;
+    }
+
+    pub modifier func rotate(log: string): string {
+        this.generation = this.generation + 1;
+        return match this.compressor {
+            Some(c) => i"{$ log $}.{$ this.generation $}.gz (pid {$ c.pid $}, level {$ c.level $})",
+            None => i"{$ log $}.{$ this.generation $}",
+        };
+    }
+}
+
+let r = Rotator();
+safe {
+    println(r.rotate("app.log"));
+    r.enableCompression(6);
+    println(r.rotate("app.log"));
+    r.disableCompression();
+    println(r.rotate("app.log"));
+}
+@@@END
+@@@ROW 5df88387-d8ee-56ad-b073-396bb7c79727
+@@@LOUP_TOPIC wrapping shared embedded state in Mutex with Option-returning reads
+@@@LIB_NAME latestval
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap a value shared between a sensor thread and the main loop on an embedded gateway, so the main loop gets `Option[int]` ("no sample yet") instead of a meaningless initial zero?
+@@@EXPLANATION
+The rule "no sample yet means `None`" is the gateway's logic, so it is `latestReading(count, value)` in a `@mode(portable)` library (§1-2.4.7): given the sample count and the stored value it returns `None` until the first sample has arrived. The sharing is threading, which belongs to the host side of this example: the harness holds the count and the value in two `Mutex[int]` cells, a sensor thread updates them under their locks, and the main loop reads both and asks the library for an `Option`. A real first sample of 0 therefore reads as `Some(0)`, not as "no data".
+@@@LIB
+@mode(portable)
+
+pub func latestReading(count: int, value: int): Option[int] {
+    return if (count == 0) {
+        None
+    } else {
+        Some(value)
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from latestval import (latestReading);
+
+let samples: Mutex[int] = Mutex.new(0);
+let latest: Mutex[int] = Mutex.new(0);
+
+func read(): Option[int] {
+    let n = samples.withLock(func(g: MutexGuard[int]) => g.get());
+    let v = latest.withLock(func(g: MutexGuard[int]) => g.get());
+    return latestReading(n, v);
+}
+
+println(i"before sampling: {$ repr(read()) $}");
+let sensor = Thread.spawn(func() {
+    for (v in [0, 17, 19]) {
+        latest.withLock(func(g: MutexGuard[int]) { g.set(v); });
+        samples.withLock(func(g: MutexGuard[int]) { g.set(g.get() + 1); });
+    }
+});
+sensor.join();
+println(i"after sampling: {$ repr(read()) $}");
+@@@END
+@@@ROW 7215e4b3-faaa-5f75-ac6d-ae300170c182
+@@@LOUP_TOPIC implementing a review-friendly Result parser imperatively
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement a semantic-version parser imperatively so a reviewer can follow each failure path? It should return `Result[(int, int, int), string]` and report exactly which component is wrong.
+@@@EXPLANATION
+Split on dots, check the count, then loop over the components with an index, validating each and returning `Err` with the component's name and value the moment one fails. Every early return is a visible line, which is what makes the parser easy to review, and the success value is a typed tuple.
+@@@CODE
+@mode(host.scripted)
+
+func parseSemver(s: string): Result[(int, int, int), string] {
+    let parts = s.split(".");
+    if (parts.length() != 3) {
+        return Err(i"expected 3 components in '{$ s $}', got {$ parts.length() $}");
+    }
+    let names = ["major", "minor", "patch"];
+    var nums: list[int] = [];
+    var i = 0;
+    while (i < 3) {
+        let p = parts[i];
+        if (p.length() == 0) {
+            return Err(i"{$ names[i] $} is empty");
+        }
+        for (c in p.chars()) {
+            if (not "0123456789".contains(c)) {
+                return Err(i"{$ names[i] $} '{$ p $}' is not a number");
+            }
+        }
+        nums.push(p.toInt());
+        i = i + 1;
+    }
+    return Ok((nums[0], nums[1], nums[2]));
+}
+
+for (v in ["1.31.0", "1.x.0", "2.0", "3..1"]) {
+    println(i"{$ v $}: {$ repr(parseSemver(v)) $}");
+}
+@@@END
+@@@ROW 79eeb58b-ad06-5995-86ed-98e8aee856ad
+@@@LOUP_TOPIC orchestrating review automation with Option-based skips
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a code-review bot's steps maintainably when some steps don't apply to every pull request (no frontend changes means no screenshot diff)? Use `Option` to express "skipped".
+@@@EXPLANATION
+Each step returns `Option[string]`: `Some(comment)` when it ran and has something to say, `None` when it doesn't apply. The orchestrator runs the declared steps and only posts `Some` comments, so steps don't need special "skip" flags and adding a step is one list entry. The final review is the joined comments.
+@@@CODE
+@mode(host.scripted)
+
+struct PullRequest {
+    files: list[string];
+    testsAdded: bool;
+}
+
+let steps: list[(string, fn(PullRequest): Option[string])] = [
+    ("screenshots", func(pr: PullRequest) => if (pr.files.filter(func(f: string) => f.endsWith(".css")).length() > 0) {
+        Some("visual diff attached")
+    } else {
+        None
+    }),
+    ("tests", func(pr: PullRequest) => if (pr.testsAdded) { None } else { Some("please add tests") }),
+    ("migrations", func(pr: PullRequest) => if (
+        pr.files.filter(func(f: string) => f.startsWith("migrations/")).length() > 0
+    ) {
+        Some("DBA review required")
+    } else {
+        None
+    }),
+];
+
+for (pr in [
+    PullRequest(files = ["app.css", "app.lpscr"], testsAdded = true),
+    PullRequest(files = ["migrations/007.sql"], testsAdded = false),
+]) {
+    var comments: list[string] = [];
+    for ((name, step) in steps) {
+        match step(pr) { Some(c) => comments.push(i"[{$ name $}] {$ c $}"), None => {}, }
+    }
+    println(if (comments.length() == 0) { "LGTM" } else { comments.join(" | ") });
+}
+@@@END
+@@@ROW 9b641eb4-66b8-5bfb-a220-7108e7312816
+@@@LOUP_TOPIC declarative parallel lookups producing Option results in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+How do you declaratively parallelize a CLI that looks up package versions in several registries and prints the first registry that has each package?
+@@@EXPLANATION
+The registries are declared as a list of `(name, fn(string): Option[string])`; for each package the CLI starts one thread per registry and picks the first `Some` in registry order. The declaration is the only place registries appear, so adding one is a list edit. `Option` expresses "this registry doesn't have it" without errors or sentinels.
+@@@CODE
+@mode(host.scripted)
+
+let registries: list[(string, fn(string): Option[string])] = [
+    ("internal", func(p: string) => if (p.startsWith("acme-")) { Some("2.1.0") } else { None }),
+    ("public", func(p: string) => if (p != "ghost") { Some("1.0.4") } else { None }),
+];
+
+for (pkg in ["acme-auth", "left-pad", "ghost"]) {
+    let hs = registries.map(func(r: (string, fn(string): Option[string])) => (
+        r.0,
+        Thread.spawnWith(func() => r.1(pkg))
+    ));
+    var answer: Option[string] = None;
+    for ((name, h) in hs) {
+        let v = h.join();
+        if (answer.is_none()) {
+            answer = v.map(func(version: string) => i"{$ version $} from {$ name $}");
+        }
+    }
+    println(i"{$ pkg $}: {$ answer ?? "not found anywhere" $}");
+}
+@@@END
+@@@ROW a4071077-4104-5ba5-9ae7-c819af6bbb8b
+@@@LOUP_TOPIC wrapping thread joins in Result for systems tools
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap worker threads in a systems backup tool so that every join yields a `Result`, even when the worker throws, making the tool thread-safe and crash-proof?
+@@@EXPLANATION
+A small wrapper starts the thread with a closure that runs the work inside `try` and returns `Result[T, string]`, so `join()` always produces a value and no exception can escape a worker. The main thread then handles all outcomes uniformly. Captured inputs are values (paths), so workers share nothing.
+@@@CODE
+@mode(host.scripted)
+
+func spawnSafe(work: fn(): int): ThreadHandle[Result[int, string]] {
+    return Thread.spawnWith(func(): Result[int, string] {
+        try {
+            return Ok(work());
+        } catch (Exception as e) {
+            return Err(e.message);
+        }
+    });
+}
+
+func backup(path: string): int {
+    if (path.startsWith("/proc")) {
+        throw ValueError(i"refusing to back up {$ path $}");
+    }
+    return path.length() * 1024;
+}
+
+let paths = ["/etc", "/proc/self", "/home/ana"];
+let hs = paths.map(func(p: string) => spawnSafe(func() => backup(p)));
+for (i in 0..paths.length()) {
+    println(i"{$ paths[i] $}: {$ repr(hs[i].join()) $}");
+}
+@@@END
+@@@ROW 327cca47-6afc-5d39-8dc2-7725245aa84d
+@@@LOUP_TOPIC pitfalls: Option and Result method names and printing
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when a CLI author first uses `Option` and `Result` in Loup: calling `unwrap()` on a lookup that can miss, printing an `Err` directly, and using `?` on an `Option`? Show each pitfall (in comments) and the working version.
+@@@EXPLANATION
+Pitfall 1: `unwrap()` on a lookup that can miss turns a normal absence into an `UnwrapError` at run time; supply the default with `unwrap_or(22)` or `?? 22`, or `match` when the miss needs its own handling. Pitfall 2: `println(r)` of an `Err` value raises a `RenderError`, and `println` of `Some(0)` prints just `0`; use `repr(...)` when debugging and `match` for user output. Pitfall 3: `?` works only inside a function returning `Result` (§1-5.7); in a function returning `Option` it is `E_PROPAGATE_WRONG_RETURN`, so use `??`, `match` or `and_then` for options. The working forms are below.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let ports = {"http": 80, "https": 443};
+
+# PITFALL 1: ports.get("ssh").unwrap()   -> UnwrapError: "ssh" is not in the table
+println(ports.get("ssh").unwrap_or(22));
+println(ports.get("ssh") ?? 22);
+
+func parsePort(s: string): Result[int, string] {
+    return parseInt(s).map_err(func(e: string) => i"bad port '{$ s $}'");
+}
+
+# PITFALL 2: println(parsePort("x"))   -> RenderError for an Err value
+println(repr(parsePort("x")));
+match parsePort("8080") {
+    Ok(p) => println(i"port {$ p $}"),
+    Err(e) => println(e),
+}
+
+# PITFALL 3: func lookup(): Option[int] { let p = ports.get("http")?; ... }  -> E_PROPAGATE_WRONG_RETURN
+func doubled(name: string): Option[int] {
+    return ports.get(name).and_then(func(p: int) => Some(p * 2));
+}
+println(repr(doubled("https")));
+println(repr(doubled("ftp")));
+@@@END
+@@@ROW 3d9cbd0e-63ab-59b4-95a5-09e7821a1d10
+@@@LOUP_TOPIC pitfalls of Option handling in memory-conscious async designs
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls should I avoid when designing memory-conscious async code with `Option`, such as accumulating `list[Option[T]]` everywhere, unwrapping too early, and leaving `None` ambiguous?
+@@@EXPLANATION
+Pitfall 1: keeping `list[Option[T]]` around when only the present values matter; it holds a slot per miss for no reason. Filter to `list[T]` as soon as misses are counted. Pitfall 2: calling `unwrap()` early "because it's always there", which turns an unexpected `None` into a thrown `UnwrapError` inside async code; use `??` or `match`. Pitfall 3: using `None` for two different meanings (not fetched yet versus confirmed absent); use `Result[Option[T], E]` or an enum when the meanings differ. The fixed versions are shown below.
+@@@CODE
+@mode(host.scripted)
+
+async func fetchAvatar(user: string): Task[Option[string]] {
+    return if (user.length() > 3) { Some(i"https://cdn/{$ user $}.png") } else { None };
+}
+
+let users = ["anabel", "bo", "cyrus", "di"];
+var urls: list[string] = [];
+var misses = 0;
+for (u in users) {
+    match await fetchAvatar(u) {
+        Some(url) => urls.push(url),
+        None => { misses = misses + 1; },
+    }
+}
+# FIX 1: keep only present values plus a count, not a list of Options.
+println(i"{$ urls.length() $} avatars, {$ misses $} missing");
+
+# PITFALL 2: (await fetchAvatar("bo")).unwrap() -> UnwrapError at run time
+let fallback = (await fetchAvatar("bo")) ?? "https://cdn/default.png";
+println(fallback);
+@@@END
+@@@ROW c27a213b-9213-5c0c-b742-ef293fbd728a
+@@@LOUP_TOPIC pitfalls of Result in production code paths
+@@@CHECK run
+@@@INSTRUCTION
+Our production order service mixes exceptions and `Result` and keeps leaking errors. What are the common pitfalls (ignoring a returned `Result`, `unwrap()` on paths that can fail, losing the error cause when converting) and how do we avoid them?
+@@@EXPLANATION
+Pitfall 1: calling a `Result`-returning function and ignoring the value means the failure is silently dropped; always bind and handle it (or propagate with `?`). Pitfall 2: `unwrap()` on a fallible path converts an expected failure into an `UnwrapError` exception far from its cause; use `match`, `unwrap_or`, or `?`. Pitfall 3: mapping errors to a generic message (`map_err(func(e) => "failed")`) loses the cause; keep the original text in the new error. The program shows each mistake (caught or commented) next to the fix.
+@@@CODE
+@mode(host.scripted)
+
+func reserveStock(sku: string): Result[int, string] {
+    return if (sku == "sold-out") { Err("sku sold-out has 0 units") } else { Ok(5) };
+}
+
+# PITFALL 1: reserveStock("sold-out");   -- the Err is silently dropped
+match reserveStock("sold-out") {
+    Ok(n) => println(i"reserved, {$ n $} left"),
+    Err(e) => println(i"FIX 1 handled: {$ e $}"),
+}
+
+# PITFALL 2: unwrap on a failing path
+try {
+    let n = reserveStock("sold-out").unwrap();
+    println(n);
+} catch (UnwrapError) {
+    println("pitfall 2: UnwrapError thrown far from the cause");
+}
+
+# PITFALL 3 vs FIX 3: keep the cause when converting errors
+let vague = reserveStock("sold-out").map_err(func(e: string) => "order failed");
+let precise = reserveStock("sold-out").map_err(func(e: string) => i"order failed: {$ e $}");
+println(repr(vague));
+println(repr(precise));
+@@@END
+@@@ROW cd24e8c5-44bb-5413-b187-183d8ee42748
+@@@LOUP_TOPIC pitfalls when serializing Option and Result values
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls come up when serializing `Option` and `Result` values in a systems tool's state file, such as writing `Some(...)` text, losing the difference between `None` and an empty string, or not round-tripping errors?
+@@@EXPLANATION
+Pitfall 1: relying on the debug rendering (`repr` output like `Some("x")`) as a file format; it is for humans, not a stable format. Write an explicit encoding. Pitfall 2: encoding `None` as an empty string, which collides with `Some("")`; use a distinct marker (here a leading `-` for absent, `+` for present). Pitfall 3: writing only the success side of a `Result`; failed entries vanish from the file. The encoder below handles all three, and the decoder round-trips exactly.
+@@@CODE
+@mode(host.scripted)
+
+func encodeOpt(o: Option[string]): string {
+    return match o { Some(v) => "+" + v, None => "-", };
+}
+
+func decodeOpt(s: string): Option[string] {
+    return if (s.startsWith("+")) { Some(s[1:]) } else { None };
+}
+
+func encodeRes(r: Result[int, string]): string {
+    return match r { Ok(v) => i"ok:{$ v $}", Err(e) => i"err:{$ e $}", };
+}
+
+func decodeRes(s: string): Result[int, string] {
+    return if (s.startsWith("ok:")) { Ok(s[3:].toInt()) } else { Err(s[4:]) };
+}
+
+let opts: list[Option[string]] = [Some("eth0"), Some(""), None];
+let encodedOpts = opts.map(encodeOpt);
+println(encodedOpts);
+println(i"round trip: {$ repr(encodedOpts.map(decodeOpt)) $}");
+
+let results: list[Result[int, string]] = [Ok(200), Err("timeout")];
+let encodedRes = results.map(encodeRes);
+println(encodedRes);
+println(i"round trip: {$ repr(encodedRes.map(decodeRes)) $}");
+@@@END
+@@@ROW cee1f672-8bac-5f73-bc03-7657c141bfde
+@@@LOUP_TOPIC pitfalls when wrapping exceptions into Result in a library
+@@@CHECK run
+@@@INSTRUCTION
+In a performance-sensitive library, we wrap throwing helpers into `Result`. What are the pitfalls: catching too broadly, wrapping hot paths that never fail, and converting `From` errors more than once per class?
+@@@EXPLANATION
+Pitfall 1: `catch (Exception as e)` around everything also hides programming bugs; catch the specific exception the helper documents (here `ValueError`) and let others propagate. Pitfall 2: wrapping a hot-path function that cannot fail adds a `try` and a `Result` for nothing; keep it returning the plain value. Pitfall 3: piling several `From[E]` conversions onto one error class hides where an error came from; keep one `From` for the main source error and convert others explicitly with `map_err`. The program shows the narrowed catch and both conversion styles.
+@@@CODE
+@mode(host.scripted)
+
+struct ParseErr {
+    input: string;
+}
+
+class LibError implements From[ParseErr] {
+    pub let message: string;
+
+    new(message: string) {
+        this.message = message;
+    }
+
+    pub static func from(e: ParseErr): LibError {
+        return LibError(i"cannot parse '{$ e.input $}'");
+    }
+}
+
+func legacyParse(s: string): int {
+    if (s.length() == 0) {
+        throw ValueError("empty input");
+    }
+    return s.length();
+}
+
+## FIX 1: catch only what the helper documents.
+func wrapped(s: string): Result[int, string] {
+    try {
+        return Ok(legacyParse(s));
+    } catch (ValueError as e) {
+        return Err(e.message);
+    }
+}
+
+## FIX 2: a function that cannot fail stays plain.
+func doubled(n: int): int {
+    return n * 2;
+}
+
+func parse(s: string): Result[int, ParseErr] {
+    return if (s.contains("!")) {
+        Err(ParseErr(input = s))
+    } else {
+        Ok(s.length())
+    };
+}
+
+## FIX 3: From for one source error, map_err for another.
+func load(s: string): Result[int, LibError] {
+    let a = parse(s)?;
+    let b = wrapped(s).map_err(func(e: string) => LibError(e))?;
+    return Ok(doubled(a + b));
+}
+
+println(repr(wrapped("")));
+for (s in ["abc", "a!c", ""]) {
+    match load(s) {
+        Ok(v) => println(i"'{$ s $}' -> {$ v $}"),
+        Err(e) => println(i"'{$ s $}' -> {$ e.message $}"),
+    }
+}
+@@@END
+@@@ROW 4258a4ea-63cc-525c-802a-f48d845146d1
+@@@LOUP_TOPIC Option and Result removing null dereferences from async orchestration
+@@@CHECK run
+@@@INSTRUCTION
+Describe how `Option` and `Result` relate to memory safety in async orchestration code. Our older service crashed with null dereferences when an awaited lookup returned nothing; show the Loup equivalent of that flow.
+@@@EXPLANATION
+Loup has no null, so an awaited lookup that may find nothing returns `Option[T]`, and one that may fail returns `Result[T, E]`; neither can be used as a `T` until the other case is handled: the payload is reached through `match`, `??` or `?`. That removes the null-dereference crash entirely: the orchestration code must decide what happens on `None` or `Err` before touching fields.
+@@@CODE
+@mode(host.scripted)
+
+struct User {
+    id: int;
+    email: string;
+}
+
+async func findUser(id: int): Task[Option[User]] {
+    return if (id == 1) {
+        Some(User(id = 1, email = "ana@example.org"))
+    } else {
+        None
+    };
+}
+
+async func sendMail(to: string): Task[Result[string, string]] {
+    return if (to.endsWith(".org")) {
+        Ok(i"queued for {$ to $}")
+    } else {
+        Err("domain blocked")
+    };
+}
+
+async func notify(id: int): Task[string] {
+    match await findUser(id) {
+        None => {
+            return i"user {$ id $} not found, nothing sent";
+        }
+        Some(u) => {
+            return match await sendMail(u.email) {
+                Ok(msg) => msg,
+                Err(e) => i"mail to {$ u.email $} failed: {$ e $}",
+            };
+        }
+    }
+}
+
+println(await notify(1));
+println(await notify(2));
+@@@END
+@@@ROW 47755265-6578-5cfb-a785-066dd053715f
+@@@LOUP_TOPIC bounds-checked deserialization returning Result
+@@@CHECK run
+@@@INSTRUCTION
+During review of a low-level deserializer, explain how returning `Result` relates to memory safety compared with C code that reads a length field and trusts it.
+@@@EXPLANATION
+The C bug is reading `len` bytes after trusting a length field, which can read past the buffer. In Loup every list index is bounds-checked, so an over-read throws `IndexError` rather than reading foreign memory; the deserializer goes further and checks the declared length against the buffer, returning `Err` with both numbers. The caller gets either a complete record or an explanation, never a partially read one.
+@@@CODE
+@mode(host.scripted)
+
+func readString(buf: list[int], at: int): Result[(string, int), string] {
+    if (at >= buf.length()) {
+        return Err(i"no length byte at {$ at $}");
+    }
+    let len = buf[at];
+    if (at + 1 + len > buf.length()) {
+        return Err(i"length {$ len $} at offset {$ at $} exceeds remaining {$ buf.length() - at - 1 $} bytes");
+    }
+    var s = "";
+    for (i in at + 1..at + 1 + len) {
+        let ch = match char.of(buf[i]) {
+            Some(c) => str(c),
+            None => "?",
+        };
+        s = s + ch;
+    }
+    return Ok((s, at + 1 + len));
+}
+
+println(repr(readString([3, 76, 111, 117], 0)));
+println(repr(readString([200, 76, 111], 0)));
+try {
+    let trusted = [200, 76, 111];
+    println(trusted[150]);
+} catch (IndexError) {
+    println("trusting the length: out-of-range read stopped by the bounds check");
+}
+@@@END
+@@@ROW 4c353d4d-34b1-5aa7-a9fe-7375c9545402
+@@@LOUP_TOPIC robust serialization with Option fields under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-limited tracker device, describe how `Option` relates to memory safety when serializing GPS fixes that may lack altitude, and show a robust encoder that never writes garbage for missing fields.
+@@@EXPLANATION
+With `altitude: Option[int]`, there is no uninitialized or placeholder altitude to accidentally serialize: the encoder must `match` and writes an explicit marker for `None`. There is no separate validity flag to keep in sync and no way to read a field that was never set, which is the memory-safety angle: values always exist in full or are explicitly absent.
+@@@CODE
+@mode(host.scripted)
+
+struct Fix {
+    lat: int;
+    lon: int;
+    altitude: Option[int];
+}
+
+func encode(f: Fix): string {
+    let alt = match f.altitude {
+        Some(a) => str(a),
+        None => "na",
+    };
+    return i"{$ f.lat $},{$ f.lon $},{$ alt $}";
+}
+
+let track = [Fix(lat = 599139, lon = 107522, altitude = Some(23)), Fix(lat = 599141, lon = 107530, altitude = None)];
+for (f in track) {
+    println(encode(f));
+}
+@@@END
+@@@ROW 55578f14-6160-5bf6-be98-7f86417e3750
+@@@LOUP_TOPIC imperative serialization with checked fields and Result
+@@@CHECK run
+@@@INSTRUCTION
+Step by step, describe how Loup's `Result` and checked conversions relate to memory safety when serializing a packet header into a fixed 6-byte buffer in systems code.
+@@@EXPLANATION
+Step 1: the buffer is a list of exactly six `uint8` slots; writes go through checked indexing, so writing slot 6 throws instead of corrupting memory. Step 2: each field is narrowed with `as uint8`, which throws `NumericOverflowError` on values that don't fit instead of truncating silently. Step 3: the serializer validates inputs first and returns `Result`, so callers get an error value rather than a half-written buffer. The imperative code below does those steps in order.
+@@@CODE
+@mode(host.scripted)
+
+func writeHeader(version: int, flags: int, length: int): Result[list[uint8], string] {
+    if (length > 65535) {
+        return Err(i"length {$ length $} needs more than 16 bits");
+    }
+    var buf: list[uint8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    try {
+        buf[0] = version as uint8;
+        buf[1] = flags as uint8;
+        buf[2] = ((length >> 8) & 0xFF) as uint8;
+        buf[3] = (length & 0xFF) as uint8;
+        buf[4] = 0xAAu8;
+        buf[5] = 0x55u8;
+    } catch (NumericOverflowError as e) {
+        return Err(i"field does not fit a byte: {$ e.message $}");
+    }
+    return Ok(buf);
+}
+
+println(repr(writeHeader(2, 0x81, 1500)));
+println(repr(writeHeader(300, 0, 10)));
+println(repr(writeHeader(2, 0, 70000)));
+@@@END
+@@@ROW 9e4e466e-6b1a-550e-aff4-d22fefd88a6d
+@@@LOUP_TOPIC wrapping raw lookups in Option for safe, lean firmware
+@@@LIB_NAME gammatab
+@@@CHECK run
+@@@INSTRUCTION
+Briefly, how does wrapping an array lookup in an `Option`-returning function relate to memory safety on a microcontroller with no room for exception handling overhead?
+@@@EXPLANATION
+A raw table read with a bad index either faults or, in unchecked code, reads someone else's memory; `gamma(level)` instead answers every level with an `Option[uint8]`, `None` for anything outside the table, so the firmware stays on a plain return path and callers must handle the miss. The table is compiled into a `match`, with no runtime storage to index past. It is a `@mode(portable)` library (§1-2.4.7), the code the LED driver links; the host harness looks up three levels, one out of range.
+@@@LIB
+@mode(portable)
+
+pub func gamma(level: int): Option[uint8] {
+    return match level {
+        0 => Some(0u8), 1 => Some(1u8), 2 => Some(4u8), 3 => Some(9u8),
+        4 => Some(16u8), 5 => Some(25u8), 6 => Some(36u8), 7 => Some(49u8),
+        _ => None,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from gammatab import (gamma);
+
+for (lvl in [3, 7, 12]) {
+    println(i"level {$ lvl $} -> {$ repr(gamma(lvl)) $}");
+}
+@@@END

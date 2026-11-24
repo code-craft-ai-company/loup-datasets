@@ -1,0 +1,1219 @@
+@@@ROW 27c7e0fb-7e76-58d2-8a93-2f2ec92a8046
+@@@LOUP_TOPIC pitfalls when refactoring containers into generic structs
+@@@LIB_NAME bufrec
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a memory-tight firmware's per-type buffers into one generic `struct Buf[T] { items: list[T]; }` and keep hitting `E_STRUCT_CLASS_FIELD` errors. What are the pitfalls of generic structs here, and what's the fix?
+@@@EXPLANATION
+Pitfall 1: a struct must be a pure value (§1-10.3.1), and `list[T]` holds class instances when `T` is a class, so `struct Buf[T] { items: list[T]; }` is checked at each instantiation: `Buf[Reading]` with a struct is fine, `Buf[Session]` with a class is `E_STRUCT_CLASS_FIELD` (a `T: ValueType` bound moves that error to the declaration). Pitfall 2: device code is a `@mode(portable)` library (§1-2.4.7), which has no growable lists at all, so the buffer can't be a struct of the library anyway. The fix is to split by role: the library keeps generic structs for small value records (`Pair[A, B]`) and the capacity rule (`canStore`), while the mutable container is a generic class in the host harness, standing in for the device's static buffer.
+@@@LIB
+@mode(portable)
+
+pub struct Pair[A, B] {
+    pub let first: A;
+    pub let second: B;
+}
+
+pub func canStore(used: int, cap: int): bool {
+    return used < cap;
+}
+@@@CODE
+@mode(host.scripted)
+
+from bufrec import (Pair, canStore);
+
+class Buf[T] {
+    var items: list[T] = [];
+    pub let cap: int;
+
+    new(cap: int) {
+        this.cap = cap;
+    }
+
+    pub modifier func add(x: T): bool {
+        if (not canStore(this.items.length(), this.cap)) {
+            return false;
+        }
+        this.items.push(x);
+        return true;
+    }
+
+    pub func view(): list[T] {
+        return this.items;
+    }
+}
+
+let readings: Buf[Pair[int, int16]] = Buf(2);
+safe {
+    for (t in 0..3) {
+        let ok = readings.add(Pair(first = t * 100, second = (210 + t) as int16));
+        println(i"t={$ t $} stored: {$ ok $}");
+    }
+}
+
+println(readings.view());
+@@@END
+@@@ROW 56fbed25-698e-59dc-a431-feffc440ccf7
+@@@LOUP_TOPIC pitfalls of generic code shared across threads
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when parallelizing generic code across threads in Loup? Our generic `parallelApply[T]` worked for structs but broke when someone passed a list of class objects, and another version tried to accumulate into a captured `var`.
+@@@EXPLANATION
+Pitfall 1: capturing class instances in a thread closure. Classes are not implicitly `Sendable`, so a closure passed to `Thread.spawn`/`spawnWith` that captures them is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1); keep thread inputs to values (structs, primitives, collections of values) or `Sendable` types. Pitfall 2: accumulating into a captured outer `var` from threads; return results from each thread and combine after `join()` instead (a `Mutex[int]` is the tool when shared mutation is genuinely needed). Pitfall 3: forgetting that results arrive in join order, not completion order; join in input order when order matters. The program shows the correct version with struct inputs and a `Mutex[int]` for a shared counter.
+@@@CODE
+@mode(host.scripted)
+
+struct Tile {
+    x: int;
+    y: int;
+}
+
+# PITFALL 1 (rejected): class TileObj {...}; parallelApply([TileObj(...)], ...) captured in Thread closures
+#   -> E_NON_SENDABLE_CAPTURE
+# PITFALL 2: var total = 0; Thread.spawn(func() { total = total + 1; })  -- don't share a plain var
+func parallelApply[T, R](items: list[T], f: fn(T): R, processed: Mutex[int]): list[R] {
+    var handles: list[ThreadHandle[R]] = [];
+    for (x in items) {
+        handles.push(Thread.spawnWith(func() {
+            processed.withLock(func(g: MutexGuard[int]) {
+                g.set(g.get() + 1);
+            });
+            return f(x);
+        }));
+    }
+    return handles.map(func(h: ThreadHandle[R]) => h.join());
+}
+
+let counter: Mutex[int] = Mutex.new(0);
+let tiles = [Tile(x = 0, y = 0), Tile(x = 1, y = 0), Tile(x = 0, y = 1)];
+let keys = parallelApply(tiles, func(t: Tile) => i"z12/{$ t.x $}/{$ t.y $}", counter);
+println(keys);
+println(i"processed {$ counter.withLock(func(g: MutexGuard[int]) => g.get()) $} tiles");
+@@@END
+@@@ROW be4ffea4-6b15-5e9b-8f32-69b311a390c1
+@@@LOUP_TOPIC pitfalls when wrapping values in generic library types
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls should I expect when writing low-level generic wrapper types for a library (e.g. `Box[T]`, `Tagged[T]`) in Loup, especially around printing values of `T`, constructing generic classes, and storing behaviour in fields?
+@@@EXPLANATION
+Pitfall 1: printing or formatting a `T` inside generic code; the body knows nothing about an unconstrained `T`, so take a formatter (`render: fn(T): string`) from the caller. Pitfall 2: constructing a generic class whose constructor doesn't mention `T`; inference has nothing to go on, so annotate the binding (`let b: Box[int] = Box();`) or pass the type argument. Pitfall 3: assuming a stored function is a method; a field of function type is a value, and calling it (`t.render(t.value)`) just calls the stored function, so behaviour can be supplied per instance without subclassing. The program uses each fix.
+@@@CODE
+@mode(host.scripted)
+
+class Box[T] {
+    var item: Option[T] = None;
+
+    pub modifier func put(x: T): void {
+        this.item = Some(x);
+    }
+
+    pub func get(): Option[T] {
+        return this.item;
+    }
+}
+
+struct Tagged[T] {
+    tag: string;
+    value: T;
+    render: fn(T): string;
+}
+
+## FIX 1 and 3: the caller supplies the formatting, stored in a field and called directly.
+func describe[T](t: Tagged[T]): string {
+    return i"{$ t.tag $}={$ t.render(t.value) $}";
+}
+
+## FIX 2: annotate the binding, since `Box()` gives inference nothing.
+let b: Box[int] = Box();
+safe {
+    b.put(41);
+}
+
+println((b.get() ?? 0) + 1);
+let t = Tagged(tag = "point", value = (3, 4), render = func(p: (int, int)) => i"({$ p.0 $},{$ p.1 $})");
+println(describe(t));
+@@@END
+@@@ROW 175b2c70-a28d-5b97-b042-83fcde8f22d6
+@@@LOUP_TOPIC reified generics and type-safe storage without casts
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup generics relate to memory safety in systems code? Specifically, with a generic `Slab[T]` allocator, explain why there's no way to read a slot back as the wrong type, unlike a `void*`-style pool, and why that doesn't cost performance.
+@@@EXPLANATION
+A `void*` pool lets any slot be reinterpreted as any type; a misread is undefined behaviour. In Loup the slab is `class Slab[T]`: every slot holds a `T`, the generic is reified (the instantiation's type argument is part of the object's type at run time), and `get` returns `Option[T]`, so the only way to read a slot is as the type it was declared with. There is no cast to get wrong because none is needed. Indexes are bounds-checked and freed slots return `None`, so stale handles can't read garbage either. The cost is the check you would have to write by hand anyway.
+@@@CODE
+@mode(host.scripted)
+
+class Slab[T] {
+    var slots: list[Option[T]] = [];
+
+    pub modifier func insert(x: T): int {
+        for (i in 0..this.slots.length()) {
+            if (this.slots[i].is_none()) {
+                this.slots[i] = Some(x);
+                return i;
+            }
+        }
+        this.slots.push(Some(x));
+        return this.slots.length() - 1;
+    }
+
+    pub modifier func remove(i: int): void {
+        this.slots[i] = None;
+    }
+
+    pub func get(i: int): Option[T] {
+        if (i < 0 or i >= this.slots.length()) {
+            return None;
+        }
+        return this.slots[i];
+    }
+}
+
+struct Conn {
+    fd: int;
+    peer: string;
+}
+
+let conns: Slab[Conn] = Slab();
+safe {
+    let a = conns.insert(Conn(fd = 7, peer = "10.0.0.2"));
+    let b = conns.insert(Conn(fd = 9, peer = "10.0.0.3"));
+    conns.remove(a);
+    let c = conns.insert(Conn(fd = 11, peer = "10.0.0.4"));
+    println(i"slot {$ c $} reused: {$ repr(conns.get(c)) $}");
+    println(i"slot {$ b $}: {$ repr(conns.get(b)) $}");
+    println(i"stale/out-of-range handle: {$ repr(conns.get(99)) $}");
+}
+@@@END
+@@@ROW 198523c6-6142-589d-ad40-0d259b3f3f32
+@@@LOUP_TOPIC value-semantics generics for safe embedded data tables
+@@@LIB_NAME tables
+@@@CHECK run
+@@@INSTRUCTION
+On an embedded controller managing hundreds of sensors, how do generics relate to memory safety when the same lookup table type is used for calibration data and for alarm thresholds, and tables are passed between subsystems?
+@@@EXPLANATION
+A table entry is `struct Entry[V] { key: int; value: V; }` keyed by sensor id, a generic value type, so calibration factors (`Entry[int]` in milli-units) and thresholds share one shape. Structs and lists are values in Loup: passing a table copies it (§1-10.3), so a subsystem that retunes an entry produces a new table and never changes the one another subsystem holds. The entry rules (`matches`, `retuned`) are a `@mode(portable)` library (§1-2.4.7), the controller's code; the host harness holds the tables as lists, looks entries up and shows the original table is unchanged after a retune.
+@@@LIB
+@mode(portable)
+
+pub struct Entry[V] {
+    pub let key: int;
+    pub let value: V;
+}
+
+pub func matches[V](e: Entry[V], k: int): bool {
+    return e.key == k;
+}
+
+pub func retuned[V](e: Entry[V], k: int, v: V): Entry[V] {
+    return if (e.key == k) {
+        Entry(key = e.key, value = v)
+    } else {
+        e
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from tables import (Entry, matches, retuned);
+
+func lookup[V](t: list[Entry[V]], k: int): Option[V] {
+    for (e in t) { if (matches(e, k)) { return Some(e.value); } }
+    return None;
+}
+
+let calib = [Entry(key = 1, value = 1020), Entry(key = 2, value = 980)];
+let thresholds = [Entry(key = 1, value = 85), Entry(key = 2, value = 90)];
+let tuned = calib.map(func(e: Entry[int]) => retuned(e, 1, 1100));
+println(i"original sensor 1 factor {$ lookup(calib, 1) ?? 1000 $}, tuned {$ lookup(tuned, 1) ?? 1000 $} (milli)");
+println(i"sensor 2 alarm at {$ lookup(thresholds, 2) ?? 100 $} C, sensor 9 {$ repr(lookup(thresholds, 9)) $}");
+@@@END
+@@@ROW 1c571a76-2c68-5236-9347-ef6b846c3e40
+@@@LOUP_TOPIC generic deserialization returning Result instead of unchecked casts
+@@@CHECK run
+@@@INSTRUCTION
+For a serialization library, how do generics relate to memory safety when deserializing? Compare `decode(text): Any` followed by a cast with a generic `decodeAs[T](text, parser)` returning `Result[T, string]`.
+@@@EXPLANATION
+`decode(text): Any` pushes the type decision to the caller, who must cast; a wrong cast either fails at run time or, with `as` instead of `as?`, lets a wrongly-typed value travel further before failing. `decodeAs[T]` puts the type in the signature: the parser for `T` either produces a fully-built `T` or an `Err`, so the program never holds a half-decoded or mistyped value. That is the memory-safety link: code that reads fields of the result only runs when the value really is a `T`. It is also more maintainable, because each type's parser lives next to the type.
+@@@CODE
+@mode(host.scripted)
+
+struct Point {
+    x: int;
+    y: int;
+}
+
+func decodeAs[T](text: string, parser: fn(list[string]): Result[T, string]): Result[T, string] {
+    let parts = text.split(",");
+    return parser(parts);
+}
+
+func parsePoint(p: list[string]): Result[Point, string] {
+    if (p.length() != 2) {
+        return Err(i"expected 2 fields, got {$ p.length() $}");
+    }
+    return Ok(Point(x = p[0].toInt(), y = p[1].toInt()));
+}
+
+func parseTags(p: list[string]): Result[list[string], string] {
+    return Ok(p.map(func(s: string) => s.trim()));
+}
+
+println(repr(decodeAs("3,4", parsePoint)));
+println(repr(decodeAs("3,4,5", parsePoint)));
+println(repr(decodeAs("red, blue", parseTags)));
+let loose: Any = Point(x = 1, y = 2);
+println(i"Any path needs a cast: {$ repr(loose as? Point) $} / wrong cast: {$ repr(loose as? string) $}");
+@@@END
+@@@ROW 384571e2-451e-5d03-be91-3ec41a772c9f
+@@@LOUP_TOPIC generic async wrappers that never expose partially-initialized values
+@@@CHECK run
+@@@INSTRUCTION
+At a high level, how do generics relate to memory safety in async code? Show a generic async `loadAll[T]` wrapper that either returns a complete list of loaded items or an error, so callers never see a half-filled result after a failure midway.
+@@@EXPLANATION
+The wrapper accumulates into a local list and returns `Ok(list)` only after every item loaded; on the first failure it returns `Err` and the partial list is simply dropped (freed when unreferenced), so callers can't observe it. Generics make this guarantee reusable for any item type. The memory-safety angle is about invariants: there is no shared buffer that a failing task leaves in an inconsistent state, because the result exists only as a return value.
+@@@CODE
+@mode(host.scripted)
+
+async func loadAll[T](ids: list[int], load: fn(int): Result[T, string]): Task[Result[list[T], string]] {
+    var acc: list[T] = [];
+    for (id in ids) {
+        match load(id) {
+            Ok(v) => acc.push(v),
+            Err(e) => {
+                return Err(i"id {$ id $}: {$ e $}");
+            },
+        }
+    }
+    return Ok(acc);
+}
+
+struct Avatar {
+    user: int;
+    url: string;
+}
+
+let loadAvatar = func(id: int): Result[Avatar, string] {
+    if (id == 13) {
+        return Err("storage timeout");
+    }
+    return Ok(Avatar(user = id, url = i"https://cdn/av/{$ id $}.png"));
+};
+println(repr(await loadAll([1, 2, 3], loadAvatar)));
+println(repr(await loadAll([7, 13, 21], loadAvatar)));
+println(repr(await loadAll([5, 6], func(id: int): Result[int, string] {
+    return Ok(id * id);
+})));
+@@@END
+@@@ROW 4e469124-8212-5d2f-9487-fe1df0138973
+@@@LOUP_TOPIC generic wrappers with no hidden aliasing during review
+@@@CHECK run
+@@@INSTRUCTION
+During a code review, someone asked whether our generic `Snapshot[T]` wrapper can accidentally share state with the original object it captured. Explain how Loup generics relate to memory safety here, for both struct and class payloads.
+@@@EXPLANATION
+It depends on what `T` is. For a struct, a list or a primitive, wrapping copies the value (value semantics), so later changes to the original never show up in the snapshot. For a class, `T` is a reference: the snapshot holds the same ARC-managed object, so changes through the original are visible through the snapshot. Loup makes the difference explicit rather than hidden: mutating the class requires `modifier`/`safe`, and a `T: ValueType` bound on the wrapper would document (and, per the spec, enforce) that only true values are snapshotted. The program demonstrates both cases side by side.
+@@@CODE
+@mode(host.scripted)
+
+struct Snapshot[T] {
+    takenAt: int;
+    value: T;
+}
+
+struct Settings {
+    volume: int;
+}
+
+class Session {
+    pub var clicks: int = 0;
+
+    pub modifier func click(): void {
+        this.clicks = this.clicks + 1;
+    }
+}
+
+var s = Settings(volume = 3);
+let snapS = Snapshot(takenAt = 100, value = s);
+s = s with (volume = 9);
+println(i"struct: snapshot volume {$ snapS.value.volume $}, live volume {$ s.volume $}");
+let live = Session();
+let snapC = Snapshot(takenAt = 100, value = live);
+safe {
+    live.click();
+    live.click();
+}
+
+println(i"class: snapshot clicks {$ snapC.value.clicks $}, live clicks {$ live.clicks $} (same object)");
+@@@END
+@@@ROW 515ee425-c589-5e69-b74e-98a57f7186c0
+@@@LOUP_TOPIC bounds-checked generic indexing for validated buffers
+@@@CHECK run
+@@@INSTRUCTION
+In idiomatic Loup systems code, how do generics and bounds checking work together for memory safety? Show a generic `Window[T]` view over a buffer that only allows reads within a declared range.
+@@@EXPLANATION
+Every list index in Loup is checked, so an out-of-range read throws `IndexError` instead of reading adjacent memory. A generic view `class Window[T]` adds a domain rule on top: it exposes only `[start, end)` of an underlying list and returns `Option[T]` for reads, so callers handle out-of-window indexes explicitly rather than relying on the exception. Because the view is generic, the same validation protects byte buffers and record arrays, and reads come back with the element's real type.
+@@@CODE
+@mode(host.scripted)
+
+class Window[T] {
+    let data: list[T];
+    pub let start: int;
+    pub let end: int;
+
+    new(data: list[T], start: int, end: int) {
+        this.data = data;
+        this.start = start;
+        this.end = end;
+    }
+
+    pub func at(i: int): Option[T] {
+        let j = this.start + i;
+        if (i < 0 or j >= this.end) {
+            return None;
+        }
+        return Some(this.data[j]);
+    }
+}
+
+let packet = [0x45, 0x00, 0x00, 0x54, 0xAA, 0xBB];
+let header: Window[int] = Window(packet, 0, 4);
+println(i"header[3] = {$ repr(header.at(3)) $}, header[4] = {$ repr(header.at(4)) $}");
+let names = ["eth0", "lo", "wlan0"];
+let firstTwo: Window[string] = Window(names, 0, 2);
+println(i"{$ repr(firstTwo.at(1)) $} {$ repr(firstTwo.at(2)) $}");
+try {
+    println(packet[10]);
+} catch (IndexError) {
+    println("raw out-of-range read stopped by the bounds check");
+}
+@@@END
+@@@ROW 6cb25c77-1996-5bb9-8fab-a688ba10a50a
+@@@LOUP_TOPIC generic request validation producing owned, typed values
+@@@CHECK run
+@@@INSTRUCTION
+How do generics relate to memory safety and memory efficiency when a busy web server validates request bodies? Show a generic `validated[T]` step that turns raw form fields into a typed struct, keeping only the struct and dropping the raw fields.
+@@@EXPLANATION
+`validated[T](form, build: fn(dict[string, string]): Result[T, string])` returns either a fully-built `T` or an error; the raw `dict[string, string]` is not stored anywhere after validation and is reclaimed when the request ends, so the server keeps only compact typed values. Generic signatures make the handler receive exactly the struct its endpoint expects. No string-to-field mapping can be skipped, because the struct cannot be constructed without every required field.
+@@@CODE
+@mode(host.scripted)
+
+struct SignupForm {
+    email: string;
+    age: int;
+}
+
+struct ReviewForm {
+    productId: int;
+    stars: int;
+}
+
+func validated[T](form: dict[string, string], build: fn(dict[string, string]): Result[T, string]): Result[T, string] {
+    return build(form);
+}
+
+func signup(f: dict[string, string]): Result[SignupForm, string] {
+    let email = f.get("email") ?? "";
+    if (email.indexOf("@") < 1) {
+        return Err("email invalid");
+    }
+    return Ok(SignupForm(email = email, age = (f.get("age") ?? "0").toInt()));
+}
+
+func review(f: dict[string, string]): Result[ReviewForm, string] {
+    let stars = (f.get("stars") ?? "0").toInt();
+    if (stars < 1 or stars > 5) {
+        return Err(i"stars must be 1..5, got {$ stars $}");
+    }
+    return Ok(ReviewForm(productId = (f.get("product") ?? "0").toInt(), stars = stars));
+}
+
+println(repr(validated({"email": "li@ex.io", "age": "29", "utm": "spam"}, signup)));
+println(repr(validated({"product": "77", "stars": "9"}, review)));
+println(repr(validated({"product": "77", "stars": "4"}, review)));
+@@@END
+@@@ROW 7f3b1f6f-3257-5649-87fc-7796f5514e43
+@@@LOUP_TOPIC debugging generic Option results instead of null in handlers
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: how do Loup's generic `Option[T]` and `Result[T, E]` relate to memory safety when debugging a web handler that crashed elsewhere with null pointers?
+@@@EXPLANATION
+`Option[T]` and `Result[T, E]` are generic enums, so "missing user" or "bad token" are values the handler must unpack; there is no null to dereference, and `repr` shows exactly which case occurred when debugging.
+@@@CODE
+@mode(host.scripted)
+
+func findUser(id: int): Option[string] {
+    return if (id == 1) {
+        Some("ana")
+    } else {
+        None
+    };
+}
+
+func checkToken(t: string): Result[int, string] {
+    return if (t == "ok") {
+        Ok(1)
+    } else {
+        Err("expired token")
+    };
+}
+
+for (token in ["ok", "old"]) {
+    let r = checkToken(token);
+    let user: Option[string] = match r {
+        Ok(id) => findUser(id),
+        Err(_) => None,
+    };
+    println(i"token {$ token $}: {$ repr(r) $} -> user {$ repr(user) $}");
+}
+
+println(repr(findUser(2)));
+@@@END
+@@@ROW 889b3d05-2065-598b-8373-7f6de52e7fc8
+@@@LOUP_TOPIC orchestrating generic steps with owned values in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+In a few lines: how do generics relate to memory safety when a CLI orchestrates steps that pass data along? Show a generic `step[A, B]` chain where each step receives its input by value.
+@@@EXPLANATION
+Each generic step takes an `A` and returns a new `B`; since inputs are read-only borrows and outputs are new values, no step can corrupt data another step still uses, and the types prove each hand-off matches.
+@@@CODE
+@mode(host.scripted)
+
+func step[A, B](input: A, f: fn(A): B): B {
+    return f(input);
+}
+
+let raw = "  Report.CSV  ";
+let name = step(raw, func(s: string) => s.trim().toLowerCase());
+let parts = step(name, func(s: string) => s.split("."));
+let ext = step(parts, func(p: list[string]) => p[p.length() - 1]);
+println(i"'{$ raw $}' -> '{$ name $}' -> {$ parts $} -> {$ ext $}");
+@@@END
+@@@ROW e1c7d71d-bdf5-59da-a6bc-98fc031f369a
+@@@LOUP_TOPIC orchestrating typed request pipelines with generic stages and ARC
+@@@CHECK run
+@@@INSTRUCTION
+For a performant request pipeline in a busy web server, how do generics relate to memory safety when stages are objects (classes) that keep counters, and requests flow through them as values?
+@@@EXPLANATION
+Stages are ARC-managed class instances implementing a generic `Stage[In, Out]` interface; they live as long as the pipeline references them, so there is no use-after-free when a request is in flight. Their counters change only through `modifier` methods called in `safe`, which marks every mutation of shared state. Requests themselves are struct values passed from stage to stage, so a stage cannot change a request another stage still holds. The generic interface makes each hand-off type-checked.
+@@@CODE
+@mode(host.scripted)
+
+struct Req {
+    path: string;
+    user: string;
+}
+
+struct Authed {
+    req: Req;
+    role: string;
+}
+
+interface Stage[In, Out] {
+    func run(x: In): Option[Out];
+}
+
+class AuthStage implements Stage[Req, Authed] {
+    pub var rejected: int = 0;
+
+    pub modifier func run(r: Req): Option[Authed] {
+        if (r.user == "") {
+            this.rejected = this.rejected + 1;
+            return None;
+        }
+        return Some(Authed(req = r, role = if (r.user == "root") {
+            "admin"
+        } else {
+            "user"
+        }));
+    }
+}
+
+class RouteStage implements Stage[Authed, string] {
+    pub var served: int = 0;
+
+    pub modifier func run(a: Authed): Option[string] {
+        this.served = this.served + 1;
+        return Some(i"{$ a.role $} -> {$ a.req.path $}");
+    }
+}
+
+let auth = AuthStage();
+let route = RouteStage();
+safe {
+    for (r in [Req(path = "/admin", user = "root"), Req(path = "/x", user = ""), Req(path = "/home", user = "ana")]) {
+        let out: Option[string] = match auth.run(r) {
+            Some(a) => route.run(a),
+            None => None,
+        };
+        println(out ?? i"401 {$ r.path $}");
+    }
+}
+
+println(i"served {$ route.served $}, rejected {$ auth.rejected $}");
+@@@END
+@@@ROW 00ebc1d7-b8d2-5c99-90d1-8a3b98ef5348
+@@@LOUP_TOPIC declarative generic interval types in a scheduling library
+@@@CHECK run
+@@@INSTRUCTION
+Show a scheduling library that implements a generic `Interval[T]` (for `int` minutes and for comparable custom times) with declarative `overlaps` and `contains` helpers, plus a list of booked intervals checked for conflicts.
+@@@EXPLANATION
+`struct Interval[T] { start: T; end: T; }` with helpers bounded by `Comparable[T]` works for plain minutes and for a `Clock` struct that implements `compareTo`. The conflict check is declarative: filter the booked intervals by `overlaps` with the request. The same helpers serve both representations because they rely only on comparisons.
+@@@CODE
+@mode(host.scripted)
+
+struct Interval[T] {
+    start: T;
+    end: T;
+}
+
+func overlaps[T](a: Interval[T], b: Interval[T]): bool where T: Comparable[T] {
+    return a.start < b.end and b.start < a.end;
+}
+
+func contains[T](a: Interval[T], t: T): bool where T: Comparable[T] {
+    return a.start <= t and t < a.end;
+}
+
+struct Clock implements Comparable[Clock] {
+    h: int;
+    m: int;
+
+    pub func compareTo(o: Clock): int {
+        return (this.h * 60 + this.m) - (o.h * 60 + o.m);
+    }
+}
+
+let booked = [Interval(start = 540, end = 600), Interval(start = 660, end = 720)];
+let request = Interval(start = 590, end = 650);
+println(i"conflicts: {$ booked.filter(func(b: Interval[int]) => overlaps(b, request)).length() $}");
+let meeting = Interval(start = Clock(h = 14, m = 0), end = Clock(h = 15, m = 30));
+println(
+    i"14:45 inside: {$ contains(meeting, Clock(h = 14, m = 45)) $}, 15:30 inside: "
+        + i"{$ contains(meeting, Clock(h = 15, m = 30)) $}"
+);
+@@@END
+@@@ROW 064935ea-db52-5e87-bcef-ba1f48511080
+@@@LOUP_TOPIC concise generic debug dumps for CLI tools
+@@@CHECK run
+@@@INSTRUCTION
+Concise example: a CLI debug flag should dump any internal list (open files, pending jobs) with indexes using one generic helper.
+@@@EXPLANATION
+`dump[T](label, items, show: fn(T): string)` prints a header and one indexed line per item; the caller provides how to show its own type.
+@@@CODE
+@mode(host.scripted)
+
+func dump[T](label: string, items: list[T], show: fn(T): string): void {
+    println(i"-- {$ label $} ({$ items.length() $})");
+    for (i in 0..items.length()) {
+        println(i"  [{$ i $}] {$ show(items[i]) $}");
+    }
+}
+
+dump("open files", ["/etc/hosts", "/var/log/app.log"], func(s: string) => s);
+dump("pending jobs", [(3, "resize"), (9, "upload")], func(j: (int, string)) => i"#{$ j.0 $} {$ j.1 $}");
+@@@END
+@@@ROW 18ce8f64-ee1d-56ac-b43b-86f6843d13e2
+@@@LOUP_TOPIC generic fault-tolerant sampling on embedded sensors
+@@@LIB_NAME fallback
+@@@CHECK run
+@@@INSTRUCTION
+Show a performant embedded example: a generic `sampleWithFallback[T]` reads a sensor through a function that may fail, substitutes the last good value on failure, and counts failures, used for an `int16` temperature and a `bool` door switch.
+@@@EXPLANATION
+`Fallback[T]` keeps only the last good value and a failure count, so it costs constant memory, and `sampleWithFallback[T]` updates it from one `Option[T]` read: `Some(v)` replaces the value, `None` counts a failure and keeps the old one. It is generic, so both sensors share it, and it is a `@mode(portable)` library (§1-2.4.7) because this is exactly what runs in the sampling loop on the device. The host harness feeds recorded reads with failures in them and prints the substituted series.
+@@@LIB
+@mode(portable)
+
+pub struct Fallback[T] {
+    pub let last: T;
+    pub let failures: int;
+}
+
+pub func sampleWithFallback[T](f: Fallback[T], read: Option[T]): Fallback[T] {
+    return match read {
+        Some(v) => Fallback(last = v, failures = f.failures),
+        None => Fallback(last = f.last, failures = f.failures + 1),
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from fallback import (Fallback, sampleWithFallback);
+
+func replay[T](samples: list[Option[T]], initial: T): (list[T], int) {
+    var f = Fallback(last = initial, failures = 0);
+    var out: list[T] = [];
+    for (r in samples) {
+        f = sampleWithFallback(f, r);
+        out.push(f.last);
+    }
+    return (out, f.failures);
+}
+
+let (t, tf) = replay([Some(210i16), None, Some(214i16), None, None], 200i16);
+let (d, df) = replay([Some(false), Some(true), None], false);
+println(i"temps {$ t $} ({$ tf $} failures)");
+println(i"doors {$ d $} ({$ df $} failures)");
+@@@END
+@@@ROW 1b5b69ca-db5e-53bb-a4c3-4f9616351ccd
+@@@LOUP_TOPIC imperative refactor of CLI table printing into a generic column model
+@@@CHECK run
+@@@INSTRUCTION
+Walk through, imperatively, refactoring a CLI's three table printers (processes, ports, users) into one generic `printTable[T]` that takes column definitions as (header, extractor) pairs and pads columns to fit.
+@@@EXPLANATION
+`printTable[T](rows: list[T], cols: list[(string, fn(T): string)])` first computes each column's width by looping over the rows, then prints the header and each row with padding. Column definitions are data, so each former printer becomes a list of `(header, extractor)` pairs.
+@@@CODE
+@mode(host.scripted)
+
+func pad(s: string, w: int): string {
+    var out = s;
+    while (out.length() < w) {
+        out = out + " ";
+    }
+    return out;
+}
+
+func printTable[T](rows: list[T], cols: list[(string, fn(T): string)]): void {
+    var widths: list[int] = [];
+    for ((h, f) in cols) {
+        var w = h.length();
+        for (r in rows) {
+            if (f(r).length() > w) {
+                w = f(r).length();
+            }
+        }
+        widths.push(w);
+    }
+    var header = "";
+    for (i in 0..cols.length()) {
+        header = header + pad(cols[i].0, widths[i] + 2);
+    }
+    println(header.trim());
+    for (r in rows) {
+        var line = "";
+        for (i in 0..cols.length()) {
+            let f = cols[i].1;
+            line = line + pad(f(r), widths[i] + 2);
+        }
+        println(line.trim());
+    }
+}
+
+struct Proc {
+    pid: int;
+    name: string;
+    mem: int;
+}
+
+struct Port {
+    num: int;
+    proto: string;
+}
+
+printTable([Proc(pid = 1, name = "init", mem = 12), Proc(pid = 4231, name = "postgres", mem = 512)], [
+    ("PID", func(p: Proc) => str(p.pid)),
+    ("NAME", func(p: Proc) => p.name),
+    ("MEM", func(p: Proc) => i"{$ p.mem $}M"),
+]);
+printTable([Port(num = 443, proto = "tcp"), Port(num = 53, proto = "udp")],
+    [("PORT", func(p: Port) => str(p.num)), ("PROTO", func(p: Port) => p.proto)]);
+@@@END
+@@@ROW 1bb3ba94-962c-5854-b424-262acb955a62
+@@@LOUP_TOPIC high-level generic telemetry frames on embedded devices
+@@@LIB_NAME downlink
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example for a satellite payload computer: a generic `Frame[T]` carries a sequence number and a payload of any type, and a serializer turns frames of different payloads into downlink lines.
+@@@EXPLANATION
+`struct Frame[T] { seq: int; payload: T; }` wraps any payload, and `nextFrame[T](seq, payload)` stamps sequence numbers the same way for every kind; housekeeping frames carry a `Housekeeping` struct and image frames carry a three-byte `Chunk`. The frame types and sequencing run on the payload computer, so they are a `@mode(portable)` library (§1-2.4.7). The serializer builds text lines, so it lives in the host harness as `serialize[T](f, body)`: it owns the common `#seq|` prefix and takes a per-payload body function, so a new payload type needs only its own body function.
+@@@LIB
+@mode(portable)
+
+pub struct Frame[T] {
+    pub let seq: int;
+    pub let payload: T;
+}
+
+pub struct Housekeeping {
+    pub let battMv: int;
+    pub let tempC: int;
+}
+
+pub struct Chunk {
+    pub let b0: uint8;
+    pub let b1: uint8;
+    pub let b2: uint8;
+}
+
+pub func nextFrame[T](seq: int, payload: T): Frame[T] {
+    return Frame(seq = seq + 1, payload = payload);
+}
+@@@CODE
+@mode(host.scripted)
+
+from downlink import (Frame, Housekeeping, Chunk, nextFrame);
+
+func serialize[T](f: Frame[T], body: fn(T): string): string {
+    return i"#{$ f.seq $}|{$ body(f.payload) $}";
+}
+
+let hk = nextFrame(100, Housekeeping(battMv = 7400, tempC = -12));
+let img = nextFrame(hk.seq, Chunk(b0 = 0xFFu8, b1 = 0xD8u8, b2 = 0u8));
+println(serialize(hk, func(h: Housekeeping) => i"HK batt={$ h.battMv $} temp={$ h.tempC $}"));
+println(serialize(img, func(c: Chunk) => i"IMG 3B [{$ c.b0 $}, {$ c.b1 $}, {$ c.b2 $}]"));
+@@@END
+@@@ROW 230497e2-938e-5f97-9794-7f093392b97c
+@@@LOUP_TOPIC low-level generic async polling with typed register reads
+@@@CHECK run
+@@@INSTRUCTION
+Implement a low-level async poller that waits until a hardware status register satisfies a condition, generic over the register's value type, returning the final value or a timeout after N polls.
+@@@EXPLANATION
+`pollUntil[T](read: fn(int): T, ready: fn(T): bool, maxPolls: int): Task[Result[T, int]]` reads the register each round (the round number simulates time), returns `Ok(value)` once `ready` is true, and `Err(polls)` on timeout. It is generic, so the same poller waits on a `uint8` status byte or a `bool` ready line.
+@@@CODE
+@mode(host.scripted)
+
+async func pollUntil[T](read: fn(int): T, ready: fn(T): bool, maxPolls: int): Task[Result[T, int]] {
+    for (n in 0..maxPolls) {
+        let v = read(n);
+        if (ready(v)) {
+            return Ok(v);
+        }
+    }
+    return Err(maxPolls);
+}
+
+let status = await pollUntil(func(n: int) => (n * 0x21) as uint8, func(s: uint8) => ((s as int) & 0x80) != 0, 10);
+println(i"status register: {$ repr(status) $}");
+let pll = await pollUntil(func(n: int) => n > 50, func(locked: bool) => locked, 5);
+println(i"pll lock: {$ repr(pll) $}");
+@@@END
+@@@ROW 2868457a-3117-50b3-b2e4-7384f6efeffa
+@@@LOUP_TOPIC debugging thread results with generic tagged outputs
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-conscious, thread-safe way to debug which worker produced which result: a generic `Tagged[T]` (worker id plus value) returned from each thread, with only a bounded number of tagged results kept for inspection.
+@@@EXPLANATION
+Each thread returns `Tagged[T]` values instead of bare results, so the debugging information travels with the data and no shared log is needed. The main thread keeps only the last few tagged results in a bounded list, which caps memory while still showing which worker produced the most recent values.
+@@@CODE
+@mode(host.scripted)
+
+struct Tagged[T] {
+    worker: int;
+    value: T;
+}
+
+func work(id: int, inputs: list[int]): list[Tagged[int]] {
+    return inputs.map(func(x: int) => Tagged(worker = id, value = x * x));
+}
+
+let shards = [[1, 2], [3, 4], [5]];
+var handles: list[ThreadHandle[list[Tagged[int]]]] = [];
+for (i in 0..shards.length()) {
+    let id = i;
+    let part = shards[i];
+    handles.push(Thread.spawnWith(func() => work(id, part)));
+}
+
+var recent: list[Tagged[int]] = [];
+for (h in handles) {
+    for (t in h.join()) {
+        recent.push(t);
+        if (recent.length() > 3) {
+            recent.remove(0);
+        }
+    }
+}
+
+println(recent);
+@@@END
+@@@ROW 36c2edc2-db6c-53fa-abcd-225a0dac9436
+@@@LOUP_TOPIC safe generic quota management under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+Show a safe quota manager for a memory-limited gateway: a generic `Quota[K]` keyed by client identifier type tracks usage, rejects requests that would exceed the limit, and never lets usage go negative.
+@@@EXPLANATION
+`class Quota[K]` keeps a `dict[K, int]` of usage and a single limit; `charge` refuses to exceed the limit and `refund` clamps at zero, so the invariant `0 <= usage <= limit` always holds. The key type is generic, so the same manager handles API-key strings and numeric tenant ids. Mutations are `modifier` methods called in `safe`.
+@@@CODE
+@mode(host.scripted)
+
+class Quota[K] {
+    var used: dict[K, int] = {};
+    pub let limit: int;
+
+    new(limit: int) {
+        this.limit = limit;
+    }
+
+    pub modifier func charge(k: K, n: int): bool {
+        let cur = this.used.get(k) ?? 0;
+        if (cur + n > this.limit) {
+            return false;
+        }
+        this.used[k] = cur + n;
+        return true;
+    }
+
+    pub modifier func refund(k: K, n: int): void {
+        let cur = this.used.get(k) ?? 0;
+        this.used[k] = if (cur - n < 0) {
+            0
+        } else {
+            cur - n
+        };
+    }
+
+    pub func usage(k: K): int {
+        return this.used.get(k) ?? 0;
+    }
+}
+
+let keys: Quota[string] = Quota(100);
+let tenants: Quota[int] = Quota(3);
+safe {
+    println([keys.charge("k1", 60), keys.charge("k1", 50), keys.charge("k1", 40)]);
+    keys.refund("k1", 500);
+    println(i"k1 after big refund: {$ keys.usage("k1") $}");
+    println([tenants.charge(7, 2), tenants.charge(7, 2), tenants.charge(8, 3)]);
+}
+@@@END
+@@@ROW 3708ee61-5344-5a29-98f4-733d4709650d
+@@@LOUP_TOPIC maintainable generic wrappers around peripheral reads
+@@@LIB_NAME envelope
+@@@CHECK run
+@@@INSTRUCTION
+Show how an embedded codebase can wrap every peripheral read in a generic `Reading[T]` with a timestamp and a validity flag, so that maintenance code (logging, filtering stale data) is written once for all peripherals.
+@@@EXPLANATION
+`struct Reading[T] { at: int; valid: bool; value: T; }` gives all peripherals the same envelope, and the generic rule `isFresh[T](r, now, maxAge)` decides staleness once for every peripheral. The envelope and the rule are a `@mode(portable)` library (§1-2.4.7), the device's code, so payloads are fixed-point (IMU in milli-g, GPS in micro-degrees). The host harness filters lists of readings through `isFresh` and prints what survives; adding a peripheral needs no new filtering code.
+@@@LIB
+@mode(portable)
+
+pub struct Reading[T] {
+    pub let at: int;
+    pub let valid: bool;
+    pub let value: T;
+}
+
+pub func isFresh[T](r: Reading[T], now: int, maxAge: int): bool {
+    return r.valid and now - r.at <= maxAge;
+}
+@@@CODE
+@mode(host.scripted)
+
+from envelope import (Reading, isFresh);
+
+func fresh[T](rs: list[Reading[T]], now: int, maxAge: int): list[T] {
+    return rs.filter(func(r: Reading[T]) => isFresh(r, now, maxAge)).map(func(r: Reading[T]) => r.value);
+}
+
+let imu = [
+    Reading(at = 100, valid = true, value = (100, 9800)),
+    Reading(at = 40, valid = true, value = (0, 9700)),
+    Reading(at = 105, valid = false, value = (5000, 0)),
+];
+let gps = [Reading(at = 99, valid = true, value = (59910000, 10750000))];
+println(i"fresh IMU (milli-g): {$ fresh(imu, 110, 30) $}");
+println(i"fresh GPS (micro-deg): {$ fresh(gps, 110, 30) $}");
+@@@END
+@@@ROW 3bc98305-e3d6-575a-914e-abb38a23189a
+@@@LOUP_TOPIC concise generic JSON-like serialization for API responses
+@@@CHECK run
+@@@INSTRUCTION
+Compact example for an API server: a generic `jsonArray[T]` that serializes any list using a per-item serializer, used for product ids and for order summaries.
+@@@EXPLANATION
+One generic function wraps items in brackets and joins the per-item output; each endpoint passes its own item serializer.
+@@@CODE
+@mode(host.scripted)
+
+func quoted(s: string): string {
+    let q = "\"";
+    return q + s + q;
+}
+
+func jsonArray[T](items: list[T], item: fn(T): string): string {
+    return "[" + items.map(item).join(",") + "]";
+}
+
+struct OrderSummary {
+    id: string;
+    cents: int;
+}
+
+println(jsonArray([101, 205, 333], func(n: int) => str(n)));
+println(jsonArray(
+    [OrderSummary(id = "o1", cents = 999)],
+    func(o: OrderSummary) => i"{{$ quoted("id") $}:{$ quoted(o.id) $},{$ quoted("cents") $}:{$ o.cents $}}"
+));
+@@@END
+@@@ROW 4c7be2e8-3ac0-57dc-acdb-6047a3eb3e8f
+@@@LOUP_TOPIC refactoring shared-state threading into generic result-returning workers
+@@@CHECK run
+@@@INSTRUCTION
+Show a safe refactor of thread code that appended into a shared list from several threads (which Loup rejects) into a generic `collectFrom[T]` where each worker returns its items and the main thread concatenates them.
+@@@EXPLANATION
+A plain list cannot be mutated from several threads: a thread closure captures its own copy of a value, and an ordinary class wrapper is rejected at the thread capture (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The generic `collectFrom[T](sources, produce: fn(string): list[T])` has each thread return its own list, and the main thread concatenates after `join()`. The same helper collects log lines (`string`) from hosts and error counts (`int`).
+@@@CODE
+@mode(host.scripted)
+
+func collectFrom[T](sources: list[string], produce: fn(string): list[T]): list[T] {
+    var handles: list[ThreadHandle[list[T]]] = [];
+    for (s in sources) {
+        handles.push(Thread.spawnWith(func() => produce(s)));
+    }
+    var out: list[T] = [];
+    for (h in handles) {
+        out = out + h.join();
+    }
+    return out;
+}
+
+let hosts = ["web-1", "web-2"];
+println(collectFrom(hosts, func(h: string) => [i"{$ h $}: started", i"{$ h $}: healthy"]));
+println(collectFrom(hosts, func(h: string) => [h.length()]));
+@@@END
+@@@ROW 5cde8e42-3063-5e3d-8105-21b32cb5d0f3
+@@@LOUP_TOPIC idiomatic generic chunked parallelism under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic way to process a large list in parallel on a device with limited memory: a generic helper that processes at most K items per thread and at most two threads at a time, returning results in order.
+@@@EXPLANATION
+`boundedParallel[T, R](items, perThread, f)` launches threads in waves of two and joins each wave before starting the next, so at most two chunks of results are in flight at any time. Each thread maps its chunk with `f`; the type parameters keep inputs and outputs typed, and results are appended in input order.
+@@@CODE
+@mode(host.scripted)
+
+func boundedParallel[T, R](items: list[T], perThread: int, f: fn(T): R): list[R] {
+    var out: list[R] = [];
+    var i = 0;
+    while (i < items.length()) {
+        var wave: list[ThreadHandle[list[R]]] = [];
+        for (w in 0..2) {
+            let start = i + w * perThread;
+            if (start < items.length()) {
+                let part = items[start:start + perThread];
+                wave.push(Thread.spawnWith(func() => part.map(f)));
+            }
+        }
+        for (h in wave) {
+            out = out + h.join();
+        }
+        i = i + 2 * perThread;
+    }
+    return out;
+}
+
+println(boundedParallel([1, 2, 3, 4, 5, 6, 7], 2, func(x: int) => x * 10));
+println(boundedParallel(["a", "bb", "ccc"], 1, func(s: string) => s.length()));
+@@@END
+@@@ROW 628504ee-e09d-54e0-a05f-cce06f7985db
+@@@LOUP_TOPIC robust generic parsing of CLI argument lists
+@@@CHECK run
+@@@INSTRUCTION
+Implement a robust generic `parseList[T]` for a CLI that accepts comma-separated values (`--ports 80,443`, `--hosts a,b`) and reports every invalid element with its position instead of stopping at the first.
+@@@EXPLANATION
+`parseList[T](raw, parse: fn(string): Option[T]): Result[list[T], list[string]]` tries every element, collects valid values and error messages separately, and returns `Ok` only when there are no errors, so users see all mistakes at once. The element type is generic; ports parse to `int` and hosts to `string`.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func parseList[T](raw: string, parse: fn(string): Option[T]): Result[list[T], list[string]] {
+    var ok: list[T] = [];
+    var errors: list[string] = [];
+    let parts = raw.split(",");
+    for (i in 0..parts.length()) {
+        match parse(parts[i].trim()) {
+            Some(v) => ok.push(v),
+            None => errors.push(i"item {$ i + 1 $} ('{$ parts[i] $}') is invalid"),
+        }
+    }
+    return if (errors.length() == 0) { Ok(ok) } else { Err(errors) };
+}
+
+func port(s: string): Option[int] {
+    return match parseInt(s) {
+        Ok(n) => if (n >= 1 and n <= 65535) { Some(n) } else { None },
+        Err(_) => None,
+    };
+}
+
+println(repr(parseList("80,443,8080", port)));
+println(repr(parseList("80,http,70000", port)));
+println(repr(parseList("db1, cache ,", func(s: string) => if (s.length() > 0) { Some(s) } else { None })));
+@@@END
+@@@ROW 687d020d-cf94-58bc-890c-fc9daf0ebf8c
+@@@LOUP_TOPIC robust generic serialization with per-item error isolation on threads
+@@@CHECK run
+@@@INSTRUCTION
+Show a robust multi-threaded serializer where a single malformed record must not abort its thread's whole batch: a generic `serializeSafe[T]` returns serialized lines plus a list of skipped indexes.
+@@@EXPLANATION
+Each thread serializes its records through `serializeSafe[T]`, which catches exceptions from the per-record serializer and records the failing index instead of aborting. The result `(list[string], list[int])` crosses the thread boundary as a value, so the main thread can report skipped records per batch. Generics let one isolation wrapper serve every record type.
+@@@CODE
+@mode(host.scripted)
+
+func serializeSafe[T](records: list[T], ser: fn(T): string): (list[string], list[int]) {
+    var lines: list[string] = [];
+    var skipped: list[int] = [];
+    for (i in 0..records.length()) {
+        try {
+            lines.push(ser(records[i]));
+        } catch (Exception) {
+            skipped.push(i);
+        }
+    }
+    return (lines, skipped);
+}
+
+struct Txn {
+    id: string;
+    cents: int;
+}
+
+func txnLine(t: Txn): string {
+    if (t.cents < 0) {
+        throw ValueError(i"negative amount in {$ t.id $}");
+    }
+    return i"{$ t.id $};{$ t.cents $}";
+}
+
+let batches = [[Txn(id = "a", cents = 10), Txn(id = "b", cents = -5)], [Txn(id = "c", cents = 7)]];
+var handles: list[ThreadHandle[(list[string], list[int])]] = [];
+for (b in batches) {
+    handles.push(Thread.spawnWith(func() => serializeSafe(b, txnLine)));
+}
+
+for (i in 0..handles.length()) {
+    let (lines, skipped) = handles[i].join();
+    println(i"batch {$ i $}: {$ lines $} skipped {$ skipped $}");
+}
+@@@END
+@@@ROW 938b7697-0768-5257-839e-62e5a119af0f
+@@@LOUP_TOPIC parallel generic reductions with fixed-size partials
+@@@CHECK run
+@@@INSTRUCTION
+Show a performant, memory-bounded parallel computation of per-channel peak values across a long multi-channel recording, generic over the sample type, where each thread returns only a fixed-size list of peaks.
+@@@EXPLANATION
+Each thread scans its slice of frames and returns one peak per channel, so a thread's output is a list of fixed length regardless of slice size; the main thread merges peaks with the same comparison. The helper is generic over the sample type and bounded by `Comparable` so it works for `int16` audio and `float` vibration data.
+@@@CODE
+@mode(host.scripted)
+
+func peaks[T](frames: list[list[T]]): list[T] where T: Comparable[T] {
+    var best = frames[0];
+    for (f in frames) {
+        var next: list[T] = [];
+        for (c in 0..f.length()) {
+            next.push(if (f[c] > best[c]) {
+                f[c]
+            } else {
+                best[c]
+            });
+        }
+        best = next;
+    }
+    return best;
+}
+
+func parallelPeaks[T](frames: list[list[T]], chunk: int): list[T] where T: Comparable[T] {
+    var handles: list[ThreadHandle[list[T]]] = [];
+    var i = 0;
+    while (i < frames.length()) {
+        let part = frames[i:i + chunk];
+        handles.push(Thread.spawnWith(func() => peaks(part)));
+        i = i + chunk;
+    }
+    return peaks(handles.map(func(h: ThreadHandle[list[T]]) => h.join()));
+}
+
+let audio = [[100i16, -20i16], [300i16, 50i16], [-40i16, 900i16], [120i16, 10i16]];
+println(parallelPeaks(audio, 2));
+println(parallelPeaks([[0.1, 0.5], [0.9, 0.2], [0.3, 0.8]], 1));
+@@@END
+@@@ROW 94deae15-28c0-5be7-afe4-9d78511ef3bf
+@@@LOUP_TOPIC maintainable generic response caching for a busy API
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable optimization for a high-traffic API: a generic `Endpoint[T]` class wraps any endpoint function with a per-path cache and hit counter, so endpoints returning different types share one caching implementation.
+@@@EXPLANATION
+`class Endpoint[T]` wraps a handler `fn(string): T` with a `dict[string, T]` cache and counters; `serve` returns the cached value or calls the handler once. Each endpoint instance fixes `T` (a product struct, a list of strings), and the caching code is written and tested once. Cache keys are request paths (strings).
+@@@CODE
+@mode(host.scripted)
+
+class Endpoint[T] {
+    let handler: fn(string): T;
+    var cache: dict[string, T] = {};
+    pub var hits: int = 0;
+
+    new(handler: fn(string): T) {
+        this.handler = handler;
+    }
+
+    pub modifier func serve(path: string): T {
+        match this.cache.get(path) {
+            Some(v) => {
+                this.hits = this.hits + 1;
+                return v;
+            }
+            None => {
+                let v = this.handler(path);
+                this.cache[path] = v;
+                return v;
+            }
+        }
+    }
+}
+
+struct Product {
+    sku: string;
+    cents: int;
+}
+
+let product: Endpoint[Product] = Endpoint(func(p: string) => Product(sku = p.split("/")[2], cents = 1999));
+let search: Endpoint[list[string]] = Endpoint(func(p: string) => ["result-1", "result-2"]);
+safe {
+    for (p in ["/p/MUG", "/p/MUG", "/p/TEE", "/p/MUG"]) {
+        println(product.serve(p));
+    }
+    search.serve("/s?q=mug");
+    search.serve("/s?q=mug");
+}
+
+println(i"product cache hits {$ product.hits $}, search cache hits {$ search.hits $}");
+@@@END
+@@@ROW a8e9ba21-9c6a-5cbe-835d-3156119af946
+@@@LOUP_TOPIC handling partial results generically in systems code with low memory
+@@@CHECK run
+@@@INSTRUCTION
+Show memory-efficient handling of partial failures in a systems tool that stats many paths: a generic `partition[T, E]` splits a list of `Result[T, E]` into successes and errors in a single pass.
+@@@EXPLANATION
+`partition[T, E](rs: list[Result[T, E]]): (list[T], list[E])` walks the results once and appends each to one of two lists, so there is no repeated filtering and no intermediate copies. Being generic in both the success and error types, it works for stat results with a structured error enum and for anything else that returns `Result`.
+@@@CODE
+@mode(host.scripted)
+
+enum StatErr {
+    NoSuchFile(path: string),
+    Denied(path: string),
+}
+
+func partition[T, E](rs: list[Result[T, E]]): (list[T], list[E]) {
+    var ok: list[T] = [];
+    var bad: list[E] = [];
+    for (r in rs) {
+        match r {
+            Ok(v) => ok.push(v),
+            Err(e) => bad.push(e),
+        }
+    }
+    return (ok, bad);
+}
+
+func stat(p: string): Result[(string, int), StatErr] {
+    if (p.startsWith("/root")) {
+        return Err(StatErr.Denied(path = p));
+    }
+    if (p.endsWith(".missing")) {
+        return Err(StatErr.NoSuchFile(path = p));
+    }
+    return Ok((p, p.length() * 512));
+}
+
+let (sizes, errors) = partition(["/etc/hosts", "/root/.ssh", "/tmp/a.missing", "/var/log/syslog"].map(stat));
+println(i"sized {$ sizes.length() $}: {$ sizes $}");
+println(i"errors {$ errors $}");
+@@@END

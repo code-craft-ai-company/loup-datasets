@@ -1,0 +1,1206 @@
+@@@ROW b552ad85-ee9e-5c66-8c5e-564855f9c730
+@@@LOUP_TOPIC ordering slice operations to minimize copies
+@@@CHECK run
+@@@INSTRUCTION
+How do you write "take the last 100 samples, then every 10th of those" declaratively in Loup without paying for more copying than necessary? My heart-rate logger has very little RAM.
+@@@EXPLANATION
+Each slice expression produces a new list (§1-5.3), so chaining `xs[-100:][::10]` builds a 100-element intermediate and then a 10-element result. A single slice with both bounds and a step, `xs[-100::10]`, says the same thing in one expression and allocates only the 10-element result. Both forms are equally safe: bounds clamp, so a short history simply yields fewer samples. The program computes both and counts the elements each one materializes.
+@@@CODE
+@mode(host.scripted)
+
+var beats: list[int] = [];
+for (i in 0..250) {
+    beats.push(60 + (i * 7) % 40);
+}
+
+let chained = beats[-100:][::10];
+let single = beats[-100::10];
+println(i"chained: {$ chained $} (materialized {$ 100 + chained.length() $} elements)");
+println(i"single:  {$ single $} (materialized {$ single.length() $} elements)");
+
+let shortLog = [72, 75, 71];
+println(i"short history: {$ shortLog[-100::10] $}");
+@@@END
+@@@ROW d787a5fe-9054-5972-bee9-4ac7337fb856
+@@@LOUP_TOPIC an async accessor that returns a clamped tail slice
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap an in-memory event feed for a dashboard so async callers can ask for "the last n events" without ever getting access to the feed's internal list in Loup?
+@@@EXPLANATION
+Keep the events in a private `var` field of a class and expose an `async func` that returns `this.events[-n:]`: the slice is a new list (§1-5.3) and a function's result is the caller's own value (§1-10.3), so callers may edit what they receive without touching the feed. Negative-start slices clamp, so asking for more events than exist returns them all. Recording events is a `modifier` method, called from `safe { }`. The program records events, fetches tails asynchronously, and shows the feed is unchanged after a caller edits its copy.
+@@@CODE
+@mode(host.scripted)
+
+class Feed {
+    var events: list[string] = [];
+
+    pub modifier func record(e: string): void {
+        this.events.push(e);
+    }
+
+    pub async func latest(n: int): Task[list[string]] {
+        return this.events[-n:];
+    }
+}
+
+let feed = Feed();
+safe {
+    for (e in ["deploy started", "build 412 ok", "canary 5%", "canary 50%", "deploy done"]) {
+        feed.record(e);
+    }
+}
+var tail = await feed.latest(2);
+tail[0] = "TAMPERED";
+println(i"caller copy: {$ tail $}");
+println(i"feed tail:   {$ await feed.latest(2) $}");
+println(i"ask for 10:  {$ (await feed.latest(10)).length() $} events");
+@@@END
+@@@ROW ff0bed46-49ec-57df-a238-79825b06f0cd
+@@@LOUP_TOPIC a fixed slot pool that hands out validated indices
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap a fixed pool of 8 message slots on a memory-starved gateway so callers get handles to slots instead of copies of the slot contents, while still making a bad handle impossible to misuse?
+@@@EXPLANATION
+The pool owns one pre-sized `list[string]`, so memory never grows, and hands out integer handles. Every accessor checks the handle against the pool's bounds and its free/used state before indexing, throwing a descriptive error for a stale or invalid handle; even if a check were missing, Loup's checked indexing would raise `IndexError` rather than touching another slot's memory. The class exposes mutation only through `modifier` methods, so callers mark changes with `safe { }`, and new operations can be added in the same style. The program allocates, writes, frees, and shows stale-handle detection.
+@@@CODE
+@mode(host.scripted)
+
+class SlotPool {
+    var slots: list[string] = ["", "", "", "", "", "", "", ""];
+    var used: list[bool] = [false, false, false, false, false, false, false, false];
+
+    pub modifier func acquire(): int {
+        for (i in 0..this.used.length()) {
+            if (not this.used[i]) {
+                this.used[i] = true;
+                return i;
+            }
+        }
+        throw RuntimeError("pool exhausted");
+    }
+
+    func check(h: int): void {
+        if (h < 0 or h >= this.slots.length() or not this.used[h]) {
+            throw ValueError(i"invalid or stale handle {$ h $}");
+        }
+    }
+
+    pub modifier func write(h: int, msg: string): void {
+        this.check(h);
+        this.slots[h] = msg;
+    }
+
+    pub func read(h: int): string {
+        this.check(h);
+        return this.slots[h];
+    }
+
+    pub modifier func release(h: int): void {
+        this.check(h);
+        this.used[h] = false;
+        this.slots[h] = "";
+    }
+}
+
+let pool = SlotPool();
+safe {
+    let a = pool.acquire();
+    let b = pool.acquire();
+    pool.write(a, "temp=21.5");
+    pool.write(b, "temp=22.0");
+    println(i"slot {$ a $}: {$ pool.read(a) $}, slot {$ b $}: {$ pool.read(b) $}");
+    pool.release(a);
+    try {
+        println(pool.read(a));
+    } catch (ValueError as e) {
+        println(e.message);
+    }
+    println(i"reused slot: {$ pool.acquire() $}");
+}
+@@@END
+@@@ROW 2d0c5f86-b65c-5fc1-aaa5-6db61cf7d354
+@@@LOUP_TOPIC pitfalls: silent truncation, negative starts and per-loop copies
+@@@CHECK run
+@@@INSTRUCTION
+List the common pitfalls with slices when serializing records into fixed-size frames on a memory-constrained device in Loup, and show each one next to its fix.
+@@@EXPLANATION
+Three pitfalls come up repeatedly. First, slices clamp (§1-5.3), so `buf[off:off + 16]` near the end silently returns fewer bytes; a serializer that does not compare lengths ships truncated frames. Second, a computed start that goes negative is not an error: a negative index counts from the end, so `buf[-4:12]` resolves to `buf[36:12]` and silently yields an empty list instead of an exception. Third, slicing inside a loop allocates every iteration, which on a small device can be the whole memory budget; walk indices instead. In each case the fix is to make the expectation explicit: check lengths, validate offsets, and index in place. The program demonstrates each pitfall and its fix.
+@@@CODE
+@mode(host.scripted)
+
+var buf: list[int] = [];
+for (i in 0..40) {
+    buf.push(i);
+}
+
+# Pitfall 1: clamping hides a short frame.
+let frame = buf[32:48];
+println(i"pitfall 1: asked 16, got {$ frame.length() $} bytes, no error");
+func frameAt(b: list[int], off: int, size: int): list[int] {
+    if (off < 0 or off + size > b.length()) {
+        throw ValueError(i"frame {$ off $}..{$ off + size $} does not fit {$ b.length() $} bytes");
+    }
+    return b[off:off + size];
+}
+try {
+    frameAt(buf, 32, 16);
+} catch (ValueError as e) {
+    println(i"fix 1: {$ e.message $}");
+}
+
+# Pitfall 2: a negative computed start counts from the end.
+let headerLen = 20;
+let start = 16 - headerLen;
+println(i"pitfall 2: buf[{$ start $}:12] = {$ buf[start:12] $}");
+try {
+    frameAt(buf, start, 12);
+} catch (ValueError as e) {
+    println(i"fix 2: {$ e.message $}");
+}
+
+# Pitfall 3: a slice per iteration; fix by indexing in place.
+var copies = 0;
+var sumSliced = 0;
+for (i in 0..buf.length() - 3) {
+    let w = buf[i:i + 4];
+    copies = copies + w.length();
+    sumSliced = sumSliced + w[3];
+}
+var sumIndexed = 0;
+for (i in 0..buf.length() - 3) {
+    sumIndexed = sumIndexed + buf[i + 3];
+}
+println(i"pitfall 3: copied {$ copies $} elements; fix: same sum {$ sumIndexed == sumSliced $} with none copied");
+@@@END
+@@@ROW 6ec92357-711e-54ec-8471-4d505d063484
+@@@LOUP_TOPIC pitfalls: clamped slice bounds, list get versus dict get, and slices as copies
+@@@CHECK run
+@@@INSTRUCTION
+I keep getting header-validation code wrong around slices in Loup. A packet header like `["v", "2", "gzip"]` should start with the version prefix `v`,`2`; I sometimes get short headers, sometimes look up optional fields by position, and once I "fixed" a field by editing a slice and nothing changed. What are the pitfalls here, and what declarative checks should I use instead?
+@@@EXPLANATION
+First, slice bounds are clamped rather than checked (§1-5.3): `header[0:2]` on a one-element header quietly returns one element, so `hasPrefix` tests the length before comparing element by element. Second, `xs.get(i)` on a list is the same as `xs[i]` and throws `IndexError` when `i` is out of range; only a dict's `get` returns an `Option`, so `fieldAt` checks the index and returns `Option[string]`, and the caller supplies a default with `??`. Third, a slice is a new list, so editing it leaves the source alone; to change the header, write to the header itself through an `edits` parameter (§3-2.4.9). Each predicate encodes one rule once, so the validation reads declaratively. The program shows each pitfall next to its fix: a short header fails the prefix check, a missing field yields `none`, and the edited slice leaves `header[2]` as `gzip` until `setField` changes it to `br`.
+@@@CODE
+@mode(host.scripted)
+
+## True when `xs` starts with every element of `prefix`; a short list never matches.
+func hasPrefix(xs: list[string], prefix: list[string]): bool {
+    if (xs.length() < prefix.length()) {
+        return false;
+    }
+    for (i in 0..prefix.length()) {
+        if (xs[i] != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## Positional lookup that cannot throw.
+func fieldAt(xs: list[string], i: int): Option[string] {
+    if (i < 0 or i >= xs.length()) {
+        return None;
+    }
+    return Some(xs[i]);
+}
+
+## The way to change the caller's header.
+func setField(edits xs: list[string], i: int, value: string): void {
+    xs[i] = value;
+}
+
+var header = ["v", "2", "gzip"];
+let short = ["v"];
+
+# Pitfall 1: slice bounds clamp, so a short header yields a short slice.
+println(i"pitfall: short[0:2] has {$ short[0:2].length() $} element(s)");
+println(i"fix:     hasPrefix(header) -> {$ hasPrefix(header, ["v", "2"]) $}");
+println(i"fix:     hasPrefix(short)  -> {$ hasPrefix(short, ["v", "2"]) $}");
+
+# Pitfall 2: list get is not an optional lookup.
+try {
+    println(header.get(5));
+} catch (IndexError as e) {
+    println(i"pitfall: list.get throws -> {$ e.message $}");
+}
+println(i"fix:     fieldAt(5) ?? none -> {$ fieldAt(header, 5) ?? "none" $}");
+
+# Pitfall 3: a slice is a copy; editing it does not touch the header.
+var tail = header[2:];
+tail[0] = "br";
+println(i"pitfall: edited slice, header[2] = {$ header[2] $}");
+setField(edits: header, 2, "br");
+println(i"fix:     setField, header[2] = {$ header[2] $}");
+@@@END
+@@@ROW f1029a57-0d6a-5566-ae5e-714451752112
+@@@LOUP_TOPIC pitfalls: -0 bounds, string vs bytes indexing
+@@@CHECK run
+@@@INSTRUCTION
+Quick list of slice gotchas I should check first when a memory-constrained parser misbehaves in Loup? I just found that `items[-n:]` returned everything when `n` was 0.
+@@@EXPLANATION
+`-0` is just `0`, so `items[-n:]` with `n = 0` is `items[0:]`, the whole list, not an empty tail; guard `n == 0` explicitly. Indexing a `string` gives a one-character string while indexing `bytes` gives an `int`, so code that mixes the two compares unlike types. And slices clamp while single indexes throw, so a bug shows up as short data in one place and as `IndexError` in another. The program reproduces each gotcha with its concise fix.
+@@@CODE
+@mode(host.scripted)
+
+let items = ["a", "b", "c", "d"];
+let n = 0;
+println(i"items[-n:] with n=0: {$ items[-n:] $}");
+let tail = if (n == 0) { [] } else { items[-n:] };
+println(i"guarded tail: {$ tail $}");
+
+let text = "OK";
+let raw = b"OK";
+println(i"text[0] = '{$ text[0] $}', raw[0] = {$ raw[0] $}");
+println(i"same? {$ raw.toString()[0] == text[0] $}");
+
+println(i"slice past end: {$ items[3:9] $}");
+try {
+    println(items[9]);
+} catch (IndexError as e) {
+    println(i"index past end: {$ e.message $}");
+}
+@@@END
+@@@ROW 03375032-a65d-50d6-a475-f6e423f4d264
+@@@LOUP_TOPIC slices as owned sub-ranges in thread hand-offs
+@@@CHECK run
+@@@INSTRUCTION
+How are Loup's ownership rules and slices related when a maintainable multi-threaded design hands parts of a dataset to threads? I'm refactoring a translation-memory deduplicator that currently passes the whole corpus plus offsets to each thread.
+@@@EXPLANATION
+A slice is a new value that the receiver owns outright (§1-5.3, §1-10.3); it is not a borrowed window into the corpus. That fits Loup's thread rule: a `Thread.spawnWith` closure may only capture Sendable values, and an owned list of strings is one, so each thread gets a private part it can sort or deduplicate freely. Passing the whole corpus plus offsets instead means every thread reads the same value through indices, which works but couples each worker to the global layout. The refactor gives each worker only its slice, which also makes it testable in isolation. The program deduplicates two parts and merges them.
+@@@CODE
+@mode(host.scripted)
+
+func dedupe(part: list[string]): list[string] {
+    var seen: set[string] = {};
+    var out: list[string] = [];
+    for (s in part) {
+        let key = s.trim().toLowerCase();
+        if (not seen.contains(key)) {
+            seen.add(key);
+            out.push(key);
+        }
+    }
+    return out;
+}
+
+let corpus = ["Hello", "hello ", "Goodbye", "Thanks", "thanks", "Hello", "Please", "please"];
+let mid = corpus.length() / 2;
+let left = corpus[:mid];
+let right = corpus[mid:];
+let a = Thread.spawnWith(func() => dedupe(left));
+let b = Thread.spawnWith(func() => dedupe(right));
+let merged = dedupe(a.join() + b.join());
+println(merged);
+@@@END
+@@@ROW 2535d90e-d4cb-5545-a61d-45301a3f7aef
+@@@LOUP_TOPIC borrowed ranges versus slice copies in a serializer
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of a binary serializer, I see `writeRecord(buf[off:off + 12])` for every record. How do Loup's borrowing rules relate to this, and what's the performant alternative that is just as memory-safe?
+@@@EXPLANATION
+`buf[off:off + 12]` copies 12 elements per record (§1-5.3). Loup's default `reads` parameter already borrows the caller's list without copying it (§3-2.4.9), so the cheaper signature is `writeRecord(borrow buf, off)`: the callee reads the 12 values in place, cannot modify the buffer, and every access stays bounds-checked. Copying remains the right choice only when the record must outlive or leave the call, for example when queued for another thread. The program serializes records both ways and confirms the outputs match.
+@@@CODE
+@mode(host.scripted)
+
+func encodeCopy(record: list[int]): string {
+    var parts: list[string] = [];
+    for (v in record) {
+        parts.push(i"{$ v $}");
+    }
+    return parts.join(".");
+}
+
+func encodeAt(borrow buf: list[int], off: int, size: int): string {
+    var parts: list[string] = [];
+    for (i in off..off + size) {
+        parts.push(i"{$ buf[i] $}");
+    }
+    return parts.join(".");
+}
+
+var buf: list[int] = [];
+for (i in 0..36) {
+    buf.push((i * 11) % 100);
+}
+var off = 0;
+while (off < buf.length()) {
+    let a = encodeCopy(buf[off:off + 12]);
+    let b = encodeAt(borrow buf, off, 12);
+    println(i"record at {$ off $}: same={$ a == b $} {$ b $}");
+    off = off + 12;
+}
+@@@END
+@@@ROW 55430216-83de-501d-8626-8c8a6a344837
+@@@LOUP_TOPIC thread-owned file-list slices with per-thread error handling
+@@@CHECK run
+@@@INSTRUCTION
+Explain the relationship between Loup's memory-safety model and slicing in a thread-safe CLI that hashes a list of files in parallel, where some "files" are unreadable and the errors must be handled per file.
+@@@EXPLANATION
+Each thread gets a slice of the file list, an independent value it owns (§1-5.3), and returns its results; nothing writable is shared, so there is no data race to protect against. Errors are values too: the worker catches the per-file failure and returns an error line for it instead of letting one bad file kill the whole thread, and anything it does not catch is rethrown by `join()`. The CLI then reports successes and failures in input order. The program simulates the file contents with a dictionary.
+@@@CODE
+@mode(host.scripted)
+
+let disk: dict[string, string] = {"a.txt": "alpha", "b.txt": "bravo!", "d.txt": "delta"};
+
+func hash(text: string): int {
+    var h = 7;
+    for (ch in text.chars()) {
+        h = (h * 31 + "abcdefghijklmnopqrstuvwxyz!".indexOf(ch) + 1) % 1000003;
+    }
+    return h;
+}
+
+func hashAll(names: list[string]): list[string] {
+    var out: list[string] = [];
+    for (n in names) {
+        try {
+            out.push(i"{$ n $} {$ hash(disk[n]) $}");
+        } catch (KeyError as e) {
+            out.push(i"{$ n $} ERROR unreadable");
+        }
+    }
+    return out;
+}
+
+let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+var handles: list[ThreadHandle[list[string]]] = [];
+for (t in 0..2) {
+    let mine = files[t * 3:(t + 1) * 3];
+    handles.push(Thread.spawnWith(func() => hashAll(mine)));
+}
+for (h in handles) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+@@@END
+@@@ROW 676510ea-66c9-5fdc-bbfe-761f7f046320
+@@@LOUP_TOPIC lifetime-labelled frame views over a display buffer
+@@@LIB_NAME einkrows
+@@@CHECK run
+@@@INSTRUCTION
+For an e-ink badge with a 4×8 character frame buffer stored as one string, how do lifetime labels relate to slices when I want cheap, maintainable access to individual rows for redraw diffing?
+@@@EXPLANATION
+A slice copies, so taking each row with `frame[r * 8:(r + 1) * 8]` allocates a string per row per comparison (§1-5.3). A view struct with a lifetime parameter, `Row[lifetime ~fb]` holding `borrow[~fb] frame: string` and a row index, reads the row's bytes where they lie, and the label ties each view to the frame it came from, so a view can never outlive its frame (§1-10.11). Diffing compares bytes in place, and two views from different frames carry their own labels, so comparing the old frame with the new one is checked too. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. Only the rows that changed are turned into text, in the harness.
+@@@LIB
+@mode(portable)
+
+pub const COLS: int = 8;
+
+## A view of one row of the frame string: no copy, tied to the frame's region.
+pub struct Row[lifetime ~fb] {
+    pub borrow[~fb] frame: string;
+    pub index: int;
+}
+
+pub func byteAt[lifetime ~fb](r: Row[~fb], c: int): int {
+    return r.frame.byteAt(r.index * COLS + c);
+}
+
+## Compares two rows in place, byte by byte.
+pub func sameRow[lifetime ~a, lifetime ~b](x: Row[~a], y: Row[~b]): bool {
+    for (c in 0..COLS) {
+        if (byteAt(x, c) != byteAt(y, c)) {
+            return false;
+        }
+    }
+    return true;
+}
+@@@CODE
+@mode(host.scripted)
+
+from einkrows import (Row, COLS, sameRow);
+
+func text(r: Row): string {
+    return r.frame.substring(r.index * COLS, (r.index + 1) * COLS);
+}
+
+let before = "Hi Alex " + "Room 4B " + "10:15   " + "Batt 80%";
+let after = "Hi Alex " + "Room 4C " + "10:15   " + "Batt 79%";
+for (r in 0..4) {
+    let old = Row(frame = before, index = r);
+    let fresh = Row(frame = after, index = r);
+    if (not sameRow(old, fresh)) {
+        println(i"redraw row {$ r $}: '{$ text(old) $}' -> '{$ text(fresh) $}'");
+    }
+}
+@@@END
+@@@ROW 7d42e00f-560c-5f9a-9a9e-a9bdfe9d4d73
+@@@LOUP_TOPIC why async code passes slice copies rather than labelled borrows
+@@@CHECK run
+@@@INSTRUCTION
+I'm refactoring an async analytics job and tried to give an `async func` a lifetime-labelled view into a big list, but the compiler refused. How do async functions, borrowing and slices relate in Loup, and what's the maintainable way to hand sub-ranges to async code?
+@@@EXPLANATION
+An `async func` may resume after its caller's frame has exited, so a lifetime-labelled borrow in its signature is rejected with `E_BORROW_ASYNC` (§3-2.4.2 rule 5). Two maintainable options remain: pass the whole list with the default `reads` verb plus a range, which borrows without copying for the duration of the call, or pass a slice, which is an owned copy that is valid however long the task lives (§1-5.3). Prefer the slice when the task may outlive the source or run concurrently with changes to it. The program uses both and changes the source between calls to show the slice's stability.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected: async func avg[lifetime ~a](borrow[~a] xs: list[int]): Task[int]   (E_BORROW_ASYNC)
+
+async func avgRange(xs: list[int], start: int, end: int): Task[int] {
+    var s = 0;
+    for (i in start..end) {
+        s = s + xs[i];
+    }
+    return s / (end - start);
+}
+
+async func avgOwned(part: list[int]): Task[int] {
+    var s = 0;
+    for (x in part) {
+        s = s + x;
+    }
+    return s / part.length();
+}
+
+var sessions = [30, 45, 60, 20, 90, 15];
+let firstHalf = sessions[0:3];
+sessions[0] = 300;
+println(i"range over live list: {$ await avgRange(sessions, 0, 3) $}");
+println(i"owned slice taken earlier: {$ await avgOwned(firstHalf) $}");
+@@@END
+@@@ROW 879ac48d-5452-5cd4-9d80-d8330c05b631
+@@@LOUP_TOPIC Sendable slice captures for parallel image tiles
+@@@CHECK run
+@@@INSTRUCTION
+Imperative example please: compute a histogram of 0–3 intensity levels for a 32-pixel image split into 4 tiles processed in parallel, and explain how slicing ties into Loup's rule about what threads may capture.
+@@@EXPLANATION
+A `Thread.spawnWith` closure may only capture Sendable values (§2-1.8.1). A tile cut with `pixels[t * 8:(t + 1) * 8]` is an owned `list[int]`, which is Sendable, so each thread can have its tile without any lock; a class wrapping the image would be rejected with `E_NON_SENDABLE_CAPTURE`. Each thread counts its levels into a local list and returns it, and the main thread sums the four results step by step. The memory cost is one tile copy per thread, which is the price of isolation. The program prints the per-tile and combined histograms.
+@@@CODE
+@mode(host.scripted)
+
+func levels(tile: list[int]): list[int] {
+    var h = [0, 0, 0, 0];
+    for (p in tile) {
+        h[p] = h[p] + 1;
+    }
+    return h;
+}
+
+var pixels: list[int] = [];
+for (i in 0..32) {
+    pixels.push((i * i + 3) % 4);
+}
+
+var handles: list[ThreadHandle[list[int]]] = [];
+for (t in 0..4) {
+    let tile = pixels[t * 8:(t + 1) * 8];
+    handles.push(Thread.spawnWith(func() => levels(tile)));
+}
+var total = [0, 0, 0, 0];
+for (t in 0..4) {
+    let h = handles[t].join();
+    println(i"tile {$ t $}: {$ h $}");
+    for (k in 0..4) {
+        total[k] = total[k] + h[k];
+    }
+}
+println(i"image: {$ total $}");
+@@@END
+@@@ROW 904da9de-5d16-5eb3-9006-24052f84fe4b
+@@@LOUP_TOPIC shrinking a list via edits versus rebinding a slice
+@@@CHECK run
+@@@INSTRUCTION
+For a `loghead` CLI I need a helper that keeps only the first n lines of a buffer. Should it take the list `edits` and shrink it, or return `lines[:n]`? Explain how that choice relates to Loup's ownership verbs and to scalability.
+@@@EXPLANATION
+Returning `lines[:n]` follows the default `reads` contract: the caller's list is untouched and the result is a new list of at most n lines (§1-5.3). It is the clearest option and scales well when n is small relative to the input. An `edits` parameter instead shrinks the caller's own list in place with `pop`, which allocates nothing new and is the better fit when the buffer is huge and n is close to its length; the caller must write `edits:` so the mutation is visible (§3-2.4.9). Slice assignment is not allowed on a parameter, even an `edits` one, so the in-place version uses `pop`. The program shows both.
+@@@CODE
+@mode(host.scripted)
+
+func head(lines: list[string], n: int): list[string] {
+    return lines[:n];
+}
+
+func truncateTo(edits lines: list[string], n: int): void {
+    while (lines.length() > n) {
+        lines.pop();
+    }
+}
+
+let log = ["l1", "l2", "l3", "l4", "l5"];
+println(i"head 2: {$ head(log, 2) $}, original {$ log.length() $} lines");
+
+var buffer = log;
+truncateTo(edits: buffer, 3);
+println(i"truncated buffer: {$ buffer $}");
+println(i"head 99: {$ head(log, 99).length() $} lines");
+@@@END
+@@@ROW b62f1de2-2141-56fa-b6ad-a894a4c19c71
+@@@LOUP_TOPIC E_MOVE_OUT_OF_BORROW for slices of unique values
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+In a `host.native` service I keep a `list` of `unique class` socket handles. Explain how Loup's single-ownership rules interact with slicing that list, and how to robustly wrap "close the first two sockets" without breaking ownership.
+@@@EXPLANATION
+A collection holding `unique` values is itself move-only, and copying its elements out is forbidden: `handles[0:2]` is rejected with `E_MOVE_OUT_OF_BORROW` ("cannot move the elements of `handles` out through a slice", §1-8.11), because a copy would give two owners for one socket. Elements leave the list by moving with `remove(i)` or `pop()`, and in-place reads go through `for` loops, which borrow each element. The robust wrapper therefore removes the first two handles one at a time, takes each into a closing function, and finalizes it with `del`, which requires the class to implement `Finalizable` (§1-6.11). The program shows the compile error in a comment and runs the correct version.
+@@@CODE
+@mode(host.native)
+
+unique class Socket implements Finalizable {
+    pub let fd: int;
+    new(fd: int) {
+        this.fd = fd;
+    }
+    pub func finalize(): void {
+        println(i"closed fd {$ this.fd $}");
+    }
+}
+
+func close(takes s: Socket): void {
+    del s;
+}
+
+func main(): void {
+    unique var handles: list[Socket] = [];
+    for (fd in [5, 6, 7, 8]) {
+        handles.push(Socket(fd));
+    }
+    # let first = handles[0:2];   // E_MOVE_OUT_OF_BORROW: a slice would copy unique values
+    var closed = 0;
+    while (closed < 2 and handles.length() > 0) {
+        unique let s = handles.remove(0);
+        close(takes: s);
+        closed = closed + 1;
+    }
+    for (s in handles) {
+        println(i"still open: fd {$ s.fd $}");
+    }
+}
+@@@END
+@@@ROW b95d24a4-0595-572c-8a48-faaf7efa8286
+@@@LOUP_TOPIC read-only parameters that callees may still slice
+@@@CHECK run
+@@@INSTRUCTION
+While debugging a declarative rule engine for warehouse picking, I noticed helper functions slice their `reads` list parameters (`orders[1:]`) even though they can't mutate them. Is that a contradiction? Explain how read-only borrowing and slicing fit together in Loup.
+@@@EXPLANATION
+No contradiction: a `reads` parameter forbids changing the caller's list (`E_READS_MUTATION`, §3-2.4.9), but slicing does not change it; it builds a new list owned by the callee (§1-5.3). The callee may freely modify that slice, and the caller can never observe it. This is what makes declarative helpers safe to compose: each one reads its input and returns fresh values. If a helper tries to `pop` or assign into the parameter itself, the compiler rejects it, which is often the quickest way to find the helper that was "secretly" mutating state. The program chains three rule helpers and shows the original orders unchanged.
+@@@CODE
+@mode(host.scripted)
+
+struct Pick {
+    sku: string;
+    aisle: int;
+    qty: int;
+}
+
+func skipFirst(orders: list[Pick]): list[Pick] {
+    var rest = orders[1:];
+    rest.sort(func(a: Pick, b: Pick) => a.aisle - b.aisle);
+    return rest;
+}
+
+func bulkOnly(orders: list[Pick], minQty: int): list[Pick] {
+    var out: list[Pick] = [];
+    for (o in orders) {
+        if (o.qty >= minQty) {
+            out.push(o);
+        }
+    }
+    return out;
+}
+
+func route(orders: list[Pick]): string {
+    var stops: list[string] = [];
+    for (o in orders) {
+        stops.push(i"{$ o.sku $}@{$ o.aisle $}");
+    }
+    return stops.join(" -> ");
+}
+
+let orders = [
+    Pick(sku = "urgent-1", aisle = 9, qty = 1),
+    Pick(sku = "bolt", aisle = 7, qty = 40),
+    Pick(sku = "nut", aisle = 2, qty = 60),
+    Pick(sku = "cap", aisle = 4, qty = 3),
+];
+println(route(bulkOnly(skipFirst(orders), 10)));
+println(i"original first order still {$ orders[0].sku $}, aisle order {$ orders[1].aisle $},{$ orders[2].aisle $}");
+@@@END
+@@@ROW ea743c36-5745-5473-816f-93c3c7721ce8
+@@@LOUP_TOPIC borrowed input, owned slice output
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: in a Loup library function `firstPage(borrow results, n)`, the input is borrowed but the return value is a slice. How are those two ownership facts related, and why can't the returned page dangle?
+@@@EXPLANATION
+`borrow` means the callee uses the caller's list only during the call, read-only and without copying (§3-2.4.1). The slice `results[:n]` it returns is a brand-new list (§1-5.3), owned by the caller once returned, so it has no link back to the borrowed input and cannot dangle when that input changes or goes away. That is the general Loup pattern: borrow in, owned values out; only a function with explicit lifetime labels can return something tied to its input. The program returns a page and then clears the source.
+@@@CODE
+@mode(host.scripted)
+
+func firstPage(borrow results: list[string], n: int): list[string] {
+    return results[:n];
+}
+
+var results = ["doc-17", "doc-03", "doc-88", "doc-41"];
+let page = firstPage(borrow results, 2);
+results.clear();
+println(i"page {$ page $} survives; source now has {$ results.length() $} items");
+@@@END
+@@@ROW ec159e16-ea58-525f-9e89-bc02034a51bf
+@@@LOUP_TOPIC returning a lifetime-labelled borrow instead of a copy
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging allocations in a string library: `longestToken(a, b)` returns a copy of one of its arguments. How do Loup lifetimes relate to slices here, and how do I make it zero-cost while keeping the compiler's guarantees?
+@@@EXPLANATION
+Returning `a[0:]` or a concatenation produces a new string; a slice is always a copy (§1-5.3). To return one of the arguments without copying, declare a lifetime: `func longestToken[lifetime ~t](borrow[~t] a: string, borrow[~t] b: string): borrow[~t] string`. The result is a borrow tied to both arguments' region; the compiler checks callers don't keep it longer than the arguments and then erases the labels (§3-2.4.2). Note the difference from an inferred-lifetime struct, which may not be returned without such an annotation (`E_INFERRED_LIFETIME_RETURN`). The program shows both functions giving the same answer.
+@@@CODE
+@mode(host.scripted)
+
+func longestCopy(a: string, b: string): string {
+    if (a.length() >= b.length()) {
+        return a[0:];
+    }
+    return b[0:];
+}
+
+func longestToken[lifetime ~t](borrow[~t] a: string, borrow[~t] b: string): borrow[~t] string {
+    if (a.length() >= b.length()) {
+        return a;
+    }
+    return b;
+}
+
+let x = "identifier_with_long_name";
+let y = "short";
+println(i"copy:   {$ longestCopy(x, y) $}");
+println(i"borrow: {$ longestToken(x, y) $}");
+@@@END
+@@@ROW f4fc0de5-0646-5c5c-83e8-04186a413c41
+@@@LOUP_TOPIC deterministic orchestration of thread results over slices
+@@@CHECK run
+@@@INSTRUCTION
+In an imperative multi-threaded batch job that cleans postal codes, how do slices relate to memory safety and to the order in which I collect results? I need the output in exactly the input order.
+@@@EXPLANATION
+Each thread receives a slice it owns (§1-5.3), so threads cannot see each other's data; ordering is then a matter of orchestration, not of synchronization. Keeping the handles in a list in the order the slices were cut and joining them in that order reassembles the output deterministically, regardless of which thread finishes first. Clamped bounds let the last batch be short. The program cleans 7 codes in batches of 3 and prints them in input order.
+@@@CODE
+@mode(host.scripted)
+
+func clean(codes: list[string]): list[string] {
+    var out: list[string] = [];
+    for (c in codes) {
+        out.push(c.replace(" ", "").toUpperCase());
+    }
+    return out;
+}
+
+let codes = ["sw1a 1aa", "ec1a 1bb", " w1a0ax", "m1 1ae", "b33 8th", "cr2 6xh", "dn55 1pt"];
+var handles: list[ThreadHandle[list[string]]] = [];
+var i = 0;
+while (i < codes.length()) {
+    let batch = codes[i:i + 3];
+    handles.push(Thread.spawnWith(func() => clean(batch)));
+    i = i + 3;
+}
+var output: list[string] = [];
+for (h in handles) {
+    output = output + h.join();
+}
+for (k in 0..codes.length()) {
+    println(i"{$ k $}: '{$ codes[k] $}' -> {$ output[k] $}");
+}
+@@@END
+@@@ROW fafcdd31-1b5d-5ed1-aee8-80c630954741
+@@@LOUP_TOPIC borrow parameters reject in-place slice mutation
+@@@CHECK run
+@@@INSTRUCTION
+Code review validation question: a teammate claims a `borrow` parameter is "zero-cost but unsafe because the callee could truncate my list". Is that true in Loup? Show what the compiler allows a borrowing function to do with slices and what it rejects.
+@@@EXPLANATION
+It is not true. A `borrow` parameter is zero-cost (no copy, no reference counting) and read-only: calling `pop`, `push`, `clear` or assigning an element is rejected with `E_READS_MUTATION` (§3-2.4.1, §3-2.4.9), and slice assignment is only valid on a `var` binding, never on a parameter (§1-5.3). What the callee may do is take slices, which are new lists of its own (§1-5.3), so the caller's list can never be truncated through a borrow. The program shows a borrowing function slicing its input while the caller's list stays intact, with the rejected operation quoted in a comment.
+@@@CODE
+@mode(host.scripted)
+
+func summarize(borrow readings: list[int]): string {
+    # readings.pop();   // E_READS_MUTATION: parameter 'readings' is a `reads` borrow and cannot be mutated
+    var recent = readings[-3:];
+    recent.push(0);
+    return i"recent (own copy, modified) {$ recent $}";
+}
+
+let readings = [17, 19, 23, 29, 31];
+println(summarize(borrow readings));
+println(i"caller still has {$ readings.length() $} readings: {$ readings $}");
+@@@END
+@@@ROW 0071eaa1-30ce-5a24-9903-3038dbb81a84
+@@@LOUP_TOPIC extracting diff hunks with line-range slices
+@@@CHECK run
+@@@INSTRUCTION
+Code-review bot step, in Loup: given a file's lines and a list of changed ranges (start, end), extract each hunk with 1 line of context, declaratively, without ever indexing outside the file.
+@@@EXPLANATION
+Each hunk is `lines[start - 1 - ctx:end + ctx]` adjusted so the start never goes negative (a negative start would count from the end); the end can safely overshoot because slices clamp (§1-5.3). Expressing hunks as data (a list of ranges) and mapping them through one slicing function keeps the bot declarative, and the file's lines are only read. The program extracts three hunks, one touching the end of the file.
+@@@CODE
+@mode(host.scripted)
+
+func hunk(lines: list[string], start: int, end: int, ctx: int): list[string] {
+    let from0 = if (start - 1 - ctx < 0) { 0 } else { start - 1 - ctx };
+    return lines[from0:end + ctx];
+}
+
+let file = ["import os", "", "def main():", "    x = 1", "    y = 2", "    print(x + y)", "", "main()"];
+let changed = [(1, 1), (4, 5), (8, 8)];
+for ((s, e) in changed) {
+    println(i"@@ {$ s $}-{$ e $} @@");
+    for (line in hunk(file, s, e, 1)) {
+        println(i"  |{$ line $}");
+    }
+}
+@@@END
+@@@ROW 0403d65b-c2be-5b99-b07b-04a5c1a81570
+@@@LOUP_TOPIC a bytes reader with bounds-checked read(n)
+@@@CHECK run
+@@@INSTRUCTION
+Show me a low-level example of wrapping a `bytes` buffer in a reader class for a file-format library: `u8()`, `u16()` and `read(n)` that advance a position and fail cleanly on truncated input.
+@@@EXPLANATION
+The reader holds the `bytes` and a position. `read(n)` returns `this.data[pos:pos + n]`, a new `bytes` value (§1-5.3), and checks its length before advancing, because clamping would otherwise hide truncation; `u8` indexes with checked access, which would throw `IndexError` anyway but is converted into a clearer `ValueError` with the offset. Advancing the position is a `modifier`, so callers use `safe { }`. The program parses a tiny header and then hits a truncated field.
+@@@CODE
+@mode(host.scripted)
+
+class Reader {
+    let data: bytes;
+    pub var pos: int = 0;
+
+    new(data: bytes) {
+        this.data = data;
+    }
+
+    pub modifier func read(n: int): bytes {
+        let part = this.data[this.pos:this.pos + n];
+        if (part.length() != n) {
+            throw ValueError(i"need {$ n $} bytes at offset {$ this.pos $}, {$ part.length() $} left");
+        }
+        this.pos = this.pos + n;
+        return part;
+    }
+
+    pub modifier func u8(): int {
+        return this.read(1)[0];
+    }
+
+    pub modifier func u16(): int {
+        let b = this.read(2);
+        return (b[0] << 8) | b[1];
+    }
+}
+
+let r = Reader(b"IMG\x01\x02\x80\x00\x40ab");
+safe {
+    println(i"magic {$ r.read(3).toString() $}, version {$ r.u8() $}");
+    println(i"width {$ r.u16() $}, height {$ r.u16() $}");
+    try {
+        println(r.read(4).toHex());
+    } catch (ValueError as e) {
+        println(i"truncated: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 06cfa6d0-961b-5691-bb0a-6be4cdb6cc89
+@@@LOUP_TOPIC zero-copy NMEA field views with a lifetime parameter
+@@@LIB_NAME nmea
+@@@CHECK run
+@@@INSTRUCTION
+Porting tracker firmware: wrap a GPS NMEA sentence (`$GPGGA,123519,4807.038,N,01131.000,E,1,08,...`) in zero-copy field views for a tracker firmware port, where only the fields actually used are converted to strings.
+@@@EXPLANATION
+A `struct NmeaField[lifetime ~s]` with a `borrow[~s] sentence: string` and start/end offsets refers into the sentence rather than copying it (§1-10.11). A function `field[lifetime ~s](borrow[~s] sentence, n)` walks the bytes to the n-th comma and returns a view tied to the sentence, so the compiler rejects any use of a field after its sentence is gone (§3-2.4.2). Numeric fields are converted straight from the borrowed bytes; text is only produced for fields someone prints. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns.
+@@@LIB
+@mode(portable)
+
+pub const COMMA: int = 44;
+
+pub struct NmeaField[lifetime ~s] {
+    pub borrow[~s] sentence: string;
+    pub start: int;
+    pub end: int;
+}
+
+pub func field[lifetime ~s](borrow[~s] sentence: string, n: int): NmeaField[~s] {
+    var start = 0;
+    var count = 0;
+    for (i in 0..sentence.byteLength()) {
+        if (sentence.byteAt(i) == COMMA) {
+            if (count == n) {
+                return NmeaField(sentence = sentence, start = start, end = i);
+            }
+            count = count + 1;
+            start = i + 1;
+        }
+    }
+    return NmeaField(sentence = sentence, start = start, end = sentence.byteLength());
+}
+
+## Converts a numeric field in place; only fields that are needed are converted.
+pub func integer[lifetime ~s](f: NmeaField[~s]): int {
+    var v = 0;
+    for (i in f.start..f.end) {
+        v = v * 10 + (f.sentence.byteAt(i) - 48);
+    }
+    return v;
+}
+@@@CODE
+@mode(host.scripted)
+
+from nmea import (NmeaField, field, integer);
+
+func text(f: NmeaField): string {
+    return f.sentence.substring(f.start, f.end);
+}
+
+let gga = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M";
+let time = field(gga, 1);
+let lat = field(gga, 2);
+let sats = field(gga, 7);
+println(i"time {$ text(time) $} (bytes {$ time.start $}..{$ time.end $})");
+println(i"lat {$ text(lat) $} {$ text(field(gga, 3)) $}");
+println(i"satellites {$ integer(sats) $}");
+@@@END
+@@@ROW 06f7923d-8ab8-5710-8bdc-29e0a7ef940d
+@@@LOUP_TOPIC merging sorted runs with cursors instead of slices
+@@@CHECK run
+@@@INSTRUCTION
+Show how you'd refactor a merge of two sorted price lists, written as "compare heads, then recurse on `a[1:]` or `b[1:]`", into a version that scales to long lists under a memory cap.
+@@@EXPLANATION
+The recursive version copies the remaining list on every step, because each `a[1:]` is a new list (§1-5.3), giving quadratic copying and deep recursion. The refactor walks both lists with two integer cursors and pushes into one output list, so the only allocation is the result. The loop condition keeps both cursors in range and, since every index is checked, any mistake would raise `IndexError` rather than misread. The program merges both ways on short input and the cursor version on long input.
+@@@CODE
+@mode(host.scripted)
+
+func mergeRecursive(a: list[int], b: list[int]): list[int] {
+    if (a.length() == 0) {
+        return b;
+    }
+    if (b.length() == 0) {
+        return a;
+    }
+    if (a[0] <= b[0]) {
+        return [a[0]] + mergeRecursive(a[1:], b);
+    }
+    return [b[0]] + mergeRecursive(a, b[1:]);
+}
+
+func merge(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    while (i < a.length() and j < b.length()) {
+        if (a[i] <= b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else {
+            out.push(b[j]);
+            j = j + 1;
+        }
+    }
+    return out + a[i:] + b[j:];
+}
+
+println(mergeRecursive([199, 450, 999], [250, 300, 1200]));
+println(merge([199, 450, 999], [250, 300, 1200]));
+var evens: list[int] = [];
+var odds: list[int] = [];
+for (k in 0..3000) {
+    evens.push(k * 2);
+    odds.push(k * 2 + 1);
+}
+let big = merge(evens, odds);
+println(i"merged {$ big.length() $} prices, last {$ big[big.length() - 1] $}");
+@@@END
+@@@ROW 107a775e-1d4b-59f6-b38a-c72adf88085f
+@@@LOUP_TOPIC route matching with prefix checks and parameter slices
+@@@CHECK run
+@@@INSTRUCTION
+Refactor a web server's route table from hard-coded `parts[2]` lookups into an extensible matcher, where route patterns like `/users/:id/orders/:order` capture parameters and mismatched segment counts never cause an out-of-range read.
+@@@EXPLANATION
+Splitting both the pattern and the path into segments and comparing them pairwise only after checking that the segment counts are equal means every subsequent index is in range; Loup would throw `IndexError` otherwise, but the explicit check turns that into a clean "no match". Segments starting with `:` capture the corresponding path segment into a dictionary, using the slice `seg[1:]` for the parameter name. New routes are added as data. The program matches three requests against two patterns.
+@@@CODE
+@mode(host.scripted)
+
+func matchRoute(pattern: string, path: string): Option[dict[string, string]] {
+    let ps = pattern.split("/")[1:];
+    let xs = path.split("/")[1:];
+    if (ps.length() != xs.length()) {
+        return None;
+    }
+    var params: dict[string, string] = {};
+    for (i in 0..ps.length()) {
+        if (ps[i].startsWith(":")) {
+            params[ps[i][1:]] = xs[i];
+        } else if (ps[i] != xs[i]) {
+            return None;
+        }
+    }
+    return Some(params);
+}
+
+let routes = ["/users/:id", "/users/:id/orders/:order"];
+for (path in ["/users/42", "/users/42/orders/A17", "/users/42/orders"]) {
+    var matched = false;
+    for (r in routes) {
+        match matchRoute(r, path) {
+            Some(p) => {
+                println(i"{$ path $} -> {$ r $} {$ p $}");
+                matched = true;
+            },
+            None => {},
+        }
+    }
+    if (not matched) {
+        println(i"{$ path $} -> 404");
+    }
+}
+@@@END
+@@@ROW 12943f77-9517-5488-a91d-9931f6fc005b
+@@@LOUP_TOPIC CSV quoting that slices only runs between special characters
+@@@CHECK run
+@@@INSTRUCTION
+Show a zero-cost-minded CSV field serializer for a production export: it must double any `"` inside a value and wrap values containing commas or quotes in quotes, while copying as little as possible.
+@@@EXPLANATION
+Values without special characters are returned as they are, with no copy at all. For values that need quoting, the serializer scans with indices and appends whole runs between quotes using one slice per run (`value[runStart:i]`), rather than appending character by character. Slices clamp and indexes are checked, so the scanner cannot read past the value (§1-5.3). The program serializes four values, including one with embedded quotes.
+@@@CODE
+@mode(host.scripted)
+
+func csvField(value: string): string {
+    if (not value.contains(",") and not value.contains("\"")) {
+        return value;
+    }
+    var out = "\"";
+    var runStart = 0;
+    for (i in 0..value.length()) {
+        if (value[i] == "\"") {
+            out = out + value[runStart:i + 1] + "\"";
+            runStart = i + 1;
+        }
+    }
+    out = out + value[runStart:] + "\"";
+    return out;
+}
+
+let row = ["42", "Acme, Inc.", "the \"best\" widgets", "plain"];
+var fields: list[string] = [];
+for (v in row) {
+    fields.push(csvField(v));
+}
+println(fields.join(","));
+@@@END
+@@@ROW 1cb17e2d-f5a5-5936-bad4-5f895d44f9d3
+@@@LOUP_TOPIC a bump arena handing out offset ranges
+@@@CHECK run
+@@@INSTRUCTION
+Sketch a small bump arena in Loup: one 64-cell list, `alloc(n)` returns an (offset, length) range, `view(range)` returns its contents, and the arena must refuse requests that would overflow. Make it easy to extend with a `reset()`.
+@@@EXPLANATION
+The arena owns one fixed list and a `top` index; `alloc` checks `top + n <= capacity` before handing out a range, so the arena can never grow or overlap regions. `view` returns `cells[offset:offset + length]`, a copy, so callers cannot write into the arena behind its back; writes go through a `modifier` that validates the range. Adding `reset()` is one more `modifier` that sets `top` back to 0. The program allocates two regions, writes into one, and shows the overflow refusal.
+@@@CODE
+@mode(host.scripted)
+
+struct Region {
+    offset: int;
+    length: int;
+}
+
+class Arena {
+    var cells: list[int] = [];
+    var top: int = 0;
+
+    new(capacity: int) {
+        for (i in 0..capacity) {
+            this.cells.push(0);
+        }
+    }
+
+    pub modifier func alloc(n: int): Region {
+        if (n <= 0 or this.top + n > this.cells.length()) {
+            throw RuntimeError(i"cannot allocate {$ n $}: {$ this.cells.length() - this.top $} cells free");
+        }
+        let r = Region(offset = this.top, length = n);
+        this.top = this.top + n;
+        return r;
+    }
+
+    pub modifier func fill(r: Region, value: int): void {
+        for (i in r.offset..r.offset + r.length) {
+            this.cells[i] = value;
+        }
+    }
+
+    pub func view(r: Region): list[int] {
+        return this.cells[r.offset:r.offset + r.length];
+    }
+
+    pub modifier func reset(): void {
+        this.top = 0;
+    }
+}
+
+let arena = Arena(64);
+safe {
+    let a = arena.alloc(4);
+    let b = arena.alloc(40);
+    arena.fill(a, 7);
+    println(i"a at {$ a.offset $}: {$ arena.view(a) $}; b at {$ b.offset $}, {$ b.length $} cells");
+    try {
+        arena.alloc(30);
+    } catch (RuntimeError as e) {
+        println(e.message);
+    }
+    arena.reset();
+    println(i"after reset: {$ arena.alloc(30).offset $}");
+}
+@@@END
+@@@ROW 1fd8f82b-6287-5fe9-bb3a-9f2c02e97f18
+@@@LOUP_TOPIC trimming a chat history to a token budget with tail slices
+@@@CHECK run
+@@@INSTRUCTION
+Our chatbot must manage its conversation history under a hard token budget: keep the system prompt plus as many of the most recent messages as fit in 40 tokens, without mutating the stored history.
+@@@EXPLANATION
+The function reads the history (a `reads` parameter), walks it backwards with indices to find how many recent messages fit, and returns `[history[0]] + history[history.length() - k:]`. Using index arithmetic to decide and one tail slice to materialize means only the kept messages are copied (§1-5.3); the stored history is untouched because a `reads` parameter cannot be mutated. If even one message does not fit, `k` is 0 and the guard avoids the `-0` slice that would return everything. The program trims a history at two budgets.
+@@@CODE
+@mode(host.scripted)
+
+func tokens(msg: string): int {
+    return msg.split(" ").length();
+}
+
+func fitToBudget(history: list[string], budget: int): list[string] {
+    var used = tokens(history[0]);
+    var k = 0;
+    var i = history.length() - 1;
+    while (i > 0 and used + tokens(history[i]) <= budget) {
+        used = used + tokens(history[i]);
+        k = k + 1;
+        i = i - 1;
+    }
+    if (k == 0) {
+        return [history[0]];
+    }
+    return [history[0]] + history[history.length() - k:];
+}
+
+let history = [
+    "system: you are a concise travel assistant",
+    "user: I want to visit Lisbon in spring",
+    "assistant: April and May are mild with fewer crowds and good light",
+    "user: what about food",
+    "assistant: try pasteis de nata and grilled sardines near Alfama",
+    "user: and day trips",
+];
+for (budget in [40, 12]) {
+    let kept = fitToBudget(history, budget);
+    println(i"budget {$ budget $}: keep {$ kept.length() $} messages, last = '{$ kept[kept.length() - 1] $}'");
+}
+println(i"stored history still {$ history.length() $} messages");
+@@@END
+@@@ROW 2457e6f9-996d-567d-8da5-361ba8620e54
+@@@LOUP_TOPIC trimming both ends of a buffer in place
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative, allocation-free way to strip leading and trailing zero samples from a recording held in a list, in place, when memory is too tight for `samples[a:b]` to make a second copy.
+@@@EXPLANATION
+The function takes the recording `edits`, a mutable borrow of the caller's list (§3-2.4.9). Trailing zeros are removed with `pop()`. Leading zeros are removed by shifting the remaining samples down with indexed writes and then popping the now-duplicated tail, which never allocates. Every access is bounds-checked, so a mistake raises `IndexError` rather than corrupting memory. The program trims a recording and reports how many samples were removed from each end.
+@@@CODE
+@mode(host.scripted)
+
+func trimZeros(edits samples: list[int]): (int, int) {
+    var tail = 0;
+    while (samples.length() > 0 and samples[samples.length() - 1] == 0) {
+        samples.pop();
+        tail = tail + 1;
+    }
+    var lead = 0;
+    while (lead < samples.length() and samples[lead] == 0) {
+        lead = lead + 1;
+    }
+    if (lead > 0) {
+        for (i in lead..samples.length()) {
+            samples[i - lead] = samples[i];
+        }
+        for (i in 0..lead) {
+            samples.pop();
+        }
+    }
+    return (lead, tail);
+}
+
+var rec = [0, 0, 0, 12, -40, 33, 0, 7, 0, 0];
+let (lead, tail) = trimZeros(edits: rec);
+println(i"removed {$ lead $} leading and {$ tail $} trailing zeros: {$ rec $}");
+var silent = [0, 0, 0];
+println(i"all-silent recording: {$ trimZeros(edits: silent) $} -> {$ silent $}");
+@@@END
+@@@ROW 25b9e95b-8080-5f02-ba5b-f916a912dbfa
+@@@LOUP_TOPIC parallel rendering of record slices into text lines
+@@@CHECK run
+@@@INSTRUCTION
+Serialize 10 sensor records to `key=value` lines across several threads, scalable to more threads, with the output identical to a single-threaded run.
+@@@EXPLANATION
+Each thread renders one slice of the records (§1-5.3) into a `list[string]` and returns it; the main thread concatenates the returned lists in handle order, so the output is deterministic and equals the sequential rendering. Records are structs, which are values, so a slice of them is fully independent of the source and safe to hand to a thread. The thread count is a parameter, with ceiling division so no records are dropped. The program renders with 3 threads and compares against 1.
+@@@CODE
+@mode(host.scripted)
+
+struct Rec {
+    id: int;
+    celsius: int;
+}
+
+func render(recs: list[Rec]): list[string] {
+    var out: list[string] = [];
+    for (r in recs) {
+        out.push(i"sensor={$ r.id $} temp={$ r.celsius $}");
+    }
+    return out;
+}
+
+func renderParallel(recs: list[Rec], threads: int): list[string] {
+    let per = (recs.length() + threads - 1) / threads;
+    var handles: list[ThreadHandle[list[string]]] = [];
+    for (t in 0..threads) {
+        let part = recs[t * per:(t + 1) * per];
+        handles.push(Thread.spawnWith(func() => render(part)));
+    }
+    var lines: list[string] = [];
+    for (h in handles) {
+        lines = lines + h.join();
+    }
+    return lines;
+}
+
+var recs: list[Rec] = [];
+for (i in 0..10) {
+    recs.push(Rec(id = 100 + i, celsius = 18 + (i * 3) % 7));
+}
+let three = renderParallel(recs, 3);
+println(three[0:3].join("\n"));
+println(i"... {$ three.length() $} lines; identical to 1 thread: " +
+    i"{$ three.join("\n") == renderParallel(recs, 1).join("\n") $}");
+@@@END
+@@@ROW 4432468a-38fc-5744-8e2a-e895d2123f6a
+@@@LOUP_TOPIC a framing buffer that emits complete frames by slicing
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example of a library class that manages a receive buffer for a newline-delimited protocol: callers append arbitrary chunks, and the class returns complete lines while keeping any partial remainder.
+@@@EXPLANATION
+The class keeps a private `pending` string. Each `feed` appends the chunk, then repeatedly finds a newline and splits the buffer into `pending[:nl]` (a complete line) and `pending[nl + 1:]` (the rest); both slices are new strings (§1-5.3), so returned lines are independent of the buffer. Because slices clamp, a newline at the very end leaves an empty remainder rather than an error. `feed` is a `modifier`, so callers mark it with `safe { }`. The program feeds three chunks that split lines at awkward places.
+@@@CODE
+@mode(host.scripted)
+
+class LineFramer {
+    var pending: string = "";
+
+    pub modifier func feed(chunk: string): list[string] {
+        this.pending = this.pending + chunk;
+        var lines: list[string] = [];
+        var nl = this.pending.indexOf("\n");
+        while (nl >= 0) {
+            lines.push(this.pending[:nl]);
+            this.pending = this.pending[nl + 1:];
+            nl = this.pending.indexOf("\n");
+        }
+        return lines;
+    }
+
+    pub func remainder(): string {
+        return this.pending;
+    }
+}
+
+let framer = LineFramer();
+safe {
+    for (chunk in ["PING 1\nPI", "NG 2\nSTATUS", " ok\nPART"]) {
+        println(i"feed '{$ chunk.replace("\n", "\\n") $}' -> {$ framer.feed(chunk) $}");
+    }
+}
+println(i"remainder: '{$ framer.remainder() $}'");
+@@@END

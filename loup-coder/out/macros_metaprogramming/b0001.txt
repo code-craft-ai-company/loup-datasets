@@ -1,0 +1,1330 @@
+@@@ROW 02590b9f-f7f1-5987-ab3d-8b72cee8001e
+@@@LOUP_TOPIC decorator-style wrapping with higher-order functions
+@@@CHECK run
+@@@INSTRUCTION
+Our storefront gateway in Loup fans each request out to several handlers, started as concurrent tasks. I want every handler timed and logged the way a decorator attribute would do it, without editing each handler body. What is the idiomatic way to attach this cross-cutting behaviour as a reusable wrapper, and how does it combine with handlers whose tasks run concurrently?
+@@@EXPLANATION
+A Loup decorator (§1-7.6) is just a function that takes the target and returns its replacement, so the wrapper is written as a plain higher-order function and applied where the handler is bound: `instrumented` takes a name and a handler and returns a new `fn(string): string` that logs around the call. Because the wrapper is an ordinary value, it composes with structured concurrency without special cases: each wrapped handler is passed to an `async func`, both tasks are started before either is awaited (§2-1), and the handler awaits them in order. Keep the wrapper pure apart from its log line, so running it from several tasks needs no locking.
+@@@CODE
+@mode(host.scripted)
+
+func instrumented(name: string, handler: fn(string): string): fn(string): string {
+    return func(req: string): string {
+        let reply = handler(req);
+        println(i"[{$ name $}] {$ req $} -> {$ reply.length() $} chars");
+        return reply;
+    };
+}
+
+let listProducts = instrumented("products", func(q: string): string => i"sku-1,sku-2 for {$ q $}");
+let showCart = instrumented("cart", func(user: string): string => i"cart of {$ user $}: 3 items");
+
+async func serve(handler: fn(string): string, req: string): Task[string] {
+    return handler(req);
+}
+
+async func handleBurst(): Task[void] {
+    let productsTask = serve(listProducts, "running shoes");
+    let cartTask = serve(showCart, "user-17");
+    println(await productsTask);
+    println(await cartTask);
+}
+
+await handleBurst();
+@@@END
+
+@@@ROW 20dadfc5-b3ee-50c2-b45a-22f48d55b017
+@@@LOUP_TOPIC hand-written encoders in place of serialization field annotations
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a log shipper where four worker threads each turn a slice of `Event` records into pipe-delimited wire lines. The wire format is fixed by a downstream parser, so I want the field order spelled out explicitly in my code rather than derived. What practices keep the encoding consistent and scalable when every thread runs it?
+@@@EXPLANATION
+Auto-derived `Serializable` (§4-1.4) produces a structured `Value`, not an arbitrary pipe-delimited line, so a fixed external format like this one is best written by hand. The scalable practice is to put the whole wire format in one pure function, `encodeEvent`, so the field order exists in exactly one place and every thread calls the same code. Each `Thread.spawnWith` worker encodes its own slice and returns a `list[string]`; nothing is shared or mutated across threads, and the main thread joins the handles and concatenates in a fixed order, so the output is deterministic. If the format ever changes, `encodeEvent` is the single function to edit.
+@@@CODE
+@mode(host.scripted)
+
+struct Event {
+    ts: int;
+    level: string;
+    msg: string;
+}
+
+func encodeEvent(e: Event): string {
+    let safeMsg = e.msg.replace("|", "/");
+    return i"{$ e.ts $}|{$ e.level $}|{$ safeMsg $}";
+}
+
+func encodeSlice(events: list[Event]): list[string] {
+    var lines: list[string] = [];
+    for (e in events) {
+        lines.push(encodeEvent(e));
+    }
+    return lines;
+}
+
+var events: list[Event] = [];
+for (i in 0..8) {
+    let level = if (i % 3 == 0) { "WARN" } else { "INFO" };
+    events.push(Event(ts = 1700 + i, level = level, msg = i"tick {$ i $} | ok"));
+}
+
+var handles: list[ThreadHandle[list[string]]] = [];
+for (w in 0..4) {
+    let part = events[w * 2:w * 2 + 2];
+    handles.push(Thread.spawnWith(func() => encodeSlice(part)));
+}
+
+for (h in handles) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW 231923ae-3ea9-5005-af6c-31826076c890
+@@@LOUP_TOPIC registration macros that declare and register a function
+@@@CHECK run
+@@@INSTRUCTION
+Design question for a nightly batch runner: new jobs should be added by writing one declaration, and the runner should pick them up and execute them on separate threads. In Loup, how can a macro play the role of a "register this job" attribute, and what keeps that registry extensible and safe once the jobs run on worker threads?
+@@@EXPLANATION
+A Loup macro can emit a declaration and a statement together (§1-17): `job!(name, body)` declares `func name(): int` and pushes it onto the module-level `jobs` list, so adding a job is one line, much like an attribute that registers a function. The free name `jobs` resolves in the macro's home module, which is this module, so the expansion can see it; the function name is a name splice and stays the caller's, so `nightlyReport` remains callable directly. For thread safety, the registry is only appended to during module setup; the workers receive a function value each and return their result through `join()`, so no thread writes shared state. Extending the runner means adding another `job!` line, nothing else.
+@@@CODE
+@mode(host.scripted)
+
+var jobs: list[(string, fn(): int)] = [];
+
+macro job(name, body) {
+    quote {
+        func ${name}(): int {
+            return ${body};
+        }
+        jobs.push((i"{$ jobs.length() $}", ${name}));
+    }
+}
+
+job!(compactIndex, 3 * 14);
+job!(purgeSessions, 128 - 28);
+job!(nightlyReport, [5, 10, 20].length());
+
+var handles: list[ThreadHandle[int]] = [];
+for ((id, run) in jobs) {
+    handles.push(Thread.spawnWith(func() => run()));
+}
+
+var i = 0;
+for (h in handles) {
+    println(i"job {$ i $} finished with {$ h.join() $}");
+    i = i + 1;
+}
+println(i"direct call: {$ nightlyReport() $}");
+@@@END
+
+@@@ROW 2f48735b-e191-524a-91bc-a0fa5d2b840f
+@@@LOUP_TOPIC statement macros wrapping try/catch in async code
+@@@CHECK run
+@@@INSTRUCTION
+Inside an `async func` that pulls exchange rates, I keep writing the same try/catch-with-fallback block around risky statements. Can I wrap that pattern once, attribute-style, with a Loup macro so it stays safe in async code? I know a `quote` body cannot contain `await` at its top level, so show where the awaits go.
+@@@EXPLANATION
+A statement-list macro can package the try/catch shape: `safely!(stmt, fallback)` splices the risky statement into a `try` block and the fallback into the `catch`, so every use gets the same recovery and log line. The macro is expanded before type checking, so the result is checked exactly like hand-written code. §1-17 forbids a top-level `await` inside a `quote` body (`E_AWAIT_NOT_ASYNC`), because a quote is not an async context; the safe pattern is to `await` outside the macro and wrap only the synchronous step that can fail, as `loadRates` does. Hygiene keeps the `e` the macro binds in `catch` from clashing with any caller variable named `e`.
+@@@CODE
+@mode(host.scripted)
+
+macro safely(stmt, fallback) {
+    quote {
+        try {
+            ${stmt};
+        } catch (Exception as e) {
+            println(i"recovered: {$ e.message $}");
+            ${fallback};
+        }
+    }
+}
+
+async func fetchRaw(pair: string): Task[string] {
+    if (pair == "EUR/XYZ") {
+        return "n/a";
+    }
+    return "1084";
+}
+
+func parseMilli(text: string): int {
+    if (text == "n/a") {
+        throw ValueError(i"no quote: {$ text $}");
+    }
+    return text.toInt();
+}
+
+async func loadRates(pairs: list[string]): Task[void] {
+    for (pair in pairs) {
+        let raw = await fetchRaw(pair);
+        var milli = 0;
+        safely!(milli = parseMilli(raw), milli = 1000);
+        println(i"{$ pair $} = {$ milli $}/1000");
+    }
+}
+
+await loadRates(["EUR/USD", "EUR/XYZ"]);
+@@@END
+
+@@@ROW 32cdeb14-f2ff-5935-b37e-4b69c4785144
+@@@LOUP_TOPIC language-defined annotations (@mode, @total)
+@@@CHECK run
+@@@INSTRUCTION
+In a `host.native` packet-inspection tool I orchestrate three parsing stages from `main`. Which of Loup's language-defined annotations are worth putting on such stages for maintainability, and when is a plain function clearer than an annotation? Show the stages wired together.
+@@@EXPLANATION
+Language-defined annotations (§1-8.8) are checked by the compiler, so they document intent that cannot drift: `@mode(host.native)` selects the native mode for the whole file, and `@total` on a stage asserts it never faults on untrusted input, which the checker enforces by rejecting unchecked operations in its body (§1-8.12.1). Annotations outside that table are user-defined decorators (§1-7.6), which must name a real wrapper function; they are for behaviour, not documentation. The maintainable practice is to annotate only with names the compiler understands and to make the stage order explicit in `main`. Each stage returns a value instead of mutating shared state, so the pipeline reads top to bottom.
+@@@CODE
+@mode(host.native)
+
+@total
+func headerLength(packet: list[int]): int {
+    if (packet.length() == 0) {
+        return 0;
+    }
+    return (packet[0] % 16) * 4;
+}
+
+@total
+func payloadSum(packet: list[int], skip: int): int {
+    var sum = 0;
+    var i = skip;
+    while (i < packet.length()) {
+        sum = (sum + packet[i]) % 65536;
+        i = i + 1;
+    }
+    return sum;
+}
+
+func classify(sum: int): string {
+    if (sum > 600) {
+        return "bulk";
+    }
+    return "control";
+}
+
+func main(): void {
+    let packet = [66, 0, 0, 13, 1, 2, 3, 4, 200, 180, 150, 90, 70];
+    let hdr = headerLength(packet);
+    let sum = payloadSum(packet, hdr);
+    println(i"header bytes: {$ hdr $}");
+    println(i"payload sum: {$ sum $}");
+    println(i"class: {$ classify(sum) $}");
+}
+@@@END
+
+@@@ROW 4a18f2ec-04b5-52e7-8a16-21ee8acbfa3b
+@@@LOUP_TOPIC decorator-style logging wrappers
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a teammate's Loup pull request, I see `settleInvoice` and `notify` each start with three copy-pasted `println` lines that log the argument and result. Ask them for a cleaner version: what should the logging look like so the orchestration of settle-then-notify still logs every step, but the log format lives in one place?
+@@@EXPLANATION
+Logging that is pasted into each body drifts: one copy prints cents, another dollars, and nobody updates all of them. The decorator idea of §1-7.6 is the fix: `logged(name, step)` is a function that takes the step and returns a wrapped one that logs the argument and result, and the module binds the wrapped value under the public name. The step bodies go back to pure business logic, and the orchestration function calls the wrapped names. The program shows two logged steps driven by `settleAndNotify`.
+@@@CODE
+@mode(host.scripted)
+
+func logged(name: string, step: fn(int): int): fn(int): int {
+    return func(x: int): int {
+        let out = step(x);
+        println(i"{$ name $}({$ x $}) = {$ out $}");
+        return out;
+    };
+}
+
+func settleInvoiceRaw(cents: int): int {
+    return cents - cents / 50;
+}
+
+func notifyRaw(cents: int): int {
+    return if (cents > 10000) { 2 } else { 1 };
+}
+
+let settleInvoice = logged("settleInvoice", settleInvoiceRaw);
+let notify = logged("notify", notifyRaw);
+
+func settleAndNotify(cents: int): void {
+    let net = settleInvoice(cents);
+    let channel = notify(net);
+    println(i"done: net {$ net $} via channel {$ channel $}");
+}
+
+settleAndNotify(25000);
+settleAndNotify(800);
+@@@END
+
+@@@ROW 4fd51c14-63ce-5c8b-a044-9cc79f58e6de
+@@@LOUP_TOPIC zero-cost tracing with macros and if const
+@@@CHECK run
+@@@INSTRUCTION
+For a memory-tight disk-scheduler simulation, I want debug tracing that costs nothing when it is switched off: no string formatting, no allocation, not even the branch. How do I get that in Loup, given that there is no conditional-compilation attribute to hang on a function?
+@@@EXPLANATION
+Two compile-time features combine here. A `const` flag plus `if const` (§1-7.1) selects a branch during const evaluation, so the discarded branch is never part of the running program. A macro (§1-17) wraps that pattern so every call site stays one line: `trace!(label, value)` expands to `if const (TRACE) { println(...) }`, and the free name `TRACE` resolves in the macro's home module. With `TRACE = false`, the interpolated string in the macro body is never built, which is the memory-efficient part. The scheduler logic itself does not change between debug and release.
+@@@CODE
+@mode(host.scripted)
+
+const TRACE = false;
+
+macro trace(label, value) {
+    quote {
+        if const (TRACE) {
+            println(i"trace {$ ${label} $}: {$ ${value} $}");
+        }
+    }
+}
+
+func elevatorOrder(head: int, requests: list[int]): list[int] {
+    var up: list[int] = [];
+    var down: list[int] = [];
+    for (r in requests) {
+        trace!("request", r);
+        if (r >= head) {
+            up.push(r);
+        } else {
+            down.push(r);
+        }
+    }
+    up.sort(func(a: int, b: int) => a - b);
+    down.sort(func(a: int, b: int) => b - a);
+    trace!("upward pass", up.length());
+    return up + down;
+}
+
+let order = elevatorOrder(50, [82, 17, 43, 140, 24, 16, 190]);
+println(order);
+@@@END
+
+@@@ROW 5c689848-8ee9-5f3d-9363-aa3136593446
+@@@LOUP_TOPIC declaration-generating macros with name splices
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this repetitive device-driver shim with a Loup macro so each register accessor is declared in one line:
+
+```
+func statusReg(regs: list[int]): int { return regs[0]; }
+func controlReg(regs: list[int]): int { return regs[1]; }
+func dataReg(regs: list[int]): int { return regs[2]; }
+```
+
+I'd like it to read declaratively, close to a table of register names and offsets.
+@@@EXPLANATION
+A macro whose quote declares a function can take the function's name as a name splice: `func ${name}(...)` (§1-17, name splices). The caller supplies the name and the offset, so `reg_reader!(statusReg, 0);` reads like one row of a register table and expands to the same function the original code wrote by hand. Parameter names cannot be spliced, so `regs` is the macro's own name, and hygiene renames it internally; callers never see it. Because expansion happens before type checking, a bad offset expression (say a string) is reported at the invocation as `E_MACRO_TYPE_ERROR`.
+@@@CODE
+@mode(host.scripted)
+
+macro reg_reader(name, offset) {
+    quote {
+        func ${name}(regs: list[int]): int {
+            return regs[${offset}];
+        }
+    }
+}
+
+reg_reader!(statusReg, 0);
+reg_reader!(controlReg, 1);
+reg_reader!(dataReg, 2);
+reg_reader!(irqMaskReg, 3);
+
+let bank = [0x81, 0x04, 0x3F, 0xF0];
+
+func describe(regs: list[int]): void {
+    let ready = (statusReg(regs) % 2) == 1;
+    println(i"ready: {$ ready $}");
+    println(i"control: {$ controlReg(regs) $}");
+    println(i"data: {$ dataReg(regs) $}");
+    println(i"irq mask: {$ irqMaskReg(regs) $}");
+}
+
+describe(bank);
+@@@END
+
+@@@ROW 7a8e1c18-db24-5dfc-b37b-774c3b8751d0
+@@@LOUP_TOPIC macro argument double evaluation
+@@@CHECK run
+@@@INSTRUCTION
+Code review, Loup edition: a colleague wrote `macro nonneg(v) { quote { (if (${v} < 0) { 0 } else { ${v} }) } }` and calls it as `nonneg!(nextReading())`. The sensor counter jumps by two on every call and nobody can see why. Explain the bug and show the safe way to write the macro.
+@@@EXPLANATION
+A spliced argument is the caller's code, substituted as a syntax node and evaluated once for every place it is spliced (§1-17, hygiene rule). `${v}` appears twice in the quote, so `nonneg!(nextReading())` calls `nextReading()` twice, which is exactly the counter jumping by two. The safe practice is to evaluate each argument exactly once into a macro-local binding and use that binding afterwards; here the quote becomes an immediately called function so it stays an expression body. Hygiene renames the local (`__m<N>_value`), so it can never collide with a caller's variable of the same name.
+@@@CODE
+@mode(host.scripted)
+
+class Sensor {
+    pub var readCount: int = 0;
+    pub modifier func next(): int {
+        this.readCount = this.readCount + 1;
+        return 10 - this.readCount * 3;
+    }
+}
+
+macro nonneg_buggy(v) {
+    quote { (if (${v} < 0) { 0 } else { ${v} }) }
+}
+
+macro nonneg(v) {
+    quote {
+        (func(): int {
+            let value = ${v};
+            return if (value < 0) { 0 } else { value };
+        })()
+    }
+}
+
+let a = Sensor();
+safe {
+    let x = nonneg_buggy!(a.next());
+    println(i"buggy: value {$ x $}, sensor read {$ a.readCount $} times");
+}
+
+let b = Sensor();
+safe {
+    let y = nonneg!(b.next());
+    println(i"fixed: value {$ y $}, sensor read {$ b.readCount $} times");
+}
+@@@END
+
+@@@ROW 8a3893ed-f7ce-531e-9c6c-5a892b5e2f5d
+@@@LOUP_TOPIC caching wrappers as closures
+@@@CHECK run
+@@@INSTRUCTION
+Our pricing endpoint recomputes the same tax table for every request. I'd like a `cached` wrapper I can put around a handler, like a caching attribute, so repeated region codes skip the work. What are the performance-minded practices for writing such a wrapper in Loup, and how do I show the cache is hit?
+@@@EXPLANATION
+In Loup the wrapper is a function that returns a closure (§1-7.3); the closure captures its own `dict` as the cache, so every wrapped handler gets a private table and nothing global is shared. Practices: key the cache on exactly the input that determines the result, keep the wrapped function pure so cached answers stay valid, and count misses so the hit rate is observable. The `cached` wrapper is applied once when the handler is bound, which is the job an attribute would do; binding the wrapped value explicitly keeps the cache visible where the handler is defined (§1-7.6). The output shows the expensive function ran twice for four requests.
+@@@CODE
+@mode(host.scripted)
+
+var misses = 0;
+
+func cached(handler: fn(string): int): fn(string): int {
+    var table: dict[string, int] = {};
+    return func(key: string): int {
+        if (table.contains(key)) {
+            return table[key];
+        }
+        let value = handler(key);
+        table[key] = value;
+        return value;
+    };
+}
+
+func taxBasisPoints(region: string): int {
+    misses = misses + 1;
+    var total = 0;
+    for (ch in region.chars()) {
+        total = total + ch.length() * 175;
+    }
+    return total;
+}
+
+let taxFor = cached(taxBasisPoints);
+
+for (region in ["DE", "FR", "DE", "DE"]) {
+    println(i"{$ region $}: {$ taxFor(region) $} bp");
+}
+println(i"expensive calls: {$ misses $}");
+@@@END
+
+@@@ROW b166a75f-51b7-5be1-be55-11a7d02d8df7
+@@@LOUP_TOPIC statement macros for byte-frame serialization
+@@@CHECK run
+@@@LIB_NAME buoyframe
+@@@INSTRUCTION
+A weather buoy's firmware sends readings as big-endian byte frames: a 16-bit station id, a 16-bit temperature in centi-degrees, and an 8-bit battery percent. Without bringing in a layout annotation, what's a scalable way to serialize these frames so adding a field doesn't mean rewriting byte-shifting code everywhere?
+@@@EXPLANATION
+For a large record family, Volume 4's `@interchange` (§4-2) derives `pack` and `unpack` from field annotations; for a three-field frame, a small set of statement macros is lighter: `put_u16!(f, v)` and `put_u8!(f, v)` each expand to the stores for one field at the frame's cursor, so `encodeFrame` reads as a list of fields in wire order. The frame is a struct holding a fixed `buffer[int, 8]` plus a length, so encoding never allocates. The macros take the frame as an argument because a macro cannot see the caller's locals by free name (hygiene, §1-17). Adding a field is one more line in `encodeFrame`. The frame logic is a `@mode(portable)` library (§1-2.4.7), so the same source compiles into the buoy firmware and into the host harness that prints the bytes; the harness exists only to exercise it.
+@@@LIB
+@mode(portable)
+
+pub struct Frame {
+    pub var bytes: buffer[int, 8];
+    pub var len: int = 0;
+}
+
+macro put_u8(f, v) {
+    quote {
+        ${f}.bytes[${f}.len] = ${v} % 256;
+        ${f}.len = ${f}.len + 1;
+    }
+}
+
+macro put_u16(f, v) {
+    quote {
+        put_u8!(${f}, ${v} / 256);
+        put_u8!(${f}, ${v});
+    }
+}
+
+pub struct Reading {
+    pub let station: int;
+    pub let centiDegrees: int;
+    pub let battery: int;
+}
+
+pub func encodeFrame(r: Reading): Frame {
+    var f: Frame;
+    put_u16!(f, r.station);
+    put_u16!(f, r.centiDegrees);
+    put_u8!(f, r.battery);
+    return f;
+}
+@@@CODE
+@mode(host.scripted)
+
+from buoyframe import (Frame, Reading, encodeFrame);
+
+func hex(f: Frame): string {
+    let digits = "0123456789abcdef";
+    var parts: list[string] = [];
+    for (i in 0..f.len) {
+        let b = f.bytes[i];
+        parts.push(digits[b / 16] + digits[b % 16]);
+    }
+    return parts.join(" ");
+}
+
+println(hex(encodeFrame(Reading(station = 513, centiDegrees = 1875, battery = 92))));
+println(hex(encodeFrame(Reading(station = 7, centiDegrees = 260, battery = 100))));
+@@@END
+
+@@@ROW c486cfd7-f0e5-5af8-b381-b6747fd194fb
+@@@LOUP_TOPIC const func compile-time layout computation
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-capped telemetry box, each of three threads serializes fixed-width records into its own buffer. The record width must be known before anything runs so buffers can be sized exactly. How would you compute that width at compile time in Loup, and how do you keep the per-thread serialization thread-safe?
+@@@EXPLANATION
+Where another language would reach for an attribute that computes a layout size, Loup uses const evaluation: `recordWidth` is a `const func`, and `const WIDTH = recordWidth(...)` is computed by the compiler (§1-7.1), so every buffer is sized from one checked constant. Each thread owns its buffer from creation to return; `Thread.spawnWith` hands the finished `list[string]` back through `join()`, so no two threads ever touch the same storage. Padding each field to its declared width keeps every record exactly `WIDTH` characters, which the program verifies.
+@@@CODE
+@mode(host.scripted)
+
+const func recordWidth(idWidth: int, valueWidth: int, separators: int): int {
+    return idWidth + valueWidth + separators;
+}
+
+const ID_WIDTH = 6;
+const VALUE_WIDTH = 8;
+const WIDTH = recordWidth(ID_WIDTH, VALUE_WIDTH, 1);
+
+func pad(text: string, width: int): string {
+    var out = text;
+    while (out.length() < width) {
+        out = "0" + out;
+    }
+    return out;
+}
+
+func serialize(start: int, count: int): list[string] {
+    var buf: list[string] = [];
+    for (i in 0..count) {
+        let id = pad(str(start + i), ID_WIDTH);
+        let value = pad(str((start + i) * 37), VALUE_WIDTH);
+        buf.push(i"{$ id $}:{$ value $}");
+    }
+    return buf;
+}
+
+var handles: list[ThreadHandle[list[string]]] = [];
+for (t in 0..3) {
+    handles.push(Thread.spawnWith(func() => serialize(t * 100, 2)));
+}
+
+for (h in handles) {
+    for (rec in h.join()) {
+        println(i"{$ rec $} ({$ rec.length() == WIDTH $})");
+    }
+}
+println(i"record width: {$ WIDTH $}");
+@@@END
+
+@@@ROW c6f7fbf5-550d-5687-a5d5-23df47912620
+@@@LOUP_TOPIC the @concurrent annotation on async functions
+@@@CHECK run
+@@@INSTRUCTION
+Show me, briefly, how `@concurrent` should be used on async request handlers in a Loup chat server, and what it does and does not do compared with annotations I invent myself.
+@@@EXPLANATION
+`@concurrent` is a language-defined annotation (§1-8.8): on an `async func` it asserts the function is safe to run from any executor thread, and the compiler enforces that its captures are `Sendable` (§2-1.9.5). That is a checked contract, not a wrapper; it adds no code to the call. An annotation you invent, such as `@fast`, is a user decorator under §1-7.6: it must name a function that wraps the target, and it checks nothing by itself. The concise practice is to mark handlers that only touch their arguments with `@concurrent` and start them together, awaiting their tasks afterwards.
+@@@CODE
+@mode(host.scripted)
+
+@concurrent
+async func joinRoom(user: string, room: string): Task[string] {
+    return i"{$ user $} joined #{$ room $}";
+}
+
+@concurrent
+async func countUnread(user: string): Task[int] {
+    return user.length() * 2;
+}
+
+async func onConnect(user: string): Task[void] {
+    let bannerTask = joinRoom(user, "general");
+    let unreadTask = countUnread(user);
+    let banner = await bannerTask;
+    let unread = await unreadTask;
+    println(i"{$ banner $}; {$ unread $} unread");
+}
+
+await onConnect("mira");
+await onConnect("kofi");
+@@@END
+
+@@@ROW c95fcd4f-8f58-5e22-a207-1c1c50b629f5
+@@@LOUP_TOPIC per-environment code selection with const and if const
+@@@CHECK run
+@@@INSTRUCTION
+We build the same Loup billing service for staging and for production, and in production the verbose audit block and the fake payment gateway must be gone. Other ecosystems use a `cfg`-like attribute on functions for this. What's the scalable practice in Loup for managing per-environment code, so it doesn't turn into flags checked all over the code?
+@@@EXPLANATION
+Loup has no conditional-compilation attribute; the mechanism is const evaluation. Declare the environment once as a `const`, derive further constants from it, and select code with `if const` (§1-7.1): only the chosen branch is part of the program, so the production build contains no fake gateway. Keep the selection in a few small functions (`gatewayName`, `audit`) rather than at every call site; that is what keeps it scalable as the service grows. In a package the switch belongs in the manifest instead: an `[options]` entry such as `env = { values = ["staging", "production"], default = "staging" }` is read the same way with `if const (options.env == "production")` and chosen per build with `--option env=production` (§1-13.3), so no source edit is needed.
+@@@CODE
+@mode(host.scripted)
+
+const ENV = "production";
+const IS_PROD = ENV == "production";
+
+func gatewayName(): string {
+    if const (IS_PROD) {
+        return "live-gateway";
+    } else {
+        return "fake-gateway";
+    }
+}
+
+func audit(event: string, amount: int): void {
+    if const (IS_PROD) {
+        println(i"audit {$ event $}");
+    } else {
+        println(i"audit {$ event $} amount={$ amount $} env={$ ENV $}");
+    }
+}
+
+func charge(customer: string, cents: int): string {
+    audit("charge", cents);
+    return i"{$ customer $} charged {$ cents $} via {$ gatewayName() $}";
+}
+
+println(charge("acme", 4999));
+println(charge("globex", 120));
+@@@END
+
+@@@ROW cfc179d7-9e55-5eec-916b-58854c474b23
+@@@LOUP_TOPIC interface default methods as derive-style serializers
+@@@CHECK run
+@@@INSTRUCTION
+I'm publishing a small Loup library package for config objects, and I want users to get a `toKeyValue()` serializer for their own types without writing the formatting themselves, roughly what a derive attribute would give. The output is a simple `key='value'` text format that our ops tooling reads, not a structured value. What design scales best for a library?
+@@@EXPLANATION
+For a custom text format, an interface with a default method is the library-friendly tool (§1-11). The library declares `KeyValue` with one required method, `pairs()`, and a default `toKeyValue()` that does all the formatting; user types implement only `pairs()` and inherit the serializer. The format lives in one place in the library, so changing quoting or separators updates every type at once. It follows the same opt-in style as Volume 4's `implements Serializable` (§4-1.4), which suits structured formats; this interface covers the custom text format.
+@@@CODE
+@mode(host.scripted)
+
+interface KeyValue {
+    func pairs(): list[(string, string)];
+
+    func toKeyValue(): string {
+        var lines: list[string] = [];
+        for ((k, v) in this.pairs()) {
+            lines.push(i"{$ k $}='{$ v $}'");
+        }
+        return lines.join("\n");
+    }
+}
+
+class DbConfig implements KeyValue {
+    pub let host: string;
+    pub let port: int;
+    new(host: string, port: int) {
+        this.host = host;
+        this.port = port;
+    }
+    pub func pairs(): list[(string, string)] {
+        return [("db.host", this.host), ("db.port", str(this.port))];
+    }
+}
+
+class CacheConfig implements KeyValue {
+    pub let ttl: int;
+    new(ttl: int) {
+        this.ttl = ttl;
+    }
+    pub func pairs(): list[(string, string)] {
+        return [("cache.ttl", str(this.ttl))];
+    }
+}
+
+println(DbConfig("db.internal", 5432).toKeyValue());
+println(CacheConfig(300).toKeyValue());
+@@@END
+
+@@@ROW d15590be-4e15-5861-ade2-8a2fe9c5178f
+@@@LOUP_TOPIC registration macros for CLI subcommands
+@@@CHECK run
+@@@INSTRUCTION
+My Loup CLI has subcommands `init`, `sync` and `prune`, and I'd like each subcommand's name, help line and handler declared together, the way a derive-based argument parser lets you annotate a command. How can I manage that concisely with a macro and print a help screen from it?
+@@@EXPLANATION
+A statement-list macro can declare the handler and record its metadata in one invocation (§1-17): `command!(cmdInit, "init", "...", body)` emits `func cmdInit(args: list[string]): string` and appends a tuple to the module's `commands` list. The function name is a name splice and stays the caller's; the `args` parameter belongs to the macro, so the handler body is passed as a lambda that receives the arguments. Help text and dispatch both read the same registry, so they cannot fall out of sync. Dispatch is an ordinary loop over the registry.
+@@@CODE
+@mode(host.scripted)
+
+var commands: list[(string, string, fn(list[string]): string)] = [];
+
+macro command(fname, word, help, body) {
+    quote {
+        func ${fname}(args: list[string]): string {
+            return ${body}(args);
+        }
+        commands.push((${word}, ${help}, ${fname}));
+    }
+}
+
+command!(cmdInit, "init", "create an empty workspace", func(a: list[string]): string => "workspace created");
+command!(cmdSync, "sync", "pull remote changes", func(a: list[string]): string => i"synced {$ a.length() $} remotes");
+command!(cmdPrune, "prune", "delete stale branches", func(a: list[string]): string => "pruned 0 branches");
+
+func dispatch(argv: list[string]): string {
+    for ((word, help, run) in commands) {
+        if (word == argv[0]) {
+            return run(argv[1:]);
+        }
+    }
+    var lines: list[string] = ["usage:"];
+    for ((word, help, run) in commands) {
+        lines.push(i"  {$ word $}  {$ help $}");
+    }
+    return lines.join("\n");
+}
+
+println(dispatch(["sync", "origin", "backup"]));
+println(dispatch(["help"]));
+@@@END
+
+@@@ROW dd6961b5-1649-5304-8c64-475d410fc851
+@@@LOUP_TOPIC middleware chains of higher-order wrappers
+@@@CHECK run
+@@@INSTRUCTION
+In an async image-thumbnail service I want middleware — auth check, then request id stamping — wrapped around the core step, and later I'll add more layers. How do I wrap layers around a function in Loup so the chain stays extensible, and then drive it from an async task?
+@@@EXPLANATION
+A decorator (§1-7.6) wraps one function; for a chain that grows over time, the extensible form is a list of middleware values. Each middleware has the type `fn(fn(string): string): fn(string): string`: it takes the next handler and returns a wrapped one. `buildChain` folds the list from the innermost layer outwards, so the first middleware in the list runs first; adding a layer is appending one value. The finished chain is a plain function, so the `async func` calls it like any other and awaits only its own I/O step.
+@@@CODE
+@mode(host.scripted)
+
+func requireToken(next: fn(string): string): fn(string): string {
+    return func(req: string): string {
+        if (not req.startsWith("tok:")) {
+            return "401 unauthorized";
+        }
+        return next(req[4:]);
+    };
+}
+
+func stampId(next: fn(string): string): fn(string): string {
+    return func(req: string): string {
+        return "[req-42] " + next(req);
+    };
+}
+
+func buildChain(
+    layers: list[fn(fn(string): string): fn(string): string],
+    core: fn(string): string
+): fn(string): string {
+    var handler = core;
+    var i = layers.length() - 1;
+    while (i >= 0) {
+        let layer = layers[i];
+        handler = layer(handler);
+        i = i - 1;
+    }
+    return handler;
+}
+
+let thumbnail = func(path: string): string => i"thumb 128x128 of {$ path $}";
+let chain = buildChain([requireToken, stampId], thumbnail);
+
+async func handle(req: string): Task[string] {
+    return chain(req);
+}
+
+println(await handle("tok:cat.png"));
+println(await handle("cat.png"));
+@@@END
+
+@@@ROW edd14c8b-0dfc-5b67-84ef-abcda81259b6
+@@@LOUP_TOPIC route registration macros
+@@@CHECK run
+@@@INSTRUCTION
+How should a routing table for a high-traffic REST service be designed in Loup so that adding an endpoint is a single declaration naming the HTTP method, path and handler? Please show the design and a dispatcher that resolves a few requests.
+@@@EXPLANATION
+A route attribute in other languages registers a handler as a side effect of declaring it; in Loup a statement-list macro does the same at module level (§1-17). `route!("GET", "/orders", listOrders, body)` declares the handler function under the caller's name and appends `(method, path, handler)` to the module's `routes` table, which the macro can reach because it is declared in the same module. The dispatcher is plain code over that table, so it is easy to test and to replace with a faster index later. Methods are passed as strings and validated by the dispatcher instead of being spliced into names, keeping the macro simple.
+@@@CODE
+@mode(host.scripted)
+
+var routes: list[(string, string, fn(string): string)] = [];
+
+macro route(method, path, fname, body) {
+    quote {
+        func ${fname}(query: string): string {
+            return ${body}(query);
+        }
+        routes.push((${method}, ${path}, ${fname}));
+    }
+}
+
+route!("GET", "/orders", listOrders, func(q: string): string => i"200 [order-1, order-2] {$ q $}");
+route!("POST", "/orders", createOrder, func(q: string): string => "201 created order-3");
+route!("GET", "/health", health, func(q: string): string => "200 ok");
+
+func dispatch(method: string, path: string, query: string): string {
+    for ((m, p, h) in routes) {
+        if (m == method and p == path) {
+            return h(query);
+        }
+    }
+    return i"404 {$ method $} {$ path $}";
+}
+
+println(dispatch("GET", "/orders", "status=open"));
+println(dispatch("POST", "/orders", ""));
+println(dispatch("DELETE", "/orders", ""));
+println(i"{$ routes.length() $} routes registered");
+@@@END
+
+@@@ROW 0b84ed0a-2b20-53f2-8356-5c19a1e44c3e
+@@@LOUP_TOPIC generated logging twins vs closure wrappers
+@@@CHECK run
+@@@INSTRUCTION
+Three ways to add call logging to `scoreMove` in a Loup chess engine came up in review: a decorator-style wrapper function, a macro that generates a logging twin, and leaving the function unlogged and logging at each call site. Compare them side by side, including which one allocates a closure and which one costs nothing when the engine runs.
+@@@EXPLANATION
+Logging at each call site is the cheapest to write once and the most expensive to maintain: every caller repeats the format, and a forgotten call site logs nothing. The macro route expands at compile time into an ordinary function (`func ${name}`) whose body calls the original and logs, so there is no closure and no indirection at run time; the cost is a second named function. The decorator-style wrapper is a higher-order function (§1-7.6): flexible and composable, but it allocates a closure object and calls through a function value. For a hot path in an engine, the macro twin is the memory-efficient choice; for wiring at start-up, the closure is simpler. All three return the same score.
+@@@CODE
+@mode(host.scripted)
+
+func scoreMove(origin: int, target: int): int {
+    return (target - origin) * 10;
+}
+
+macro with_log(name, target) {
+    quote {
+        func ${name}(a: int, b: int): int {
+            let r = ${target}(a, b);
+            println(i"macro log: {$ a $}->{$ b $} = {$ r $}");
+            return r;
+        }
+    }
+}
+
+with_log!(scoreMoveLogged, scoreMove);
+
+func logWrap(target: fn(int, int): int): fn(int, int): int {
+    return func(a: int, b: int): int {
+        let r = target(a, b);
+        println(i"closure log: {$ a $}->{$ b $} = {$ r $}");
+        return r;
+    };
+}
+
+let scoreMoveWrapped = logWrap(scoreMove);
+
+let plain = scoreMove(12, 28);
+println(i"call-site log: 12->28 = {$ plain $}");
+println(scoreMoveLogged(12, 28));
+println(scoreMoveWrapped(12, 28));
+@@@END
+
+@@@ROW 15b42bb5-347c-5216-967e-5ebbd57fcf59
+@@@LOUP_TOPIC @total vs macros vs const func
+@@@CHECK run
+@@@INSTRUCTION
+For a production rate limiter, compare three compile-time tools Loup gives me: a language-defined annotation (`@total`), a macro, and a `const func`. Which one would you pick to (a) guarantee a function never faults on bad input, (b) remove repeated boilerplate, and (c) precompute a table size, and why?
+@@@EXPLANATION
+They act in different phases and answer different questions. `@total` (§1-8.12.1) is a checked claim: the compiler rejects unchecked operations in the body, so it is the tool for guaranteeing that `allow` never faults; it adds no code. A macro (§1-17) generates syntax before type checking, so it removes boilerplate (here the window-key computation) but proves nothing by itself. A `const func` computes a value during const evaluation (§1-7.1), so `BUCKETS` is fixed before the program runs; macros and const evaluation are separate phases that never call each other at expansion time. For performance, none of the three adds run-time cost.
+@@@CODE
+@mode(host.scripted)
+
+const func bucketCount(windowSeconds: int, resolution: int): int {
+    return windowSeconds / resolution;
+}
+
+const BUCKETS = bucketCount(60, 5);
+
+macro window_key(client, now) {
+    quote { ${client} + ":" + str((${now} / 5) % BUCKETS) }
+}
+
+@total
+func allow(used: int, limit: int): bool {
+    if (limit <= 0) {
+        return false;
+    }
+    return used < limit;
+}
+
+var counts: dict[string, int] = {};
+for (t in [0, 2, 4, 6, 61]) {
+    let key = window_key!("api-7", t);
+    let used = counts.get(key) ?? 0;
+    let ok = allow(used, 3);
+    if (ok) {
+        counts[key] = used + 1;
+    }
+    println(i"t={$ t $} key={$ key $} allowed={$ ok $}");
+}
+println(i"buckets: {$ BUCKETS $}");
+@@@END
+
+@@@ROW 170872d8-3024-590b-9067-ee381177ee50
+@@@LOUP_TOPIC @concurrent vs explicit spawnBlocking and threads
+@@@CHECK run
+@@@INSTRUCTION
+When I'm managing work across threads in Loup, I can either declare intent with `@concurrent` on an async function or spell the strategy out with `spawnBlocking` / `Thread.spawnWith`. Contrast the declarative annotation with the explicit calls using one checksum job written all three ways.
+@@@EXPLANATION
+`@concurrent` (§1-8.8, §2-1.9.5) is declarative: it states that an `async func` may run on any executor thread and makes the compiler check its captures are `Sendable`, but it does not choose where or when the work runs; the `await` site still decides that. `spawnBlocking` (§2-1.9) explicitly moves a synchronous closure to the blocking pool and returns a `Task`, and `Thread.spawnWith` explicitly starts an OS thread whose result comes back through `join()`. All three produce the same checksum here; the difference is who decides placement. Use the annotation for the contract and the explicit calls when you need to control placement.
+@@@CODE
+@mode(host.scripted)
+
+func checksum(data: list[int]): int {
+    var total = 0;
+    for (b in data) {
+        total = (total * 31 + b) % 1000003;
+    }
+    return total;
+}
+
+let packet = [7, 1, 8, 2, 8, 1, 8];
+
+@concurrent
+async func checksumTask(data: list[int]): Task[int] {
+    return checksum(data);
+}
+
+let declared = await checksumTask(packet);
+let pooled = await spawnBlocking(func() => checksum(packet));
+let handle = Thread.spawnWith(func() => checksum(packet));
+let threaded = handle.join();
+
+println(i"@concurrent async: {$ declared $}");
+println(i"spawnBlocking:     {$ pooled $}");
+println(i"Thread.spawnWith:  {$ threaded $}");
+println(i"all equal: {$ declared == pooled and pooled == threaded $}");
+@@@END
+
+@@@ROW 38158561-a440-5f34-94a5-74b49938c5bc
+@@@LOUP_TOPIC if const vs generated function pairs
+@@@CHECK run
+@@@INSTRUCTION
+I need a matrix-row reducer that runs serially on small inputs and fans out to threads on large ones. Compare doing the selection with a build-wide `if const` switch and with a macro that generates both variants plus a run-time size check. What does each cost at run time?
+@@@EXPLANATION
+`if const` (§1-7.1) chooses a branch at compile time from a constant, which is ideal when the choice is fixed per build but cannot react to input size. A macro (§1-17) can generate both a serial and a threaded function from one body expression, and a run-time `if` then picks between them per call; the cost is one comparison per call and two functions in the binary. The program shows the macro-generated pair, with a const threshold, producing identical sums.
+@@@CODE
+@mode(host.scripted)
+
+const PARALLEL_THRESHOLD = 4;
+
+func rowSum(row: list[int]): int {
+    var s = 0;
+    for (v in row) {
+        s = s + v;
+    }
+    return s;
+}
+
+macro reducer_pair(serialName, parallelName, rowFn) {
+    quote {
+        func ${serialName}(rows: list[list[int]]): int {
+            var total = 0;
+            for (r in rows) {
+                total = total + ${rowFn}(r);
+            }
+            return total;
+        }
+        func ${parallelName}(rows: list[list[int]]): int {
+            var handles: list[ThreadHandle[int]] = [];
+            for (r in rows) {
+                handles.push(Thread.spawnWith(func() => ${rowFn}(r)));
+            }
+            var total = 0;
+            for (h in handles) {
+                total = total + h.join();
+            }
+            return total;
+        }
+    }
+}
+
+reducer_pair!(sumSerial, sumParallel, rowSum);
+
+func reduce(rows: list[list[int]]): int {
+    if (rows.length() >= PARALLEL_THRESHOLD) {
+        return sumParallel(rows);
+    }
+    return sumSerial(rows);
+}
+
+let small = [[1, 2], [3, 4]];
+let big = [[1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4], [5, 5, 5]];
+println(i"small: {$ reduce(small) $} (serial)");
+println(i"big: {$ reduce(big) $} (threads)");
+println(i"agree: {$ sumSerial(big) == sumParallel(big) $}");
+@@@END
+
+@@@ROW 432ab265-237d-50fd-8014-7c342b340b3b
+@@@LOUP_TOPIC tracing macros vs wrapper closures
+@@@CHECK run
+@@@INSTRUCTION
+A login endpoint misbehaves only under load and I want temporary debug output around `checkPassword`. Compare, in Loup, a tracing macro that captures the expression's source label, a wrapper closure, and just sprinkling `println`. Which is safest to leave in the code base, and why?
+@@@EXPLANATION
+Sprinkled `println` calls are the least safe: they are easy to forget, and here they would print the password. A wrapper closure (§1-7.3) centralizes the output and can redact arguments, but it only sees values, not what the caller wrote. A macro (§1-17) splices both the label and the expression, so `debug_eval!("checkPassword(alice, ...)", ...)` prints which expression produced the value, and switching it off is one `const`, because the macro body uses `if const (DEBUG_AUTH)`. The macro and the wrapper both log the result only, never the secret argument, which is the property that makes them safe to keep.
+@@@CODE
+@mode(host.scripted)
+
+const DEBUG_AUTH = true;
+
+func checkPassword(user: string, password: string): bool {
+    return user == "alice" and password.length() >= 12;
+}
+
+macro debug_eval(label, e) {
+    quote {
+        (func(): bool {
+            let result = ${e};
+            if const (DEBUG_AUTH) {
+                println(i"debug {$ ${label} $} -> {$ result $}");
+            }
+            return result;
+        })()
+    }
+}
+
+func redacted(check: fn(string, string): bool): fn(string, string): bool {
+    return func(user: string, password: string): bool {
+        let ok = check(user, password);
+        println(i"wrapper: user={$ user $} password=*** -> {$ ok $}");
+        return ok;
+    };
+}
+
+let viaMacro = debug_eval!("checkPassword(alice, ...)", checkPassword("alice", "correct-horse-battery"));
+let viaWrapper = redacted(checkPassword)("bob", "short");
+println(i"results: {$ viaMacro $} {$ viaWrapper $}");
+@@@END
+
+@@@ROW 7dc8ccc7-4946-553c-8b55-0ee9ba3c1a1e
+@@@LOUP_TOPIC layout annotations (@repr) vs macros
+@@@CHECK run
+@@@INSTRUCTION
+In a Loup network appliance with a small RAM budget, the language-defined annotations `@repr(C)` and `@total` sit next to ordinary macros in the same file. Explain how layout and safety annotations differ from macros when managing memory, using a native program with a packed header struct and a macro that builds headers.
+@@@EXPLANATION
+`@repr(layout)` (§3-3.10) is a language-defined annotation for native and freestanding code: it tells the compiler how to lay out the struct in memory, which matters when the bytes are shared with C or hardware. `@total` (§1-8.12.1) is a checked safety claim on a function. Neither generates code; both constrain what the compiler produces. A macro, by contrast, only writes source: `make_header!` expands into a constructor call with computed fields, and the expanded code is laid out according to the struct's annotation like any other. So annotations govern representation and guarantees, and macros remove repetition.
+@@@CODE
+@mode(host.native)
+
+@repr(C)
+struct FrameHeader {
+    pub kind: uint8;
+    pub flags: uint8;
+    pub length: uint16;
+}
+
+macro make_header(kind, payloadLen) {
+    quote {
+        FrameHeader(kind = ${kind} as uint8, flags = 0 as uint8, length = (${payloadLen} + 4) as uint16)
+    }
+}
+
+@total
+func fits(h: FrameHeader, mtu: int): bool {
+    return (h.length as int) <= mtu;
+}
+
+func main(): void {
+    let small = make_header!(1, 60);
+    let large = make_header!(2, 1500);
+    println(i"kind {$ small.kind $} length {$ small.length $} fits {$ fits(small, 1500) $}");
+    println(i"kind {$ large.kind $} length {$ large.length $} fits {$ fits(large, 1500) $}");
+}
+@@@END
+
+@@@ROW 7f381dd3-49d9-5b79-a911-ca44b4a1e5a6
+@@@LOUP_TOPIC validation macros vs field annotations
+@@@CHECK run
+@@@INSTRUCTION
+Can you compare three ways of validating a `Shipment` record's fields in Loup, from the angle of memory and of what a reviewer can verify: (1) field annotations such as `@range(1, 30)`, (2) a `check_range!` macro, and (3) a hand-written `validate` method that collects errors?
+@@@EXPLANATION
+Field annotations would be the most declarative, but Loup's annotation table (§1-8.8) has no validation annotations, and user-defined decorators apply to functions, classes and methods, not fields (§1-7.6), so a field-level `@range(1, 30)` is not something Loup offers. A `check_range!` macro expands, at compile time, into an `if` that appends one message, so validation costs no closures or extra objects, and each check is one readable line. A hand-written method is the most flexible but repeats the comparison and message shape for every field. The program combines the second and third: the method owns the error list, and the macro writes each check, so only the failing fields allocate a message.
+@@@CODE
+@mode(host.scripted)
+
+macro check_range(errors, label, value, lo, hi) {
+    quote {
+        if (${value} < ${lo} or ${value} > ${hi}) {
+            ${errors}.push(i"{$ ${label} $} must be in {$ ${lo} $}..{$ ${hi} $}, got {$ ${value} $}");
+        }
+    }
+}
+
+struct Shipment {
+    weightKg: int;
+    pallets: int;
+    transitDays: int;
+}
+
+func validate(s: Shipment): list[string] {
+    var errors: list[string] = [];
+    check_range!(errors, "weightKg", s.weightKg, 1, 24000);
+    check_range!(errors, "pallets", s.pallets, 1, 33);
+    check_range!(errors, "transitDays", s.transitDays, 1, 30);
+    return errors;
+}
+
+let good = Shipment(weightKg = 1200, pallets = 4, transitDays = 3);
+let bad = Shipment(weightKg = 30000, pallets = 0, transitDays = 3);
+println(i"good: {$ validate(good) $}");
+for (msg in validate(bad)) {
+    println(i"bad: {$ msg $}");
+}
+@@@END
+
+@@@ROW 847b763d-2a37-533b-910e-0727e00f0c37
+@@@LOUP_TOPIC declarative registration macros vs imperative registration
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked why our event-sourcing module registers projections with a `projection!` macro instead of the imperative `register("name", fn)` calls the old code used. Write both styles for three projections and compare how each wraps the projection function and what goes wrong when someone forgets a step.
+@@@EXPLANATION
+In the imperative style, declaring the function and registering it are two separate statements, so a projection that is declared but never registered silently does nothing. The declarative macro (§1-17) emits both from one invocation: the `func ${name}` declaration and the push into `projections`, so declaring is registering. Both styles produce the same registry and the same fold results, which the program checks. The macro also wraps every projection in the same shape (an event type filter), which the imperative style has to repeat by hand.
+@@@CODE
+@mode(host.scripted)
+
+var projections: list[(string, fn(list[(string, int)]): int)] = [];
+
+macro projection(name, eventType, combine) {
+    quote {
+        func ${name}(events: list[(string, int)]): int {
+            var acc = 0;
+            for ((kind, amount) in events) {
+                if (kind == ${eventType}) {
+                    acc = ${combine}(acc, amount);
+                }
+            }
+            return acc;
+        }
+        projections.push((${eventType}, ${name}));
+    }
+}
+
+projection!(totalDeposits, "deposit", func(a: int, x: int): int => a + x);
+projection!(largestWithdrawal, "withdraw", func(a: int, x: int): int => if (x > a) { x } else { a });
+projection!(feeCount, "fee", func(a: int, x: int): int => a + 1);
+
+var imperative: list[(string, fn(list[(string, int)]): int)] = [];
+func register(name: string, f: fn(list[(string, int)]): int): void {
+    imperative.push((name, f));
+}
+register("deposit", totalDeposits);
+register("withdraw", largestWithdrawal);
+register("fee", feeCount);
+
+let log = [("deposit", 500), ("fee", 2), ("withdraw", 120), ("deposit", 80), ("withdraw", 300)];
+for ((name, f) in projections) {
+    println(i"{$ name $}: {$ f(log) $}");
+}
+println(i"same registry size: {$ projections.length() == imperative.length() $}");
+@@@END
+
+@@@ROW 8684e8b0-4d9c-5bd4-9ef6-a4346e6d1725
+@@@LOUP_TOPIC try/catch macros vs higher-order handlers vs Result
+@@@CHECK run
+@@@INSTRUCTION
+Payment webhooks in production sometimes carry malformed amounts. Compare three low-level ways of handling those failures in Loup: a macro that expands to a try/catch around one statement, a higher-order `orDefault` function, and a `Result`-returning parser checked with `match`. Show all three on the same inputs.
+@@@EXPLANATION
+The macro (§1-17) writes the try/catch inline at compile time; it can wrap any statement, including an assignment, and has no call overhead, but it hides control flow inside a name. The higher-order function takes the risky step as a closure and catches around it; it is easy to reuse but only works with expressions it can call. The `Result` version makes failure part of the type (§1-18), so the caller must look at `Ok`/`Err` and nothing is thrown at all; for a production boundary that is usually the clearest. All three map the bad payload to the fallback value 0.
+@@@CODE
+@mode(host.scripted)
+
+macro catch_into(target, stmt, fallback) {
+    quote {
+        try {
+            ${stmt};
+        } catch (ValueError as err) {
+            ${target} = ${fallback};
+        }
+    }
+}
+
+func parseCents(text: string): int {
+    if (text.length() == 0 or text.contains("x")) {
+        throw ValueError(i"bad amount '{$ text $}'");
+    }
+    return text.toInt();
+}
+
+func orDefault(step: fn(): int, fallback: int): int {
+    try {
+        return step();
+    } catch (ValueError as err) {
+        return fallback;
+    }
+}
+
+func parseResult(text: string): Result[int, string] {
+    if (text.length() == 0 or text.contains("x")) {
+        return Err(i"bad amount '{$ text $}'");
+    }
+    return Ok(text.toInt());
+}
+
+for (payload in ["1250", "12x0"]) {
+    var viaMacro = -1;
+    catch_into!(viaMacro, viaMacro = parseCents(payload), 0);
+    let viaFn = orDefault(func(): int => parseCents(payload), 0);
+    let viaResult = match parseResult(payload) {
+        Ok(v) => v,
+        Err(msg) => 0,
+    };
+    println(i"{$ payload $}: macro={$ viaMacro $} fn={$ viaFn $} result={$ viaResult $}");
+}
+@@@END
+
+@@@ROW ae7fd45f-d01b-5531-9b28-3764f01cb59f
+@@@LOUP_TOPIC if const vs guard macros vs runtime flags
+@@@CHECK run
+@@@INSTRUCTION
+Our production inventory service has a "strict mode" that rejects negative stock adjustments. Compare managing that switch three ways: a `const` with `if const`, a macro that emits the guard, and a run-time configuration flag. Which is most maintainable when ops wants to flip it without a rebuild?
+@@@EXPLANATION
+A `const` with `if const` (§1-7.1) removes the unused branch entirely, which is the cheapest at run time, but flipping it means rebuilding. A macro (§1-17) can stamp the same guard into many functions so the rule is written once; the generated guard can read either a constant or a value, and it is still fixed by what the source says. A run-time flag held in an object is the only one ops can flip without a rebuild, at the cost of one branch per call. The maintainable combination shown here: the macro writes the guard everywhere, and the guard reads a run-time `Settings` object, so the policy is in one place and switchable.
+@@@CODE
+@mode(host.scripted)
+
+const STRICT_AT_BUILD = true;
+
+class Settings {
+    pub var strict: bool = true;
+    pub modifier func setStrict(on: bool): void {
+        this.strict = on;
+    }
+}
+
+let settings = Settings();
+
+macro guard_adjustment(delta) {
+    quote {
+        if (settings.strict and ${delta} < 0) {
+            throw ValueError(i"strict mode: negative adjustment {$ ${delta} $}");
+        }
+    }
+}
+
+func adjust(stock: int, delta: int): int {
+    guard_adjustment!(delta);
+    return stock + delta;
+}
+
+func adjustBuildTime(stock: int, delta: int): int {
+    if const (STRICT_AT_BUILD) {
+        if (delta < 0) {
+            return stock;
+        }
+    }
+    return stock + delta;
+}
+
+try {
+    println(adjust(10, -3));
+} catch (ValueError as e) {
+    println(e.message);
+}
+safe {
+    settings.setStrict(false);
+}
+println(i"after runtime flip: {$ adjust(10, -3) $}");
+println(i"build-time const: {$ adjustBuildTime(10, -3) $}");
+@@@END
+
+@@@ROW 096209a1-aba2-5e7c-bb1a-11f99fb8e67c
+@@@LOUP_TOPIC Loup annotations (language-defined and user-defined)
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup and keep seeing `@something` above declarations in library code. Explain what annotations are in Loup, which kinds exist, and how a library author should design with them, with an idiomatic example of a small geometry library.
+@@@EXPLANATION
+An annotation is `@name` or `@name(args)` written before a declaration (§1-8.8). Loup has two kinds. Language-defined annotations, such as `@mode`, `@total`, `@concurrent` and `@deprecated`, have fixed compiler semantics and are listed in the §1-8.8 table; everything else is a user-defined decorator under §1-7.6, a function that receives the declaration and returns a replacement. For a library this means: use language-defined annotations for guarantees the compiler can check (`@total` on functions that must not fault on user input), and keep behaviour such as validation in ordinary code that callers can read. The example keeps every annotation meaningful.
+@@@CODE
+@mode(host.scripted)
+
+struct Rect {
+    w: int;
+    h: int;
+}
+
+@total
+func area(r: Rect): int {
+    if (r.w < 0 or r.h < 0) {
+        return 0;
+    }
+    return r.w * r.h;
+}
+
+@total
+func aspectPercent(r: Rect): int {
+    if (r.h == 0) {
+        return 0;
+    }
+    return (r.w * 100) / r.h;
+}
+
+func describe(r: Rect): string {
+    return i"{$ r.w $}x{$ r.h $}: area {$ area(r) $}, aspect {$ aspectPercent(r) $}%";
+}
+
+println(describe(Rect(w = 16, h = 9)));
+println(describe(Rect(w = 4, h = 0)));
+println(describe(Rect(w = -3, h = 5)));
+@@@END
+
+@@@ROW 0c9cba24-adbd-555e-894b-8fa39e53325f
+@@@LOUP_TOPIC the decorator protocol (§1-7.6) applied by hand
+@@@CHECK run
+@@@INSTRUCTION
+Explain Loup's decorator protocol in a few paragraphs: what signature a decorator must have, how stacked decorators are ordered, and how to apply one explicitly. Then give a concise example for a data-pipeline library that orchestrates load, clean and summarize steps with the protocol applied by hand.
+@@@EXPLANATION
+§1-7.6 defines a decorator as a callable `func(target: T, ...args): T`: it receives the decorated item first and returns its replacement, and stacked decorators apply bottom-up, so `@log @retry(2) func f` means `log(retry(f, 2))`. Because a decorator is just a function of that shape, the same composition can be written explicitly: `retry(load, 2)` and then `log(...)`, in the same order the stack would use. Spelling it out is useful in a library, where the wrapped value is bound once and exported. The example orchestrates a three-step pipeline built this way.
+@@@CODE
+@mode(host.scripted)
+
+var loadAttempts = 0;
+
+func log(target: fn(): list[int], name: string): fn(): list[int] {
+    return func(): list[int] {
+        let out = target();
+        println(i"{$ name $}: {$ out.length() $} rows");
+        return out;
+    };
+}
+
+func retry(target: fn(): list[int], times: int): fn(): list[int] {
+    return func(): list[int] {
+        var left = times;
+        while (true) {
+            try {
+                return target();
+            } catch (Exception as e) {
+                left = left - 1;
+                if (left < 0) {
+                    throw e;
+                }
+                println(i"retrying after: {$ e.message $}");
+            }
+        }
+        return [];
+    };
+}
+
+func loadRaw(): list[int] {
+    loadAttempts = loadAttempts + 1;
+    if (loadAttempts < 2) {
+        throw ValueError("source busy");
+    }
+    return [4, -1, 9, 16, -7, 25];
+}
+
+let load = log(retry(loadRaw, 2), "load");
+let rows = load();
+let clean = rows.filter(func(x: int): bool => x >= 0);
+var total = 0;
+for (x in clean) {
+    total = total + x;
+}
+println(i"clean rows: {$ clean $}");
+println(i"summary: sum={$ total $}");
+@@@END

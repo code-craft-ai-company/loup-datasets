@@ -1,0 +1,1937 @@
+@@@ROW 91d7fac6-cd59-593d-9c6a-601baef9de12
+@@@LOUP_TOPIC one @repr(C) options struct instead of many C setters
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+In review, a map-renderer binding has seven separate setter calls (`rnd_set_width`, `rnd_set_dpi`, …) before each render. Show an example of the alternative design: one `@repr(C)` options struct built in Loup and passed by value in a single call.
+@@@EXPLANATION
+Seven setters mean seven boundary crossings per render and a C object whose state depends on call order. A `@repr(C)` options struct gathers the same settings into one value with C layout, so `rnd_render(opts)` passes them in a single call with no conversion, and the struct's defaults document what a caller gets when they set nothing. Loup's struct construction with named fields keeps call sites readable, and `size_of` confirms the layout the C header promises. The program builds two option sets (one with defaults, one customized), prints the struct size and the crossings saved per render. `render` is the binding that passes the whole struct to `rnd_render`; it is type-checked here but not run, since interpreters do not execute `extern native` calls (§2-3.4).
+@@@CODE
+@mode(host.native)
+
+@repr(C)
+struct RenderOptions {
+    var width: uint32 = 1024 as uint32;
+    var height: uint32 = 768 as uint32;
+    var dpi: uint16 = 96 as uint16;
+    var zoom: uint8 = 12 as uint8;
+    var antialias: bool = true;
+    var bgRgba: uint32 = 0xFFFFFFFF as uint32;
+    var labelScale: float32 = 1.0 as float32;
+}
+
+extern native "maprnd" func rnd_render(opts: RenderOptions, out_path: string): int32;
+
+# The binding: every setting crosses in one call, by value.
+func render(o: RenderOptions, outPath: string): int {
+    return rnd_render(o, outPath) as int;
+}
+
+func describe(o: RenderOptions): string {
+    let size = i"{$ o.width $}x{$ o.height $} @{$ o.dpi $}dpi zoom {$ o.zoom $}";
+    return size + i" aa={$ o.antialias $} labels x{$ o.labelScale $}";
+}
+
+func main(): void {
+    let defaults = RenderOptions();
+    let poster = RenderOptions(width = 4961 as uint32, height = 3508 as uint32, dpi = 600 as uint16,
+                              labelScale = 1.5 as float32);
+    println(describe(defaults));
+    println(describe(poster));
+    println(i"options struct: {$ size_of[RenderOptions]() $} bytes, 1 call instead of 7 setters");
+}
+@@@END
+
+@@@ROW 98a886ef-d0a2-5c47-a6e1-323fe93697cf
+@@@LOUP_TOPIC async retry loop over a non-blocking C read
+@@@CHECK run
+@@@INSTRUCTION
+Wrap a non-blocking C socket read that returns -11 (`EAGAIN`) when no data is ready. The async wrapper should retry a bounded number of times, then give up with a timeout error, without spinning inside one long blocking call.
+@@@EXPLANATION
+A non-blocking C read is cheap per attempt, so each attempt can go through `spawnBlocking` and be awaited, which leaves room for other tasks between attempts once tasks interleave. The wrapper keeps the low-level protocol in one place: `-11` means retry, a non-negative value is a byte count, any other negative value is a real error. A bounded attempt count turns "no data ever arrives" into a `ReadTimeout` exception rather than an endless loop. `cTryRead` is the binding over `sock_read_nb`; the wrapper takes it as a parameter, and this run passes a fake that stands in for the socket and returns `EAGAIN` a given number of times before delivering data (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). It shows one successful read and one timeout.
+@@@CODE
+@mode(host.native)
+
+class ReadTimeout : Exception {}
+class SocketError : Exception {}
+const EAGAIN: int = -11;
+extern native "sockx" func sock_read_nb(fd: int32, buf: buffer[uint8, 4096], cap: int32): int32;
+
+# The binding: one non-blocking attempt.
+func cTryRead(fd: int): int {
+    var buf: buffer[uint8, 4096];
+    return sock_read_nb(fd as int32, buf, 4096i32) as int;
+}
+
+# Stands in for the socket in this run: EAGAIN a set number of times, then data.
+var emptyPolls: int = 0;
+
+func fakeTryRead(fd: int): int {
+    if (emptyPolls > 0) {
+        emptyPolls = emptyPolls - 1;
+        return EAGAIN;
+    }
+    return 128;
+}
+
+async func readAsync(tryRead: fn(int): int, fd: int, maxAttempts: int): Task[int] {
+    for (n in 1..(maxAttempts + 1)) {
+        let rc = await spawnBlocking(func() => tryRead(fd));
+        if (rc >= 0) {
+            return rc;
+        }
+        if (rc != EAGAIN) {
+            throw SocketError(i"read failed: {$ rc $}");
+        }
+    }
+    throw ReadTimeout(i"no data after {$ maxAttempts $} attempts");
+}
+
+async func main(): Task[void] {
+    emptyPolls = 3;
+    println(i"got {$ await readAsync(fakeTryRead, 7, 5) $} bytes");
+    emptyPolls = 10;
+    try {
+        await readAsync(fakeTryRead, 7, 5);
+    } catch (ReadTimeout as e) {
+        println(i"timeout: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW abebc0db-fe6a-5abf-89c3-6e33dc9589d9
+@@@LOUP_TOPIC freestanding ping-pong buffers feeding a C codec
+@@@CHECK run
+@@@INSTRUCTION
+Ping-pong (double) buffering in freestanding Loup, please: an audio DMA fills one 8-sample buffer while a C codec encodes the other, swapping every block, with no allocation in the loop.
+@@@EXPLANATION
+Two fixed `buffer[int, 8]` blocks and an index that flips between 0 and 1 are all the state ping-pong buffering needs. Each step, the "fill" side writes the block the DMA owns, and the "encode" side processes the block that was filled in the previous step; the two never touch the same block in the same step. In freestanding Loup the blocks are `onstack` locals of the loop function, so there is no heap and each buffer's size is fixed at compile time. The loop takes the encoder as a parameter: `encodeC` is the binding the firmware passes, and the program's `main`, run on the host as the compile check, passes a fake that stands in for the C codec (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). It runs four DMA blocks and prints the checksum of each encoded block.
+@@@CODE
+@mode(freestanding)
+
+extern native "codec" func enc_block(
+    s0: int32,
+    s1: int32,
+    s2: int32,
+    s3: int32,
+    s4: int32,
+    s5: int32,
+    s6: int32,
+    s7: int32,
+): int32
+
+const N = 8
+
+func fill(block: buffer[int, 8], seq: int): void {
+    for (var i = 0; i < N; i = i + 1) {
+        block[i] = (seq * 10 + i) % 64
+    }
+}
+
+# The binding the firmware passes: the completed block goes to the C codec.
+func encodeC(block: buffer[int, 8]): int {
+    return enc_block(block[0] as int32, block[1] as int32, block[2] as int32, block[3] as int32,
+                     block[4] as int32, block[5] as int32, block[6] as int32, block[7] as int32) as int
+}
+
+# Stands in for the C codec in this run.
+func encodeFake(block: buffer[int, 8]): int {
+    var acc = 0
+    for (var i = 0; i < N; i = i + 1) {
+        acc = acc * 3 + block[i]
+    }
+    return acc % 10007
+}
+
+func pingPong(encode: fn(buffer[int, 8]): int, blocks: int): void {
+    onstack var ping: buffer[int, 8];
+    onstack var pong: buffer[int, 8];
+    var active = 0
+    fill(ping, 0)
+    for (var seq = 1; seq <= blocks; seq = seq + 1) {
+        if (active == 0) {
+            fill(pong, seq)
+            println(encode(ping))
+        } else {
+            fill(ping, seq)
+            println(encode(pong))
+        }
+        active = 1 - active
+    }
+}
+
+func main(): void {
+    pingPong(encodeFake, 4)
+}
+@@@END
+
+@@@ROW adc55621-2c0f-5f7a-b70d-2d6c26da8c77
+@@@LOUP_TOPIC nested with blocks closing two C handles in reverse order
+@@@CHECK run
+@@@INSTRUCTION
+My CLI `convert input.tif output.webp` manages two C handles at once, a decoder and an encoder, so that both are always closed, in reverse order of opening, even when the encode step fails.
+@@@EXPLANATION
+Nesting two `with` statements gives exactly the guarantees a CLI needs: each `Closeable` resource's `close()` runs on every exit from its block, and the inner block exits first, so the encoder is closed before the decoder, the reverse of opening, matching how C libraries usually expect dependent handles to be released. A failure inside the inner block still runs both closes before the exception reaches the `catch`. `CImageIo` is the binding over the six C functions; the two `Closeable` wrappers work through an `ImageIo`, and this run passes a fake that stands in for the C library and logs each open and close (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program runs one successful conversion and one that fails during encoding.
+@@@CODE
+@mode(host.native)
+
+class EncodeError : Exception {}
+extern native "imgio" func dec_open(path: string): NativeHandle;
+extern native "imgio" func dec_pixels(d: NativeHandle): int64;
+extern native "imgio" func dec_close(d: NativeHandle): void;
+extern native "imgio" func enc_open(path: string): NativeHandle;
+extern native "imgio" func enc_write(e: NativeHandle, pixels: int64): int64;
+extern native "imgio" func enc_close(e: NativeHandle): void;
+
+interface ImageIo {
+    func openDecoder(path: string): int;
+    func pixels(d: int): int;
+    func closeDecoder(d: int): void;
+    func openEncoder(path: string): int;
+    func write(e: int, px: int): int;
+    func closeEncoder(e: int): void;
+}
+
+# The binding: keeps the C handles in a table and gives out small ids.
+class CImageIo implements ImageIo {
+    var handles: list[NativeHandle] = [];
+
+    pub modifier func openDecoder(path: string): int {
+        this.handles.push(dec_open(path));
+        return this.handles.length() - 1;
+    }
+
+    pub func pixels(d: int): int {
+        return dec_pixels(this.handles[d]) as int;
+    }
+
+    pub func closeDecoder(d: int): void {
+        dec_close(this.handles[d]);
+    }
+
+    pub modifier func openEncoder(path: string): int {
+        this.handles.push(enc_open(path));
+        return this.handles.length() - 1;
+    }
+
+    pub func write(e: int, px: int): int {
+        let n = enc_write(this.handles[e], px as int64) as int;
+        if (n < 0) {
+            throw EncodeError(i"enc_write failed: {$ n $}");
+        }
+        return n;
+    }
+
+    pub func closeEncoder(e: int): void {
+        enc_close(this.handles[e]);
+    }
+}
+
+# Stands in for the C library in this run and logs each call.
+class LoggingIo implements ImageIo {
+    var paths: list[string] = [];
+
+    pub modifier func openDecoder(path: string): int {
+        println(i"  dec_open {$ path $}");
+        this.paths.push(path);
+        return this.paths.length() - 1;
+    }
+
+    pub func pixels(d: int): int {
+        return this.paths[d].length() * 1000;
+    }
+
+    pub func closeDecoder(d: int): void {
+        println(i"  dec_close {$ this.paths[d] $}");
+    }
+
+    pub modifier func openEncoder(path: string): int {
+        println(i"  enc_open {$ path $}");
+        this.paths.push(path);
+        return this.paths.length() - 1;
+    }
+
+    pub func write(e: int, px: int): int {
+        if (this.paths[e].endsWith(".bad")) {
+            throw EncodeError("unsupported output format");
+        }
+        return px / 10;
+    }
+
+    pub func closeEncoder(e: int): void {
+        println(i"  enc_close {$ this.paths[e] $}");
+    }
+}
+
+class Decoder implements Closeable {
+    let io: ImageIo;
+    let id: int;
+
+    new(io: ImageIo, path: string) {
+        this.io = io;
+        var d = 0;
+        safe {
+            d = io.openDecoder(path);
+        }
+        this.id = d;
+    }
+
+    pub func pixels(): int {
+        return this.io.pixels(this.id);
+    }
+
+    pub func close(): void {
+        this.io.closeDecoder(this.id);
+    }
+}
+
+class Encoder implements Closeable {
+    let io: ImageIo;
+    let id: int;
+
+    new(io: ImageIo, path: string) {
+        this.io = io;
+        var e = 0;
+        safe {
+            e = io.openEncoder(path);
+        }
+        this.id = e;
+    }
+
+    pub func write(px: int): int {
+        return this.io.write(this.id, px);
+    }
+
+    pub func close(): void {
+        this.io.closeEncoder(this.id);
+    }
+}
+
+func convert(io: ImageIo, input: string, output: string): void {
+    println(i"convert {$ input $} -> {$ output $}");
+    try {
+        with (dec = Decoder(io, input)) {
+            with (enc = Encoder(io, output)) {
+                println(i"  wrote {$ enc.write(dec.pixels()) $} bytes");
+            }
+        }
+    } catch (EncodeError as e) {
+        println(i"  failed: {$ e.message $}");
+    }
+}
+
+func main(): void {
+    let io = LoggingIo();
+    convert(io, "scan.tif", "scan.webp");
+    convert(io, "scan.tif", "scan.bad");
+}
+@@@END
+
+@@@ROW b9538a83-efa2-5d35-8fac-483e3a10eebd
+@@@LOUP_TOPIC thread-private buffers merged after join
+@@@CHECK run
+@@@INSTRUCTION
+Implement a parallel byte histogram for a log-compression tool: four threads each fill a private 16-bin histogram over their slice (the C compressor later reads the merged table), then the main thread merges them. No locks should be needed.
+@@@EXPLANATION
+Giving every thread a private result is the zero-cost way to avoid synchronization: each worker builds its own 16-bin histogram in a local list and returns it, and the main thread adds the four lists after `join()`. No `Mutex` or `Atomic` is involved because no memory is written by more than one thread. The merged table is then the one value handed to C. The program bins the low nibble of each byte in a 64-byte sample, checks that the merged total equals the input size, and prints the table.
+@@@CODE
+@mode(host.scripted)
+
+func histogram(data: bytes, lo: int, to: int): list[int] {
+    var bins: list[int] = [];
+    for (k in 0..16) {
+        bins.push(0);
+    }
+    for (i in lo..to) {
+        let b = (data[i] as int) & 0x0F;
+        bins[b] = bins[b] + 1;
+    }
+    return bins;
+}
+
+var raw: list[int] = [];
+for (i in 0..64) {
+    raw.push((i * 37 + 11) % 256);
+}
+
+let data = bytesFromInts(raw);
+var hs: list[ThreadHandle[list[int]]] = [];
+for (w in 0..4) {
+    hs.push(Thread.spawnWith(func() => histogram(data, w * 16, (w + 1) * 16)));
+}
+
+var merged: list[int] = [];
+for (k in 0..16) {
+    merged.push(0);
+}
+
+for (h in hs) {
+    let part = h.join();
+    for (k in 0..16) {
+        merged[k] = merged[k] + part[k];
+    }
+}
+
+var total = 0;
+for (c in merged) {
+    total = total + c;
+}
+
+println(i"histogram: {$ merged $}");
+println(i"total {$ total $} of {$ data.length() $} bytes");
+@@@END
+
+@@@ROW bda210fd-7da1-5b72-8d2f-e46170d14b20
+@@@LOUP_TOPIC fixed-width record serialization for a C bridge
+@@@CHECK run
+@@@INSTRUCTION
+Show an example from a payroll package that must hand employee records to a C mainframe bridge as fixed-width 32-byte lines: 8-char ID left-justified, 16-char name truncated or space-padded, 8-digit zero-padded cents. Serialize imperatively and reject records that would not fit.
+@@@EXPLANATION
+Fixed-width formats are about exact lengths, so the serializer pads or truncates each field explicitly and asserts the line length before anything crosses into C: a record whose ID is too long or whose amount needs more than eight digits is rejected with a Loup exception instead of producing a shifted line the C side would misread. Building the line as a `string` is fine here because the format is ASCII; it crosses as a NUL-terminated copy. `cPut` is the binding over `mf_put_record`; `ship` takes the put function as a parameter, and this run passes a fake that stands in for the bridge and prints what it receives (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program serializes three employees, one of which is rejected for an oversized amount.
+@@@CODE
+@mode(host.native)
+
+class RecordTooWide : Exception {}
+extern native "mfbridge" func mf_put_record(line: string, len: int32): int32;
+
+# The binding: a line that already passed the width checks.
+func cPut(line: string): int {
+    return mf_put_record(line, 32i32) as int;
+}
+
+# Stands in for the mainframe bridge in this run: shows what it received.
+func fakePut(line: string): int {
+    println(i"[{$ line $}]");
+    return 0;
+}
+
+func padRight(s: string, width: int): string {
+    if (s.length() >= width) {
+        return s.substring(0, width);
+    }
+    return s + " ".repeat(width - s.length());
+}
+
+func zeroPad(n: int, width: int): string {
+    let digits = n.to_string();
+    if (digits.length() > width) {
+        throw RecordTooWide(i"amount {$ n $} needs {$ digits.length() $} digits");
+    }
+    return "0".repeat(width - digits.length()) + digits;
+}
+
+func line(id: string, name: string, cents: int): string {
+    if (id.length() > 8) {
+        throw RecordTooWide(i"id {$ id $} longer than 8");
+    }
+    let out = padRight(id, 8) + padRight(name, 16) + zeroPad(cents, 8);
+    if (out.length() != 32) {
+        throw RecordTooWide("internal: line is not 32 chars");
+    }
+    return out;
+}
+
+func ship(put: fn(string): int, staff: list[tuple[string, string, int]]): void {
+    for (s in staff) {
+        try {
+            put(line(s.0, s.1, s.2));
+        } catch (RecordTooWide as e) {
+            println(i"rejected {$ s.0 $}: {$ e.message $}");
+        }
+    }
+}
+
+func main(): void {
+    ship(
+        fakePut,
+        [("E1001", "Ada Lovelace", 523000), ("E1002", "Bartholomew Featherstone", 418050), ("E1003", "Cy", 123456789)],
+    );
+}
+@@@END
+
+@@@ROW bf9c22ab-ca57-555e-a6f0-920c0778365f
+@@@LOUP_TOPIC parallel varint encoding for a C writer
+@@@CHECK run
+@@@INSTRUCTION
+Show an example where several threads each encode their own batch of integers as protobuf-style varints (LEB128) for a C writer, and the main thread concatenates the encoded chunks in batch order. Include a decoder to prove the bytes round-trip.
+@@@EXPLANATION
+Varint encoding writes 7 bits per byte, setting the high bit on every byte except the last, so small numbers take one byte and the C writer receives a compact stream. Each thread encodes its own batch into its own list and returns it; nothing is shared, so the encoding is parallel with no synchronization, and joining in order preserves batch order. Decoding reads bytes until one has the high bit clear. The program encodes three batches on three threads, concatenates them into one `bytes` value, and decodes the stream back to the original numbers. `cAppend` is the binding over `pbw_append`; `handOff` takes it as a parameter, and this run passes a fake that stands in for the C writer (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "pbw" func pbw_append(data: bytes, len: uint64): int32;
+
+# The binding: the concatenated stream crosses once.
+func cAppend(data: bytes): int {
+    return pbw_append(data, data.length() as uint64) as int;
+}
+
+# Stands in for the C writer in this run.
+func fakeAppend(data: bytes): int {
+    return data.length();
+}
+
+func handOff(append: fn(bytes): int, data: bytes): int {
+    return append(data);
+}
+
+func encodeBatch(values: list[int]): list[int] {
+    var out: list[int] = [];
+    for (v in values) {
+        var x = v;
+        while (x >= 0x80) {
+            out.push((x & 0x7F) | 0x80);
+            x = x >> 7;
+        }
+        out.push(x);
+    }
+    return out;
+}
+
+func decodeAll(b: bytes): list[int] {
+    var vals: list[int] = [];
+    var cur = 0;
+    var shift = 0;
+    for (i in 0..b.length()) {
+        let byte = b[i] as int;
+        cur = cur | ((byte & 0x7F) << shift);
+        if ((byte & 0x80) == 0) {
+            vals.push(cur);
+            cur = 0;
+            shift = 0;
+        } else {
+            shift = shift + 7;
+        }
+    }
+    return vals;
+}
+
+func main(): void {
+    let batches = [[1, 127, 128], [300, 16384], [0, 2097151, 5]];
+    var hs: list[ThreadHandle[list[int]]] = [];
+    for (b in batches) {
+        hs.push(Thread.spawnWith(func() => encodeBatch(b)));
+    }
+    var stream: list[int] = [];
+    for (h in hs) {
+        for (x in h.join()) {
+            stream.push(x);
+        }
+    }
+    let encoded = bytesFromInts(stream);
+    println(i"{$ handOff(fakeAppend, encoded) $} bytes handed to the writer: {$ encoded.toHex() $}");
+    println(i"decoded: {$ decodeAll(encoded) $}");
+}
+@@@END
+
+@@@ROW c47413bf-f238-5fbd-84fa-5e860a636701
+@@@LOUP_TOPIC joining output before a single C write
+@@@CHECK run
+@@@INSTRUCTION
+A web endpoint writes its HTML response through a C socket writer: it currently calls `sock_write` once per fragment (about 40 fragments per page). Collect the fragments and write once, and quantify the saved calls for 5,000 requests.
+@@@EXPLANATION
+Every `string` argument to a C function is copied into a NUL-terminated buffer and every call has a fixed cost, so 40 small writes cost 40 copies and 40 crossings. Collecting the fragments in a `list[string]` and joining them once produces one string, so each request makes one crossing and one copy of the whole page; the join's temporary is released as soon as the write returns. For a high-concurrency server this also shortens the time any per-connection lock is held. `cWrite` is the binding over `sock_write`; both renderers take the write function as a parameter, and this run passes a fake that stands in for the C writer and counts crossings (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program renders a page both ways and counts crossings for 5,000 requests.
+@@@CODE
+@mode(host.native)
+
+extern native "sockw" func sock_write(fd: int32, s: string): int32;
+
+# The binding: one crossing and one string copy per call.
+func cWrite(s: string): int {
+    return sock_write(3i32, s) as int;
+}
+
+# Stands in for the C writer in this run, counting crossings.
+var crossings: int = 0;
+
+func fakeWrite(s: string): int {
+    crossings = crossings + 1;
+    return s.length();
+}
+
+func fragments(user: string): list[string] {
+    var parts: list[string] = ["<html><body>", i"<h1>Orders for {$ user $}</h1>", "<ul>"];
+    for (i in 0..36) {
+        parts.push(i"<li>order {$ i $}</li>");
+    }
+    parts.push("</ul></body></html>");
+    return parts;
+}
+
+func renderPerFragment(out: fn(string): int, user: string): int {
+    var n = 0;
+    for (p in fragments(user)) {
+        n = n + out(p);
+    }
+    return n;
+}
+
+func renderBatched(out: fn(string): int, user: string): int {
+    let page = fragments(user).join("");
+    return out(page);
+}
+
+func main(): void {
+    let a = renderPerFragment(fakeWrite, "mia");
+    let perRequestA = crossings;
+    crossings = 0;
+    let b = renderBatched(fakeWrite, "mia");
+    println(i"same page size: {$ a == b $} ({$ b $} bytes)");
+    println(i"per request: {$ perRequestA $} writes vs {$ crossings $}");
+    println(i"for 5000 requests: {$ 5000 * perRequestA $} vs {$ 5000 * crossings $} C calls");
+}
+@@@END
+
+@@@ROW c9f56b2e-8afd-5530-97fa-f8fab5f2a15d
+@@@LOUP_TOPIC typed exceptions from a C client wrapper
+@@@CHECK run
+@@@INSTRUCTION
+Our HTTP handlers wrap every C database call in `catch (Exception as e) { return 500; }`, which hides client mistakes as server errors. Show an example of refactoring to typed exceptions raised by the C wrapper and mapped to the right status codes in one place.
+@@@EXPLANATION
+The wrapper is the one place that knows what each C status code means, so it should raise a distinct exception class per meaning (`NotFound`, `Conflict`, `DbUnavailable`), all deriving from one base. Handlers then call the wrapper without any `try`, and a single mapping function turns exception types into HTTP statuses, ordered from specific to general so an unexpected failure still becomes 500 while known client errors become 404 or 409. `cGet` is the binding over `db_get`; the wrapper takes it as a parameter, and this run passes a fake that stands in for the C client with statuses covering each case (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+class DbError : Exception {}
+class NotFound : DbError {}
+class Conflict : DbError {}
+class DbUnavailable : DbError {}
+extern native "dbc" func db_get(key: string): int32;
+
+# The binding: the raw C status.
+func cGet(key: string): int {
+    return db_get(key) as int;
+}
+
+# Stands in for the C client in this run: scripted statuses per key.
+func fakeGet(key: string): int {
+    let codes: dict[string, int] = {"user/1": 0, "user/99": -2, "cart/7": -17, "stats": -104};
+    return codes.get(key) ?? -2;
+}
+
+# The one place that interprets status codes.
+func dbGet(call: fn(string): int, key: string): string {
+    let rc = call(key);
+    if (rc == 0) {
+        return i"row for {$ key $}";
+    }
+    if (rc == -2) {
+        throw NotFound(i"{$ key $} not found");
+    }
+    if (rc == -17) {
+        throw Conflict(i"{$ key $} locked by another writer");
+    }
+    throw DbUnavailable(i"db error {$ rc $}");
+}
+
+func respond(call: fn(string): int, key: string): string {
+    try {
+        return i"200 {$ dbGet(call, key) $}";
+    } catch (NotFound as e) {
+        return i"404 {$ e.message $}";
+    } catch (Conflict as e) {
+        return i"409 {$ e.message $}";
+    } catch (DbError as e) {
+        return i"500 {$ e.message $}";
+    }
+}
+
+func main(): void {
+    for (key in ["user/1", "user/99", "cart/7", "stats"]) {
+        println(respond(fakeGet, key));
+    }
+}
+@@@END
+
+@@@ROW ceb80390-6375-547c-ac83-4d47f7c050a5
+@@@LOUP_TOPIC sharded synchronized wrappers over a C hash table
+@@@CHECK run
+@@@INSTRUCTION
+Propose a scalable design for a production session store built on a non-thread-safe C hash table: shard keys across four C table instances, each behind its own lock, so unrelated sessions don't contend.
+@@@EXPLANATION
+One lock around one C table serializes every request; four tables, each owned by its own `synchronized class` instance, let requests for different shards proceed independently, and a key always maps to the same shard through a stable hash, so a session is never split across tables. Each shard serializes access to its own C instance, so the C table needs no thread-safety claim. The program routes twelve session writes from four threads, then reports how many keys each shard holds and confirms reads find every key. `CTable` is the binding over one C table; each shard holds a `Table`, and this run gives the shards a dictionary fake that stands in for the C library (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "cht" func ht_new(): NativeHandle;
+extern native "cht" func ht_put(t: NativeHandle, k: string, v: string): int32;
+extern native "cht" func ht_get(t: NativeHandle, k: string): string;
+extern native "cht" func ht_count(t: NativeHandle): int64;
+
+interface Table {
+    func put(k: string, v: string): void;
+    func get(k: string): Option[string];
+    func size(): int;
+}
+
+# The binding: one non-thread-safe C table per shard.
+class CTable implements Table {
+    let t: NativeHandle;
+    new() {
+        this.t = ht_new();
+    }
+
+    pub func put(k: string, v: string): void {
+        ht_put(this.t, k, v);
+    }
+
+    pub func get(k: string): Option[string] {
+        let v = ht_get(this.t, k);
+        return if (v.length() == 0) {
+            None
+        } else {
+            Some(v)
+        };
+    }
+
+    pub func size(): int {
+        return ht_count(this.t) as int;
+    }
+}
+
+# Stands in for the C table in this run.
+class DictTable implements Table {
+    var data: dict[string, string] = {};
+
+    pub modifier func put(k: string, v: string): void {
+        this.data[k] = v;
+    }
+
+    pub func get(k: string): Option[string] {
+        return this.data.get(k);
+    }
+
+    pub func size(): int {
+        return this.data.length();
+    }
+}
+
+synchronized class Shard implements Sendable {
+    let table: Table;
+
+    new(table: Table) {
+        this.table = table;
+    }
+
+    pub modifier func put(k: string, v: string): void {
+        safe {
+            this.table.put(k, v);
+        }
+    }
+
+    pub modifier func get(k: string): Option[string] {
+        return this.table.get(k);
+    }
+
+    pub modifier func size(): int {
+        return this.table.size();
+    }
+}
+
+let SHARDS = [Shard(DictTable()), Shard(DictTable()), Shard(DictTable()), Shard(DictTable())];
+
+func shardFor(key: string): Shard {
+    var h = 0;
+    for (i in 0..key.byteLength()) {
+        h = (h * 31 + key.byteAt(i)) % 1000003;
+    }
+    return SHARDS[h % 4];
+}
+
+func writer(base: int): int {
+    for (i in 0..3) {
+        let k = i"sess-{$ base * 3 + i $}";
+        safe {
+            shardFor(k).put(k, i"user{$ base $}");
+        }
+    }
+    return 3;
+}
+
+func main(): void {
+    var hs: list[ThreadHandle[int]] = [];
+    for (w in 0..4) {
+        hs.push(Thread.spawnWith(func() => writer(w)));
+    }
+    for (h in hs) {
+        h.join();
+    }
+    var found = 0;
+    for (n in 0..12) {
+        let k = i"sess-{$ n $}";
+        safe {
+            if (shardFor(k).get(k).is_some()) {
+                found = found + 1;
+            }
+        }
+    }
+    var sizes: list[int] = [];
+    safe {
+        for (s in SHARDS) {
+            sizes.push(s.size());
+        }
+    }
+    println(i"keys per shard: {$ sizes $}");
+    println(i"readable: {$ found $}/12");
+}
+@@@END
+
+@@@ROW d0d19d56-2a6f-5e2b-a8ae-c1549ba4230b
+@@@LOUP_TOPIC feature-based dispatch among C variants with a Loup fallback
+@@@CHECK run
+@@@INSTRUCTION
+Runtime dispatch problem in a production image service: a C library exposes `blur_avx2`, `blur_neon` and `blur_scalar`, plus `cpu_features()` returning a bitmask. Pick the best variant once, extensibly, and keep a pure-Loup fallback.
+@@@EXPLANATION
+Feature-based dispatch is a table lookup done once: read the CPU feature bitmask, walk an ordered list of candidates (most specific first), and keep the first whose required bits are all present. Storing candidates as data (name, required mask, function value) means adding an AVX-512 variant is one new row. The chosen function is held as a `fn(int): int` value, so the hot path is a direct call with no further checks. `nativeCandidates()` builds the table from bindings over the C variants; this run selects from a table of fakes with the same signature that stand in for them, for three machines' feature masks (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+const AVX2: int = 1 << 5;
+const NEON: int = 1 << 8;
+
+extern native "blurc" func cpu_features(): int64;
+extern native "blurc" func blur_avx2(px: int64): int64;
+extern native "blurc" func blur_neon(px: int64): int64;
+extern native "blurc" func blur_scalar(px: int64): int64;
+
+struct Variant {
+    var name: string = "";
+    var needs: int = 0;
+    var run: fn(int): int;
+}
+
+# The bindings: each C variant adapted to fn(int): int.
+func avx2C(px: int): int {
+    return blur_avx2(px as int64) as int;
+}
+func neonC(px: int): int {
+    return blur_neon(px as int64) as int;
+}
+func scalarC(px: int): int {
+    return blur_scalar(px as int64) as int;
+}
+func featuresC(): int {
+    return cpu_features() as int;
+}
+
+func nativeCandidates(): list[Variant] {
+    return [Variant(name = "blur_avx2", needs = AVX2, run = avx2C),
+            Variant(name = "blur_neon", needs = NEON, run = neonC),
+            Variant(name = "blur_scalar", needs = 0, run = scalarC)];
+}
+
+# Stand in for the C variants in this run.
+func avx2Fake(px: int): int {
+    return px / 8;
+}
+func neonFake(px: int): int {
+    return px / 6;
+}
+func scalarFake(px: int): int {
+    return px / 2;
+}
+
+func fakeCandidates(): list[Variant] {
+    return [Variant(name = "blur_avx2", needs = AVX2, run = avx2Fake),
+            Variant(name = "blur_neon", needs = NEON, run = neonFake),
+            Variant(name = "blur_scalar", needs = 0, run = scalarFake)];
+}
+
+func blurLoup(px: int): int { return px / 2; }      # pure-Loup fallback
+
+func pick(candidates: list[Variant], features: int, cAvailable: bool): Variant {
+    if (cAvailable) {
+        for (v in candidates) {
+            if ((features & v.needs) == v.needs) {
+                return v;
+            }
+        }
+    }
+    return Variant(name = "loup fallback", needs = 0, run = blurLoup);
+}
+
+func main(): void {
+    for (m in [("x86 server", AVX2 | 3, true), ("arm laptop", NEON, true), ("wasm sandbox", 0, false)]) {
+        let v = pick(fakeCandidates(), m.1, m.2);
+        let f = v.run;
+        println(i"{$ m.0 $}: {$ v.name $} -> cost {$ f(4800) $}");
+    }
+}
+@@@END
+
+@@@ROW d5b3f089-62bc-5e77-9b2a-8d46f5010565
+@@@LOUP_TOPIC collecting C logger callbacks into Loup values
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+How should our library handle diagnostics from a C PDF library that reports warnings through a registered logging callback `(level, message)`. Our library should collect them, expose them as Loup values, and never print from inside the callback.
+@@@EXPLANATION
+The callback is the boundary, so it should do the least possible: convert the C level integer into a Loup enum, append a record to a list, and return. The library then exposes the collected warnings as a `list[Diag]` after the C call returns, where callers can filter and format them with ordinary code; printing, I/O and exceptions stay outside the callback. Because the callback is stored by C, its registration needs an `@unsafe("escapingBorrow: …")` acknowledgment; using a top-level function makes the reason simple. The program simulates the C library emitting four diagnostics and then reports the warnings and errors.
+@@@CODE
+@mode(host.native)
+
+@unsafe("escapingBorrow: pdf_set_logger keeps cb until pdf_set_logger is called again")
+extern native "pdfx" func pdf_set_logger(cb: fn(int, string): int): void;
+
+enum Level { Info, Warning, Error }
+
+struct Diag {
+    var level: Level;
+    var text: string = "";
+}
+
+var collected: list[Diag] = [];
+
+func onLog(level: int, msg: string): int {
+    var lv = Level.Info;
+    if (level == 1) {
+        lv = Level.Warning;
+    }
+    if (level >= 2) {
+        lv = Level.Error;
+    }
+    collected.push(Diag(level = lv, text = msg));
+    return 0;
+}
+
+func install(): void {
+    @unsafe("escapingBorrow: onLog is a top-level function that lives for the whole process")
+    pdf_set_logger(onLog);
+}
+
+func main(): void {
+    # Simulated C output while rendering a document.
+    onLog(0, "opened 12 pages");
+    onLog(1, "font Helvetica substituted");
+    onLog(2, "image on page 7 is corrupt");
+    onLog(1, "missing ToUnicode map");
+    for (d in collected) {
+        match d.level {
+            Info => { }
+            Warning => { println(i"warning: {$ d.text $}"); }
+            Error => { println(i"error: {$ d.text $}"); }
+        }
+    }
+    println(i"{$ collected.length() $} diagnostics collected");
+}
+@@@END
+
+@@@ROW e350a190-b8c0-562d-85e3-1b8a0ee0cea7
+@@@LOUP_TOPIC transient-vs-permanent retry around C status codes
+@@@CHECK run
+@@@INSTRUCTION
+Show an example, as you'd want it in a code review, of a robust retry wrapper for a C storage call that returns `-4` (`EINTR`) or `-16` (`EBUSY`) for transient failures and other negative codes for permanent ones. Retry only the transient ones, with a capped backoff schedule.
+@@@EXPLANATION
+Retrying everything turns a permanent failure (bad path, no permission) into a slow failure, so the wrapper classifies first: transient codes are retried up to a limit with growing delays, anything else is raised immediately with its code. The backoff schedule is computed, not slept, here, so the example stays fast; in production the wait would use `system.time`'s `sleepNs`. The caller receives either the result or one exception describing the last failure and the number of attempts. `cFlush` is the binding over `st_flush`; the retry wrapper takes it as a parameter, and this run passes a fake that stands in for the C library and replays three scenarios (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4): success after two transient failures, an immediate permanent failure, and exhaustion of the retry budget.
+@@@CODE
+@mode(host.native)
+
+class StorageError : Exception {}
+const EINTR: int = -4;
+const EBUSY: int = -16;
+extern native "stor" func st_flush(): int32;
+
+# The binding: one flush attempt.
+func cFlush(): int {
+    return st_flush() as int;
+}
+
+# Stands in for the storage library in this run: replays a scripted sequence.
+var script: list[int] = [];
+var flushes: int = 0;
+
+func fakeFlush(): int {
+    let rc = script[flushes % script.length()];
+    flushes = flushes + 1;
+    return rc;
+}
+
+func isTransient(rc: int): bool {
+    return rc == EINTR or rc == EBUSY;
+}
+
+func withRetry(flush: fn(): int, maxAttempts: int): string {
+    var delayMs = 10;
+    var schedule: list[int] = [];
+    for (tryNo in 0..maxAttempts) {
+        let rc = flush();
+        if (rc >= 0) {
+            return i"ok after {$ tryNo + 1 $} attempt(s), waits {$ schedule $}";
+        }
+        if (not isTransient(rc)) {
+            throw StorageError(i"permanent failure {$ rc $} on attempt {$ tryNo + 1 $}");
+        }
+        schedule.push(delayMs);
+        delayMs = if (delayMs * 2 > 80) {
+            80
+        } else {
+            delayMs * 2
+        };
+    }
+    throw StorageError(i"gave up after {$ maxAttempts $} transient failures, waits {$ schedule $}");
+}
+
+func main(): void {
+    for (s in [[EINTR, EBUSY, 0], [-13], [EBUSY]]) {
+        script = s;
+        flushes = 0;
+        try {
+            println(withRetry(fakeFlush, 6));
+        } catch (StorageError as e) {
+            println(e.message);
+        }
+    }
+}
+@@@END
+
+@@@ROW e65c3f0a-988f-53b6-9d46-b012fdcdce29
+@@@LOUP_TOPIC composed function pipeline over C filters
+@@@CHECK run
+@@@INSTRUCTION
+Our audio CLI orchestrates a chain of C filters (gain, clip, quantize) chosen by flags, turning them into a list of stage functions once so the per-sample loop has no flag checks.
+@@@EXPLANATION
+Function values let the CLI build the processing pipeline once: the flags are parsed before the sample loop into a `list[fn(int): int]` of enabled stages, and the per-sample loop just applies the stages in order, so no flag is checked per sample. `nativeFilters()` supplies bindings over the three C filters; this run builds from `fakeFilters()`, which stand in for them (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). Adding a filter is one function and one flag branch. The program builds two pipelines from two flag sets and runs eight samples through each.
+@@@CODE
+@mode(host.native)
+
+extern native "afilt" func flt_gain(x: int32): int32;
+extern native "afilt" func flt_clip(x: int32): int32;
+extern native "afilt" func flt_quant(x: int32): int32;
+
+struct Filters {
+    var gain: fn(int): int;
+    var clip: fn(int): int;
+    var quantize: fn(int): int;
+}
+
+# The bindings: each C filter adapted to fn(int): int.
+func gainC(x: int): int {
+    return flt_gain(x as int32) as int;
+}
+
+func clipC(x: int): int {
+    return flt_clip(x as int32) as int;
+}
+
+func quantC(x: int): int {
+    return flt_quant(x as int32) as int;
+}
+
+func nativeFilters(): Filters {
+    return Filters(gain = gainC, clip = clipC, quantize = quantC);
+}
+
+# Stand in for the C filters in this run.
+func gainFake(x: int): int {
+    return x * 3 / 2;
+}
+
+func clipFake(x: int): int {
+    if (x > 1000) {
+        return 1000;
+    }
+    if (x < -1000) {
+        return -1000;
+    }
+    return x;
+}
+
+func quantFake(x: int): int {
+    return (x / 100) * 100;
+}
+
+func fakeFilters(): Filters {
+    return Filters(gain = gainFake, clip = clipFake, quantize = quantFake);
+}
+
+func build(f: Filters, flags: list[string]): list[fn(int): int] {
+    var stages: list[fn(int): int] = [];
+    for (flag in flags) {
+        if (flag == "--gain") {
+            stages.push(f.gain);
+        }
+        if (flag == "--clip") {
+            stages.push(f.clip);
+        }
+        if (flag == "--quantize") {
+            stages.push(f.quantize);
+        }
+    }
+    return stages;
+}
+
+func apply(stages: list[fn(int): int], sample: int): int {
+    var v = sample;
+    for (stage in stages) {
+        v = stage(v);
+    }
+    return v;
+}
+
+func main(): void {
+    let samples = [-900, -250, 0, 333, 640, 700, 999, 1200];
+    for (flags in [["--gain", "--clip"], ["--gain", "--clip", "--quantize"]]) {
+        let stages = build(fakeFilters(), flags);
+        var out: list[int] = [];
+        for (s in samples) {
+            out.push(apply(stages, s));
+        }
+        println(i"{$ flags $}: {$ out $}");
+    }
+}
+@@@END
+
+@@@ROW ebd85005-22c6-5e9e-8366-0417be06bf74
+@@@LOUP_TOPIC lock-rank checking for locks guarding C libraries
+@@@CHECK run
+@@@INSTRUCTION
+Production hang between two locks that guard two C libraries (a cache and a metrics sink): one code path takes cache→metrics, another takes metrics→cache. Add a lock-ordering check that reports the inversion instead of deadlocking.
+@@@EXPLANATION
+Two locks taken in opposite orders by two threads is the classic deadlock. The fix is a global order (every lock gets a rank, and a thread may only acquire locks of increasing rank), and the debugging aid is to enforce that order in a wrapper: each acquisition checks the highest rank the current path already holds and throws a clear error on an inversion, so the bug shows up as an exception with both lock names during testing instead of a hang in production. The program wraps two `Mutex`es with ranks, runs the correct path, then the inverted path, which is reported.
+@@@CODE
+@mode(host.scripted)
+
+class LockOrderError : Exception {}
+
+class RankedLock {
+    pub let name: string;
+    pub let rank: int;
+    let m: Mutex[int];
+
+    new(name: string, rank: int) {
+        this.name = name;
+        this.rank = rank;
+        this.m = Mutex.new(0);
+    }
+
+    pub func acquire(held: list[RankedLock]): MutexGuard[int] {
+        for (h in held) {
+            if (h.rank >= this.rank) {
+                let wanted = i"{$ this.name $} (rank {$ this.rank $})";
+                throw LockOrderError(i"acquiring {$ wanted $} while holding {$ h.name $} (rank {$ h.rank $})");
+            }
+        }
+        return this.m.lock();
+    }
+}
+
+let CACHE = RankedLock("cache", 1);
+let METRICS = RankedLock("metrics", 2);
+
+func path(first: RankedLock, second: RankedLock): string {
+    let g1 = first.acquire([]);
+    try {
+        let g2 = second.acquire([first]);
+        g2.release();
+        return i"{$ first.name $} -> {$ second.name $}: ok";
+    } finally {
+        g1.release();
+    }
+}
+
+println(path(CACHE, METRICS));
+try {
+    println(path(METRICS, CACHE));
+} catch (LockOrderError as e) {
+    println(i"inversion: {$ e.message $}");
+}
+@@@END
+
+@@@ROW f0d7e1a2-5859-51d6-b5c1-d596116ef7c9
+@@@LOUP_TOPIC struct-of-arrays buffers for a C SIMD kernel
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Particle data for a C SIMD routine needs refactoring on a memory-limited device: from a `list[Particle]` of structs (array-of-structs) to three `buffer[float32, 256]` arrays (struct-of-arrays) that the C kernel can process in place.
+@@@EXPLANATION
+A list of struct values stores each particle as its own record, and a C SIMD kernel wants each coordinate contiguous, so the array-of-structs layout would have to be converted on every call. A struct-of-arrays layout with one `buffer[float32, 256]` per coordinate is already contiguous, header-free, and `float32` per element (4 bytes instead of `float`'s 8), so the kernel reads it directly and memory per particle shrinks. The program fills both layouts with the same 256 particles, applies the same velocity step to each, checks they agree, and prints the payload bytes of each layout. `stepNative` is the binding that hands both buffers to `step_x`; it is type-checked here but not run, since interpreters do not execute `extern native` calls (§2-3.4), so the program performs the same step in Loup to compare the layouts.
+@@@CODE
+@mode(host.native)
+
+const N: int = 256;
+
+@repr(C)
+struct Particle {
+    var x: float = 0.0;
+    var y: float = 0.0;
+    var vx: float = 0.0;
+}
+
+extern native "simdk" func step_x(xs: buffer[float32, 256], vxs: buffer[float32, 256], n: int32, dt: float32): void;
+
+# The binding: the struct-of-arrays buffers go to the SIMD kernel as-is.
+func stepNative(xs: buffer[float32, 256], vxs: buffer[float32, 256], dt: float): void {
+    step_x(xs, vxs, N as int32, dt as float32);
+}
+
+func main(): void {
+    var aos: list[Particle] = [];
+    var xs: buffer[float32, 256];
+    var ys: buffer[float32, 256];
+    var vxs: buffer[float32, 256];
+    for (i in 0..N) {
+        aos.push(Particle(x = i as float, y = 0.0, vx = 0.5));
+        xs[i] = i as float32;
+        ys[i] = 0.0 as float32;
+        vxs[i] = 0.5 as float32;
+    }
+    for (i in 0..N) {
+        var p = aos[i];
+        p.x = p.x + p.vx * 2.0;
+        aos[i] = p;
+        xs[i] = xs[i] + vxs[i] * (2.0 as float32);      # the same step the C kernel performs
+    }
+    println(i"particle 10: aos x={$ aos[10].x $}, soa x={$ xs[10] $}");
+    println(i"array-of-structs payload: {$ N * (size_of[Particle]() as int) $} bytes");
+    println(i"struct-of-arrays payload: {$ 3 * N * (size_of[float32]() as int) $} bytes");
+}
+@@@END
+
+@@@ROW f21d4003-56f8-5596-b5b5-5a0d286e9fa2
+@@@LOUP_TOPIC request-id tracing of C calls from async code
+@@@CHECK run
+@@@INSTRUCTION
+Make async code that calls a C geocoder debuggable: every C call should be logged with the request id that caused it, so when two requests' calls interleave in the log we can still tell them apart.
+@@@EXPLANATION
+Pass a small context value through the async call chain and have the one wrapper that calls C log the context's request id with the operation and its result. Because the wrapper is the only caller of the C function, no call can escape the trace, and because the id travels with the data instead of living in module state, concurrent requests cannot overwrite each other's id. The program runs two requests whose calls interleave and prints the trace, followed by a per-request summary built from it. `cLookup` is the binding over `geo_lookup`; the handlers take the lookup as a parameter, and this run passes a fake that stands in for the C geocoder (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "geo" func geo_lookup(address: string): string;
+
+struct Ctx {
+    var requestId: string = "";
+}
+
+# The binding: the raw C lookup.
+func cLookup(address: string): string {
+    return geo_lookup(address);
+}
+
+# Stands in for the C geocoder in this run.
+func fakeLookup(address: string): string {
+    return i"{$ address.length() % 90 $}.{$ address.length() * 7 % 100 $}";
+}
+
+var trace: list[string] = [];
+
+# The one wrapper that calls C, so no call escapes the trace.
+func geocode(lookup: fn(string): string, ctx: Ctx, address: string): string {
+    let result = lookup(address);
+    trace.push(i"[{$ ctx.requestId $}] geo_lookup({$ address $}) -> {$ result $}");
+    return result;
+}
+
+async func geocodeAsync(lookup: fn(string): string, ctx: Ctx, address: string): Task[string] {
+    return await spawnBlocking(func() => geocode(lookup, ctx, address));
+}
+
+async func handle(lookup: fn(string): string, ctx: Ctx, stops: list[string]): Task[int] {
+    var n = 0;
+    for (s in stops) {
+        await geocodeAsync(lookup, ctx, s);
+        n = n + 1;
+    }
+    return n;
+}
+
+async func main(): Task[void] {
+    let a = Ctx(requestId = "req-a1");
+    let b = Ctx(requestId = "req-b7");
+    let ta = handle(fakeLookup, a, ["Harbour St 1", "Mill Rd 22"]);
+    let tb = handle(fakeLookup, b, ["Station Sq"]);
+    await ta;
+    await tb;
+    for (line in trace) {
+        println(line);
+    }
+    var forA = 0;
+    for (line in trace) {
+        if (line.startsWith("[req-a1]")) {
+            forA = forA + 1;
+        }
+    }
+    println(i"calls for req-a1: {$ forA $}, total: {$ trace.length() $}");
+}
+@@@END
+
+@@@ROW f635b67d-fa9b-5bae-83a0-97138b758fec
+@@@LOUP_TOPIC bitmask readiness results mapped to Loup values
+@@@CHECK run
+@@@INSTRUCTION
+Give me a high-level wrapper for a C readiness API, where `io_wait(fds, n, timeout_ms)` returns a bitmask of ready descriptors, into a high-level Loup function that returns the names of the ready connections.
+@@@EXPLANATION
+The C side speaks in descriptors and bits; the Loup side should speak in connection names. The wrapper keeps the descriptor list in the same order it passed to C, so bit `i` of the result corresponds to `fds[i]`, and it turns the mask into a `list[string]` with a simple loop. A zero mask means the timeout expired, which the wrapper reports as an empty list rather than a magic number, and a negative result becomes an exception. `cWait` is the binding over `io_wait`; `ready` takes the wait function as a parameter, and this run passes fakes that stand in for it for four named connections: a ready set, a timeout and an error (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+class WaitError : Exception {}
+extern native "iow" func io_wait(fds: buffer[int32, 16], n: int32, timeout_ms: int32): int32;
+
+struct Conn {
+    var name: string = "";
+    var fd: int = 0;
+}
+
+# The binding: descriptors go to C in the same order as conns, so bit i means conns[i].
+func cWait(conns: list[Conn]): int {
+    var fds: buffer[int32, 16];
+    for (i in 0..conns.length()) {
+        fds[i] = conns[i].fd as int32;
+    }
+    return io_wait(fds, conns.length() as int32, 250i32) as int;
+}
+
+func ready(wait: fn(list[Conn]): int, conns: list[Conn]): list[string] {
+    let rc = wait(conns);
+    if (rc < 0) {
+        throw WaitError(i"io_wait failed: {$ rc $}");
+    }
+    var names: list[string] = [];
+    for (i in 0..conns.length()) {
+        if ((rc & (1 << i)) != 0) {
+            names.push(conns[i].name);
+        }
+    }
+    return names;
+}
+
+# Stand in for io_wait in this run: a ready set, a timeout, an error.
+func readyApiAndCache(conns: list[Conn]): int {
+    return 0b0101;
+}
+
+func timedOut(conns: list[Conn]): int {
+    return 0;
+}
+
+func failed(conns: list[Conn]): int {
+    return -9;
+}
+
+func main(): void {
+    let conns = [
+        Conn(name = "api", fd = 5),
+        Conn(name = "db", fd = 7),
+        Conn(name = "cache", fd = 9),
+        Conn(name = "admin", fd = 12),
+    ];
+    println(i"ready: {$ ready(readyApiAndCache, conns) $}");
+    println(i"ready after timeout: {$ ready(timedOut, conns) $}");
+    try {
+        ready(failed, conns);
+    } catch (WaitError as e) {
+        println(e.message);
+    }
+}
+@@@END
+
+@@@ROW fb04cc31-d193-5392-8964-d7c721a4ccb0
+@@@LOUP_TOPIC enums mapped to C integer constants in one place
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Review feedback on our camera binding: call sites look like `cam_set_mode(h, 3 as int32)` and nobody remembers what 3 means. Show an example of refactoring the magic numbers into a Loup enum that converts to the C integer in exactly one place.
+@@@EXPLANATION
+The `extern native` declaration has to keep the C type (`int32`), but callers should not see it. A Loup enum names the modes, and one `toC` function maps each variant to its C value with a `match`, which the compiler checks for exhaustiveness, so adding a mode without a C value is a compile error. The wrapper takes the enum, so `setMode(Mode.Burst)` is the only call shape left and invalid integers cannot be passed at all. The program shows the enum, the mapping and the values each call would pass to C.
+@@@CODE
+@mode(host.native)
+
+extern native "camx" func cam_set_mode(h: NativeHandle, mode: int32): int32;
+
+enum Mode {
+    Single,
+    Burst,
+    Video,
+    Timelapse,
+}
+
+func toC(m: Mode): int32 {
+    let v = match m {
+        Single => 1,
+        Burst => 3,
+        Video => 4,
+        Timelapse => 7,
+    };
+    return v as int32;
+}
+
+# native: func setMode(h: NativeHandle, m: Mode): int32 { return cam_set_mode(h, toC(m)); }
+func plannedCall(m: Mode): string {
+    return i"cam_set_mode(h, {$ toC(m) $})  # {$ m $}";
+}
+
+func main(): void {
+    for (m in [Mode.Single, Mode.Burst, Mode.Video, Mode.Timelapse]) {
+        println(plannedCall(m));
+    }
+}
+@@@END
+
+@@@ROW 19acfd0f-439a-5e5a-830a-ca3880545983
+@@@LOUP_TOPIC unit-testing a portable boot sequencer with a recording fake
+@@@CHECK test
+@@@TEST_NAME boot_order
+@@@LIB_NAME bootseq
+@@@INSTRUCTION
+Write a unit test for the boot orchestrator of a greenhouse controller: `boot(step)` runs the C-backed steps clock, sensors, valves and radio in order through a step function and stops at the first non-zero status. Use a recording fake step function so the test runs without hardware.
+@@@EXPLANATION
+The orchestrator is firmware logic, so it lives in a `@mode(portable)` library (§1-2.4.7) and takes the step as a function value instead of naming the `extern native` functions; the firmware passes a function that dispatches to the C calls, the test passes a fake that records each step and returns scripted statuses. Two tests pin the behaviour: with every step succeeding, all four run in order and `boot` returns 0; with the valves step failing, the record stops at valves and `boot` returns that status, so the radio is never enabled after a failure. Run with `loup test`.
+@@@LIB
+@mode(portable)
+
+pub const CLOCK: int = 0;
+pub const SENSORS: int = 1;
+pub const VALVES: int = 2;
+pub const RADIO: int = 3;
+
+pub func boot(step: fn(int): int): int {
+    for (s in 0..4) {
+        let rc = step(s);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from bootseq import (boot, VALVES);
+
+var calls: list[int] = [];
+var failAt: int = -1;
+
+func fakeStep(s: int): int {
+    calls.push(s);
+    return if (s == failAt) { -7 } else { 0 };
+}
+
+func test_all_steps_run_in_order(): void {
+    calls = [];
+    failAt = -1;
+    expectEq(boot(fakeStep), 0, "boot status");
+    expectEq(i"{$ calls $}", "[0, 1, 2, 3]", "clock, sensors, valves, radio");
+}
+
+func test_stops_at_first_failure(): void {
+    calls = [];
+    failAt = VALVES;
+    expectEq(boot(fakeStep), -7, "failing status is returned");
+    expectEq(i"{$ calls $}", "[0, 1, 2]", "radio never started");
+}
+@@@END
+
+@@@ROW 2dc9a313-35d0-5a37-8b83-fa06a90ff64c
+@@@LOUP_TOPIC unit-testing C status to HTTP mapping
+@@@CHECK test
+@@@TEST_NAME status_map
+@@@INSTRUCTION
+Create unit tests for the function in our web tier that converts results of the C image-store client into HTTP responses: 0 → 200, -2 → 404, -28 → 507 (storage full), anything else negative → 502. It must scale to new codes, so test the table, not an if-chain.
+@@@EXPLANATION
+Keeping the mapping in a dictionary makes each new C code a one-line change, and the tests check the documented rows plus the fallback. A data-driven test iterates over a list of `(code, expected status)` pairs, so adding a row to the specification is adding a pair to the test; `expectEq` reports the failing code in its context string. A separate test confirms that a positive byte count is treated as success. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+let STATUS: dict[int, int] = {0: 200, -2: 404, -28: 507};
+
+func httpStatus(rc: int): int {
+    if (rc > 0) {
+        return 200;
+    }
+    return STATUS.get(rc) ?? 502;
+}
+
+func test_documented_codes(): void {
+    let cases = [(0, 200), (-2, 404), (-28, 507), (-5, 502), (-110, 502)];
+    for (c in cases) {
+        expectEq(httpStatus(c.0), c.1, i"rc {$ c.0 $}");
+    }
+}
+
+func test_byte_counts_are_success(): void {
+    expectEq(httpStatus(4096), 200, "positive rc is a byte count");
+}
+@@@END
+
+@@@ROW 2ef93a8f-8a25-50ee-b5c6-2aba5a2f625b
+@@@LOUP_TOPIC unit-testing a synchronized C wrapper across threads
+@@@CHECK test
+@@@TEST_NAME counter
+@@@INSTRUCTION
+Write a unit test proving that our `synchronized` wrapper around a non-reentrant C counter library loses no updates when six threads each record 50 events.
+@@@EXPLANATION
+The property under test is "no lost updates": after six threads each call `record()` 50 times through the shared wrapper, the total must be exactly 300. The wrapper is a `synchronized class`, so every `modifier` method runs under its lock and the threads can share it. The test spawns the threads with `Thread.spawnWith`, joins them all, and checks both the total and the per-thread return values. The test pins the contract, so it catches a regression if the wrapper ever loses its `synchronized`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+synchronized class EventCounter implements Sendable {
+    var total: int = 0;
+
+    pub modifier func record(): void {
+        this.total = this.total + 1;
+    } # native: ctr_inc(h)
+
+    pub modifier func value(): int {
+        return this.total;
+    }
+}
+
+func burst(c: EventCounter, n: int): int {
+    for (i in 0..n) {
+        safe {
+            c.record();
+        }
+    }
+    return n;
+}
+
+func test_no_lost_updates_across_threads(): void {
+    let c = EventCounter();
+    var hs: list[ThreadHandle[int]] = [];
+    for (t in 0..6) {
+        hs.push(Thread.spawnWith(func() => burst(c, 50)));
+    }
+    var reported = 0;
+    for (h in hs) {
+        reported = reported + h.join();
+    }
+    expectEq(reported, 300, "threads report their own counts");
+    safe {
+        expectEq(c.value(), 300, "counter total");
+    }
+}
+@@@END
+
+@@@ROW 338818ba-f09a-54cf-955b-3c3ed623974f
+@@@LOUP_TOPIC unit-testing a portable work-partitioning function
+@@@CHECK test
+@@@TEST_NAME ranges
+@@@LIB_NAME split
+@@@INSTRUCTION
+Our firmware splits a sample buffer between N cores (N from 1 to 8) before each core calls the C DSP kernel on its range. Write a unit test that checks the partition (`rangeStart(len, cores, c)` and `rangeEnd(len, cores, c)`) covers every index exactly once, with no gaps or overlaps, for buffer lengths 0 through 40.
+@@@EXPLANATION
+The partition is firmware logic in a `@mode(portable)` library (§1-2.4.7), returning the half-open bounds of core `c`'s range as integers, so it needs no collection and compiles into the image unchanged. Because it is pure, the test checks it exhaustively on the host: for every length and core count it counts how many ranges cover each index and asserts every count is exactly 1, and that each range stays within the buffer. 41 × 8 cases are cheap and catch the classic remainder error in the last range. Run with `loup test`.
+@@@LIB
+@mode(portable)
+
+pub func rangeStart(len: int, cores: int, c: int): int {
+    let base = len / cores;
+    let extra = len % cores;
+    let before = if (c < extra) { c } else { extra };
+    return c * base + before;
+}
+
+pub func rangeEnd(len: int, cores: int, c: int): int {
+    let size = len / cores + (if (c < len % cores) { 1 } else { 0 });
+    return rangeStart(len, cores, c) + size;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from split import (rangeStart, rangeEnd);
+
+func test_every_index_exactly_once(): void {
+    for (len in 0..41) {
+        for (cores in 1..9) {
+            var hits: list[int] = [];
+            for (i in 0..len) {
+                hits.push(0);
+            }
+            for (c in 0..cores) {
+                let a = rangeStart(len, cores, c);
+                let b = rangeEnd(len, cores, c);
+                expect(a <= b and b <= len, i"core {$ c $} range within {$ len $}");
+                for (i in a..b) {
+                    hits[i] = hits[i] + 1;
+                }
+            }
+            for (i in 0..len) {
+                expectEq(hits[i], 1, i"len {$ len $} cores {$ cores $} index {$ i $}");
+            }
+        }
+    }
+}
+@@@END
+
+@@@ROW 4cb4a87d-e4d9-5b89-98c5-3b8af33767ff
+@@@LOUP_TOPIC async unit tests over spawnBlocking C work
+@@@CHECK test
+@@@TEST_NAME async_batch
+@@@INSTRUCTION
+Write concise async unit tests for `checksumAll(files)`, which fans each file out to a blocking C checksum through `spawnBlocking` and returns results in input order. Cover ordering and the case where one file makes the C call fail.
+@@@EXPLANATION
+`loup test` runs `async func test_*(): Task[void]` functions too, so the test can `await` the code under test directly. The first test checks that results line up with inputs. The second checks failure propagation: an exception raised inside the blocking closure comes out of the `await`, so a `try`/`catch` in the test can assert on its message. The blocking function is a pure-Loup stand-in for the C checksum.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class ChecksumError : Exception {}
+
+func checksumC(name: string): int {
+    if (name.endsWith(".lock")) {
+        throw ChecksumError(i"{$ name $}: busy");
+    }
+    return name.length() * 97 % 1009;
+}
+
+async func checksumAll(files: list[string]): Task[list[int]] {
+    var tasks: list[Task[int]] = [];
+    for (f in files) {
+        tasks.push(spawnBlocking(func() => checksumC(f)));
+    }
+    var out: list[int] = [];
+    for (t in tasks) {
+        out.push(await t);
+    }
+    return out;
+}
+
+async func test_results_follow_input_order(): Task[void] {
+    let got = await checksumAll(["a.bin", "long_name.bin", "b"]);
+    let want = [checksumC("a.bin"), checksumC("long_name.bin"), checksumC("b")];
+    expectEq(i"{$ got $}", i"{$ want $}", "order");
+}
+
+async func test_failure_propagates(): Task[void] {
+    var message = "";
+    try {
+        await checksumAll(["ok.bin", "db.lock"]);
+    } catch (ChecksumError as e) {
+        message = e.message;
+    }
+    expect(message.contains("db.lock"), "error names the file");
+}
+@@@END
+
+@@@ROW 51e8f84c-b89e-5dc0-b23d-4c5c69de82ab
+@@@LOUP_TOPIC unit-testing Mutex release around C calls
+@@@CHECK test
+@@@TEST_NAME serialized
+@@@INSTRUCTION
+Test, concisely, that our `withDevice` helper always releases the mutex guarding a C serial-port library, both when the callback returns normally and when it throws.
+@@@EXPLANATION
+`withDevice` wraps `Mutex.withLock`, which releases on every exit path. The tests verify that contract through the observable state: after a normal call and after a throwing call, `isLocked()` must be `false`, and a following call must still be able to acquire the lock. `expectThrows` takes a `fn(): void` closure and returns the caught exception, so the second test can also check the message. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+let PORT: Mutex[int] = Mutex.new(0);
+
+func withDevice(body: fn(int): int): int {
+    return PORT.withLock(func(g: MutexGuard[int]) => body(g.get()));
+}
+
+func test_released_after_normal_return(): void {
+    expectEq(withDevice(func(x: int): int => x + 5), 5, "result");
+    expect(not PORT.isLocked(), "unlocked afterwards");
+}
+
+func test_released_after_throw(): void {
+    let e = expectThrows(func(): void {
+        withDevice(func(x: int): int { throw ValueError("framing error"); });
+    }, "body throws");
+    expectEq(e.message, "framing error", "message");
+    expect(not PORT.isLocked(), "unlocked after throw");
+    expectEq(withDevice(func(x: int): int => 1), 1, "lock usable again");
+}
+@@@END
+
+@@@ROW 660300cc-94a9-526f-bc11-4c5d4f7a57ef
+@@@LOUP_TOPIC unit-testing errno-to-exception mapping
+@@@CHECK test
+@@@TEST_NAME errno_map
+@@@INSTRUCTION
+For our CLI's file-sync tool, write unit tests for the errno-to-exception mapper used after failing C calls. Debugging is painful when a wrong exception type surfaces, so check the exception class and that the message carries the operation, path and errno.
+@@@EXPLANATION
+Each test calls the mapper through `expectThrows`, which returns the exception so the test can check both its type (with `is`) and its message. Checking the message content matters for debuggability: a log line without the path or the errno number is what made the original bugs hard to chase. A final test covers the fallback class for an unmapped errno. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectThrows);
+
+class SyncError : Exception {}
+class MissingFile : SyncError {}
+class NoPermission : SyncError {}
+
+func raiseFor(op: string, path: string, errno: int): void {
+    let msg = i"{$ op $}({$ path $}) failed: errno {$ errno $}";
+    if (errno == 2) {
+        throw MissingFile(msg);
+    }
+    if (errno == 13) {
+        throw NoPermission(msg);
+    }
+    throw SyncError(msg);
+}
+
+func test_enoent_is_missing_file(): void {
+    let e = expectThrows(func(): void {
+        raiseFor("open", "/data/a.txt", 2);
+    }, "ENOENT");
+    expect(e is MissingFile, "type");
+    expect(e.message.contains("/data/a.txt") and e.message.contains("errno 2"), "message context");
+}
+
+func test_eacces_is_no_permission(): void {
+    let e = expectThrows(func(): void {
+        raiseFor("rename", "/etc/x", 13);
+    }, "EACCES");
+    expect(e is NoPermission, "type");
+    expect(e.message.startsWith("rename("), "operation named");
+}
+
+func test_unknown_errno_falls_back(): void {
+    let e = expectThrows(func(): void {
+        raiseFor("fsync", "/data/b", 5);
+    }, "EIO");
+    expect(e is SyncError and not (e is MissingFile), "fallback type");
+}
+@@@END
+
+@@@ROW 88b18129-6719-5b95-ac00-20f746575552
+@@@LOUP_TOPIC unit-testing a portable length guard for C-reported sizes
+@@@CHECK test
+@@@TEST_NAME accept_frame
+@@@LIB_NAME rxguard
+@@@INSTRUCTION
+Write robust unit tests for `acceptFrame(reported, capacity)`, the guard our embedded gateway firmware runs on every length that a C radio driver reports before reading its 64-byte receive buffer. Cover boundaries and negative values.
+@@@EXPLANATION
+The guard is firmware code in a `@mode(portable)` library (§1-2.4.7); it returns `Result[int, FrameFault]`, with the fault an enum that carries the offending value, since the portable subset formats no strings. Boundary tests matter most: lengths 0 and exactly `capacity` must be accepted, `capacity + 1` and any negative value rejected with the right variant. A loop checks every length from -2 to 66 against the rule. Run with `loup test`.
+@@@LIB
+@mode(portable)
+
+pub enum FrameFault {
+    Negative(int),
+    TooLong(int),
+}
+
+pub func acceptFrame(reported: int, capacity: int): Result[int, FrameFault] {
+    if (reported < 0) {
+        return Err(FrameFault.Negative(reported));
+    }
+    if (reported > capacity) {
+        return Err(FrameFault.TooLong(reported));
+    }
+    return Ok(reported);
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from rxguard import (acceptFrame, FrameFault);
+
+func accepted(r: Result[int, FrameFault]): bool {
+    return match r {
+        Ok(n) => true,
+        Err(f) => false
+    };
+}
+
+func test_boundaries(): void {
+    expect(accepted(acceptFrame(0, 64)), "empty frame");
+    expect(accepted(acceptFrame(64, 64)), "full buffer");
+    expect(not accepted(acceptFrame(65, 64)), "one past the end");
+    expect(not accepted(acceptFrame(-1, 64)), "negative");
+}
+
+func test_every_length_against_rule(): void {
+    for (n in -2..67) {
+        expectEq(accepted(acceptFrame(n, 64)), n >= 0 and n <= 64, i"length {$ n $}");
+    }
+}
+
+func test_fault_carries_value(): void {
+    match acceptFrame(200, 64) {
+        Ok(n) => {
+            expect(false, "should reject");
+        }
+        Err(FrameFault.TooLong(v)) => {
+            expectEq(v, 200, "offending length");
+        }
+        Err(FrameFault.Negative(v)) => {
+            expect(false, "wrong variant");
+        }
+    }
+}
+@@@END
+
+@@@ROW 916ef17d-ac7f-59d8-9e81-b543dedad672
+@@@LOUP_TOPIC unit-testing CLI flags to C option calls
+@@@CHECK test
+@@@TEST_NAME cli_opts
+@@@INSTRUCTION
+Unit-test the part of our download CLI that turns command-line flags into the ordered list of option calls for the C transfer library, idiomatically, including the errors for unknown flags and missing values.
+@@@EXPLANATION
+The flag parser is the CLI's orchestration logic and needs no C library to test: it returns the list of `(optionId, value)` pairs that would be passed to the C setter. The tests check the order and values for a typical command line, and use `expectThrows` for an unknown flag and for a flag at the end of the line that needs a value. Keeping the parser free of side effects is what makes these tests three lines each. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+class CliError : Exception {}
+let TABLE: dict[string, tuple[int, bool]] = {"--retries": (7, true), "--resume": (21, false), "--rate": (30, true)};
+
+func parse(argv: list[string]): list[tuple[int, string]] {
+    var out: list[tuple[int, string]] = [];
+    var i = 0;
+    while (i < argv.length()) {
+        let spec = match TABLE.get(argv[i]) {
+            Some(s) => s,
+            None => throw CliError(i"unknown flag {$ argv[i] $}"),
+        };
+        var value = "1";
+        if (spec.1) {
+            if (i + 1 >= argv.length()) {
+                throw CliError(i"{$ argv[i] $} needs a value");
+            }
+            i = i + 1;
+            value = argv[i];
+        }
+        out.push((spec.0, value));
+        i = i + 1;
+    }
+    return out;
+}
+
+func test_typical_command_line(): void {
+    let calls = parse(["--resume", "--retries", "5", "--rate", "2M"]);
+    let want = [(21, "1"), (7, "5"), (30, "2M")];
+    expectEq(i"{$ calls $}", i"{$ want $}", "calls");
+}
+
+func test_unknown_flag(): void {
+    let e = expectThrows(func(): void {
+        parse(["--turbo"]);
+    }, "unknown");
+    expect(e.message.contains("--turbo"), "names flag");
+}
+
+func test_missing_value(): void {
+    let e = expectThrows(func(): void {
+        parse(["--rate"]);
+    }, "missing value");
+    expect(e.message.contains("needs a value"), "explains");
+}
+@@@END
+
+@@@ROW 98dc0891-b3bc-50c2-b4f1-41064fe153a7
+@@@LOUP_TOPIC unit-testing single release of a C handle owner
+@@@CHECK test
+@@@TEST_NAME release_once
+@@@INSTRUCTION
+Concise test request: prove that the class owning a C shader-cache handle releases it exactly once, even when two parts of the program each `del` their own reference to the same cache object.
+@@@EXPLANATION
+`del` calls `finalize()` immediately on every use (§1-6.11), so deleting the same object through two bindings calls it twice; the wrapper must make `finalize()` idempotent or the C handle would be released twice. The test counts calls to the (simulated) release function: after the first `del` the count is 1, the other binding still reads the object's fields, and after the second `del` the count is still 1. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+var releases: int = 0;
+
+class ShaderCache {
+    pub let path: string;
+    var released: bool = false;
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    modifier func finalize(): void {
+        if (this.released) {
+            return;
+        }
+        this.released = true;
+        releases = releases + 1; # native: sc_release(this.handle)
+    }
+}
+
+func test_released_once_across_two_dels(): void {
+    releases = 0;
+    let a = ShaderCache("/tmp/shaders.bin");
+    let b = a;
+    del a;
+    expectEq(releases, 1, "first del releases");
+    expectEq(b.path, "/tmp/shaders.bin", "b still refers to the object");
+    del b;
+    expectEq(releases, 1, "second del does not release again");
+}
+@@@END
+
+@@@ROW a6b15b4f-f613-5319-aefc-87deb9adab95
+@@@LOUP_TOPIC unit-testing a pool of C connections
+@@@CHECK test
+@@@TEST_NAME conn_pool
+@@@INSTRUCTION
+In production we hand out C database connections from a fixed pool of three. Write safety tests for the pool manager: it must never hand out more than three at once, must refuse (not block) when empty, and must make a returned connection available again.
+@@@EXPLANATION
+The pool is a `synchronized class` whose `checkout()` returns `Option[int]`, so exhaustion is a value the tests can observe directly. The first test drains the pool and checks that the fourth checkout is `None` and that the three ids are distinct; the second returns one connection and checks it is handed out again; the third rejects returning an id that was never checked out, which would otherwise duplicate a live connection. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+synchronized class ConnPool implements Sendable {
+    var free: list[int] = [0, 1, 2];
+    var out: set[int] = set[int]();
+
+    pub modifier func checkout(): Option[int] {
+        if (this.free.length() == 0) {
+            return None;
+        }
+        let id = this.free[0];
+        this.free = this.free.slice(1, this.free.length());
+        this.out.add(id);
+        return Some(id);
+    }
+
+    pub modifier func giveBack(id: int): void {
+        if (not this.out.contains(id)) {
+            throw ValueError(i"connection {$ id $} is not checked out");
+        }
+        this.out.remove(id);
+        this.free.push(id);
+    }
+}
+
+func test_never_more_than_three(): void {
+    let p = ConnPool();
+    var ids: set[int] = set[int]();
+    safe {
+        for (i in 0..3) {
+            ids.add(p.checkout().unwrap());
+        }
+        expect(p.checkout().is_none(), "fourth checkout refused");
+    }
+    expectEq(ids.length(), 3, "distinct connections");
+}
+
+func test_returned_connection_is_reused(): void {
+    let p = ConnPool();
+    safe {
+        let a = p.checkout().unwrap();
+        p.checkout();
+        p.checkout();
+        p.giveBack(a);
+        expectEq(p.checkout().unwrap(), a, "same connection handed out again");
+    }
+}
+
+func test_rejects_unknown_return(): void {
+    let p = ConnPool();
+    expectThrows(func(): void {
+        safe {
+            p.giveBack(2);
+        }
+    }, "never checked out");
+}
+@@@END

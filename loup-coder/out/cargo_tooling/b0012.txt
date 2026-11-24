@@ -1,0 +1,1583 @@
+@@@ROW 01335490-175e-553c-a4a3-aa4976b3c9ae
+@@@LOUP_TOPIC deriving a least-privilege grant from source usage
+@@@CHECK run
+@@@INSTRUCTION
+Refactor our production exporter's manifest toward least privilege: scan its sources for the capability modules they import (`io.fs`, `io.proc`, `net.*`) and produce the minimal `[permissions] grant` line, compared with the current over-broad grant.
+@@@EXPLANATION
+A built program holds exactly its `[permissions] grant` (Packages §1-13.4f), so the safe grant is the smallest one that covers what the code actually uses. The snippet maps capability modules to permission names (`io.fs` to `fs`, `io.proc` to `proc`, `net.*` to `net`), scans each source's import lines, and builds the needed set. It then prints the proposed grant next to the current one and lists what would be dropped, which is the change to review.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let noList: list[Any] = [];
+let moduleToPermission: dict[string, string] = {"io.fs": "fs", "io.proc": "proc", "net.tcp": "net", "net.http": "net"};
+let sources = [
+    "from io.fs import (readText, writeText)\nfrom system.json import (stringify)",
+    "from io.fs import (exists)\nfrom core.time import (Instant)",
+];
+let current = ((((parse("""
+[permissions]
+grant = ["fs", "net", "proc", "debug"]
+
+""")["permissions"] as? dict[string, Any]) ?? noTable)["grant"] as? list[Any]) ?? noList);
+var needed: list[string] = [];
+for (src in sources) {
+    for (line in src.split("\n")) {
+        if (not line.startsWith("from ")) {
+            continue;
+        }
+        let module = line.substring(5, line.length()).split(" ")[0];
+        match moduleToPermission.get(module) {
+            Some(p) => {
+                if (not needed.contains(p)) {
+                    needed.push(p);
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+println(i"current grant:  {$ current $}");
+println("proposed grant: [" + ["\"" + p + "\"" for p in needed].join(", ") + "]");
+println(i"dropped: {$ [str(g) for g in current if not needed.contains(str(g))] $}");
+@@@END
+
+@@@ROW 07a8b7b1-c7dd-50ad-8be8-6bdcae05fc17
+@@@LOUP_TOPIC a concurrent name-to-version index of package manifests
+@@@CHECK run
+@@@INSTRUCTION
+Our library mono-repo vendors some packages twice at different versions. Code a thread-safe indexer: parse every manifest on its own `spawnBlocking` task, then build a `name -> versions` index on the main thread and flag names that appear with more than one version.
+@@@EXPLANATION
+Parsing is per-manifest and pure, so each task receives a manifest string (a value) and returns `(name, version, path)`; the index is built afterwards on one thread, so no shared dictionary is ever written concurrently. Flagging names with several versions catches duplicate vendoring, which otherwise means two copies of a package in different parts of the build.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func read(path: string, text: string): (string, string, string) {
+    let doc = parse(text);
+    return (((doc["name"] as? string) ?? ""), ((doc["version"] as? string) ?? ""), path);
+}
+
+let manifests: list[(string, string)] = [
+    ("libs/json/json.lppkg", "name = \"json-lite\"\nversion = \"1.2.0\"\n"),
+    ("vendor/json/json.lppkg", "name = \"json-lite\"\nversion = \"1.0.3\"\n"),
+    ("libs/http/http.lppkg", "name = \"http-core\"\nversion = \"0.8.0\"\n"),
+];
+
+var tasks: list[Task[(string, string, string)]] = [];
+for ((path, text) in manifests) {
+    tasks.push(spawnBlocking(func() => read(path, text)));
+}
+var index: dict[string, list[string]] = {};
+for (t in tasks) {
+    let (name, version, path) = await t;
+    var entries = index.get(name) ?? [];
+    entries.push(version + " (" + path + ")");
+    index[name] = entries;
+}
+for ((name, versions) in index.entries()) {
+    let flag = if (versions.length() > 1) { "  <- vendored more than once" } else { "" };
+    println(i"{$ name $}: {$ versions.join(", ") $}{$ flag $}");
+}
+@@@END
+
+@@@ROW 0d3bb010-40df-5e42-9dc9-f6685cd631f6
+@@@LOUP_TOPIC an explain command for manifest keys with defaults
+@@@CHECK run
+@@@INSTRUCTION
+I want an `lppkg explain <key>` subcommand for our CLI that prints a manifest key's effective value and where it came from. Implement it idiomatically for dotted keys like `build.delivery`, `freestanding.error_trace_depth` and `build.strict_deps`.
+@@@EXPLANATION
+The subcommand splits the dotted key into section and name, looks it up in the parsed manifest, and falls back to the documented default with the source marked as `default` (§1-13.3 lists the defaults, for example `delivery = "native"` and `error_trace_depth = "16"`). An unknown key in a known section is reported as such, matching the toolchain's closed-section behaviour. Returning a `Result` keeps the lookup logic testable and the printing separate.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+let defaults: dict[string, string] = {
+    "build.delivery": "native", "build.strict_deps": "false", "build.separate": "false",
+    "freestanding.stack_check": "off", "freestanding.error_trace_depth": "16",
+};
+
+func explain(doc: dict[string, Any], key: string): Result[string, string] {
+    let dot = key.indexOf(".");
+    if (dot < 0) {
+        return Err(i"'{$ key $}' is not <section>.<key>");
+    }
+    let section = key.substring(0, dot);
+    let name = key.substring(dot + 1, key.length());
+    let table = (((doc.get(section) ?? 0) as? dict[string, Any]) ?? noTable);
+    match table.get(name) {
+        Some(v) => { return Ok(i"{$ key $} = {$ v $}  (from the manifest)"); },
+        None => {},
+    }
+    match defaults.get(key) {
+        Some(d) => { return Ok(i"{$ key $} = {$ d $}  (default)"); },
+        None => { return Err(i"{$ key $}: not a key this tool knows"); },
+    }
+}
+
+let doc = parse("""
+name = "logcat"
+version = "0.3.0"
+[build]
+delivery = "freestanding"
+[freestanding]
+error_trace_depth = 32
+
+""");
+for (key in [
+    "build.delivery",
+    "freestanding.error_trace_depth",
+    "freestanding.stack_check",
+    "build.strict_deps",
+    "build.colour",
+    "delivery",
+]) {
+    match explain(doc, key) {
+        Ok(line) => println(line),
+        Err(why) => println(i"error: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW 1b2f7fd7-0755-5658-ab16-cb2d73a9ecbc
+@@@LOUP_TOPIC a typed Manifest wrapper class over data.toml
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI tools keep repeating `(doc["build"] as? dict[string, Any]).unwrap()` chains. Wrap the parsed manifest in a maintainable `Manifest` class with typed accessors: `name()`, `version()`, `delivery()` (with its default) and `pathDependencies()`.
+@@@EXPLANATION
+A small class with typed accessors puts the `Any` narrowing in one place: each accessor reads the parsed `dict[string, Any]`, applies the documented default where there is one (`delivery` defaults to `native`, §1-13.3), and returns a concrete type. Callers then read `m.delivery()` instead of repeating casts, and a change in how a key is read is made once. The constructor takes the TOML text and parses it with `data.toml.parse`; the instance only reads its data, so no method needs `modifier`.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+class Manifest {
+    let doc: dict[string, Any];
+
+    new(text: string) {
+        this.doc = parse(text);
+    }
+
+    func table(name: string): dict[string, Any] {
+        return (((this.doc.get(name) ?? 0) as? dict[string, Any]) ?? noTable);
+    }
+
+    pub func name(): string {
+        return (((this.doc.get("name") ?? "") as? string) ?? "");
+    }
+
+    pub func version(): string {
+        return (((this.doc.get("version") ?? "0.0.0") as? string) ?? "0.0.0");
+    }
+
+    pub func delivery(): string {
+        return (((this.table("build").get("delivery") ?? "native") as? string) ?? "native");
+    }
+
+    pub func pathDependencies(): list[(string, string)] {
+        var out: list[(string, string)] = [];
+        for ((n, spec) in this.table("dependencies").entries()) {
+            match spec as? dict[string, Any] {
+                Some(t) => {
+                    if (t.contains("path")) {
+                        out.push((n, str(t["path"])));
+                    }
+                },
+                None => {
+                    let s = ((spec as? string) ?? "");
+                    if (s.contains("/")) {
+                        out.push((n, s));
+                    }
+                },
+            }
+        }
+        return out;
+    }
+}
+
+let m = Manifest("""
+name = "logcat"
+version = "0.3.0"
+[dependencies]
+colors = "../colors"
+ansi = { path = "../ansi" }
+regexlite = "^1.0"
+
+""");
+println(i"{$ m.name() $} {$ m.version() $}, delivery {$ m.delivery() $}");
+for ((n, p) in m.pathDependencies()) {
+    println(i"  path dependency {$ n $} -> {$ p $}");
+}
+@@@END
+
+@@@ROW 1f2c66f7-eb89-5e1f-8159-503acd6efdf7
+@@@LOUP_TOPIC robust reading of [freestanding] stack_size
+@@@HOST_SIDE manifest, package and build tooling that runs on the build host
+@@@CHECK run
+@@@INSTRUCTION
+Implement a robust reader for `[freestanding] stack_size` in our embedded build tooling: accept a positive integer, fall back to the documented default when absent, and reject strings, zero and negative values with a clear message. The script is build tooling and runs on the build host.
+@@@EXPLANATION
+`stack_size` is optional; its documented default is `"0"`, meaning no stack size is declared (§1-13.3). A robust reader therefore distinguishes three cases: absent (use the default and say so), a valid positive integer, and anything else, which it rejects with a message naming the value, rather than guessing. The reader returns `Result[int, string]` and the snippet runs it over five manifest variants.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+func stackSize(text: string): Result[int, string] {
+    let fs = (((parse(text).get("freestanding") ?? 0) as? dict[string, Any]) ?? noTable);
+    match fs.get("stack_size") {
+        None => { return Ok(0); },
+        Some(raw) => {
+            match raw as? int {
+                Some(n) => { return if (n > 0) { Ok(n) } else { Err(i"stack_size must be positive, got {$ n $}") }; },
+                None => { return Err(i"stack_size must be an integer number of bytes, got '{$ raw $}'"); },
+            }
+        },
+    }
+}
+
+let variants = [
+    "[freestanding]\nstack_size = 8192\n",
+    "[build]\ndelivery = \"freestanding\"\n",
+    "[freestanding]\nstack_size = \"8K\"\n",
+    "[freestanding]\nstack_size = 0\n",
+    "[freestanding]\nstack_size = -512\n",
+];
+for (v in variants) {
+    match stackSize(v) {
+        Ok(0) => println("no stack size declared (default \"0\")"),
+        Ok(n) => println(i"stack_size {$ n $} bytes"),
+        Err(e) => println(i"rejected: {$ e $}"),
+    }
+}
+@@@END
+
+@@@ROW 266f438f-5382-5fa5-b99a-101f7f3f9ff0
+@@@LOUP_TOPIC a fail-fast release pipeline over the manifest
+@@@CHECK run
+@@@INSTRUCTION
+Orchestrate a safe release step for a production package in one function: validate the manifest, bump the patch version, strip `[dev-overrides]`, and compute the artifact name, stopping at the first failure with a message and never producing a half-processed manifest.
+@@@EXPLANATION
+Each step is a function returning `Result[string, string]` (the manifest text after the step, or why it failed), and the pipeline chains them with the `?` operator, so the first `Err` returns immediately and later steps never run. Validation parses with `data.toml.parse` inside `try` and checks the version format; the bump rewrites only the `version` line; stripping drops the `[dev-overrides]` section, which must never reach a published manifest (§1-13.3). The snippet runs the pipeline on a good manifest and on one with a malformed version.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse, TomlParseError);
+from system.text import (parseInt);
+
+func validate(text: string): Result[string, string] {
+    try {
+        let v = (((parse(text).get("version") ?? "") as? string) ?? "");
+        if (v.split(".").length() != 3) {
+            return Err(i"version '{$ v $}' is not MAJOR.MINOR.PATCH");
+        }
+    } catch (TomlParseError as e) {
+        return Err(e.message);
+    }
+    return Ok(text);
+}
+
+func bumpPatch(text: string): Result[string, string] {
+    var out: list[string] = [];
+    for (line in text.split("\n")) {
+        if (line.startsWith("version = \"")) {
+            let p = line.substring(11, line.length() - 1).split(".");
+            out.push("version = \"" + p[0] + "." + p[1] + "." + str(parseInt(p[2])? + 1) + "\"");
+        } else {
+            out.push(line);
+        }
+    }
+    return Ok(out.join("\n"));
+}
+
+func stripOverrides(text: string): Result[string, string] {
+    var out: list[string] = [];
+    var skipping = false;
+    for (line in text.split("\n")) {
+        if (line.startsWith("[")) {
+            skipping = line == "[dev-overrides]";
+        }
+        if (not skipping) {
+            out.push(line);
+        }
+    }
+    return Ok(out.join("\n"));
+}
+
+func release(text: string): Result[string, string] {
+    let checked = validate(text)?;
+    let bumped = bumpPatch(checked)?;
+    let published = stripOverrides(bumped)?;
+    let doc = parse(published);
+    return Ok(i"{$ doc["name"] $}-{$ doc["version"] $}.lppkg.tar (dev-overrides present: "
+        + i"{$ doc.contains("dev-overrides") $})");
+}
+
+for (text in [
+    "name = \"geo\"\nversion = \"1.4.2\"\n[dev-overrides]\nproj = { path = \"../proj\" }\n",
+    "name = \"geo\"\nversion = \"1.4\"\n",
+]) {
+    match release(text) {
+        Ok(artifact) => println(i"released {$ artifact $}"),
+        Err(why) => println(i"release stopped: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW 2bececae-c212-5ccd-9af0-af675d7af59c
+@@@LOUP_TOPIC exporting an options build matrix as CSV
+@@@CHECK run
+@@@INSTRUCTION
+Our CI system on a small runner ingests build matrices as CSV. Produce one from a package's `[options]`: one row per configuration with a column per option, using the standard CSV writer, and keep memory flat by generating rows directly rather than materializing intermediate combination lists.
+@@@EXPLANATION
+The option domains are closed lists (Packages §1-13.3b), so the configurations are an odometer over the domains: keep one index per option, emit a row, and advance the indices like digits. That produces every combination with only the current index list in memory. Rows are collected as `list[list[string]]` and written with `data.csv.write`, which handles quoting; the header row holds the option names.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+from data.csv import (write);
+
+let noTable: dict[string, Any] = {};
+let noList: list[Any] = [];
+let opts = ((parse("""
+[options]
+renderer = { values = ["cpu", "gpu"], default = "cpu" }
+precision = { values = ["f32", "f64"], default = "f32" }
+cache = { values = ["off", "lru", "arc"], default = "lru" }
+
+""")["options"] as? dict[string, Any]) ?? noTable);
+var names: list[string] = [];
+var domains: list[list[string]] = [];
+for ((n, raw) in opts.entries()) {
+    names.push(n);
+    domains.push([
+        ((v as? string) ?? "")
+        for v in ((((raw as? dict[string, Any]) ?? noTable)["values"] as? list[Any]) ?? noList)
+    ]);
+}
+
+var rows: list[list[string]] = [names];
+var idx = [0 for n in names];
+var done = false;
+while (not done) {
+    rows.push([domains[i][idx[i]] for i in 0..names.length()]);
+    var pos = names.length() - 1;
+    while (pos >= 0) {
+        idx[pos] = idx[pos] + 1;
+        if (idx[pos] < domains[pos].length()) {
+            break;
+        }
+        idx[pos] = 0;
+        pos = pos - 1;
+    }
+    if (pos < 0) {
+        done = true;
+    }
+}
+
+println(write(rows, ",").trim());
+println(i"{$ rows.length() - 1 $} configurations");
+@@@END
+
+@@@ROW 2db10fd7-71ce-5eb5-bec0-af8e415df2fc
+@@@LOUP_TOPIC a pluggable registry of manifest validators
+@@@CHECK run
+@@@INSTRUCTION
+Implement an extensible validator registry for our library tooling: validators register under a name, a run can enable a subset by name, and each reports its findings for one manifest. Show three validators and runs with different selections.
+@@@EXPLANATION
+A registry is a `dict[string, fn(dict[string, Any]): list[string]]`: each validator takes the parsed manifest and returns findings, and `register` adds one under a name. The runner takes a list of enabled names, reports unknown names instead of silently skipping them, and parses the manifest once for all validators. New checks plug in with one `register` call; nothing else changes.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+var validators: dict[string, fn(dict[string, Any]): list[string]] = {};
+
+func register(name: string, check: fn(dict[string, Any]): list[string]): void {
+    validators[name] = check;
+}
+
+register("has-exports", func(d: dict[string, Any]): list[string] {
+    return if (d.contains("exports")) { [] } else { ["library has no [exports] section"] };
+});
+register("no-permissions", func(d: dict[string, Any]): list[string] {
+    return if (d.contains("permissions")) { ["libraries should not declare [permissions]"] } else { [] };
+});
+register("semver", func(d: dict[string, Any]): list[string] {
+    let v = (((d.get("version") ?? "") as? string) ?? "");
+    return if (v.split(".").length() == 3) { [] } else { [i"version '{$ v $}' is not MAJOR.MINOR.PATCH"] };
+});
+
+func run(text: string, enabled: list[string]): void {
+    let doc = parse(text);
+    for (name in enabled) {
+        match validators.get(name) {
+            None => println(i"  unknown validator '{$ name $}'"),
+            Some(check) => {
+                let findings = check(doc);
+                println(i"  {$ name $}: {$ if (findings.length() == 0) { "ok" } else { findings.join("; ") } $}");
+            },
+        }
+    }
+}
+
+let lib = "name = \"tz-db\"\nversion = \"2024.1\"\n[permissions]\ngrant = [\"fs\"]\n";
+println("all validators:");
+run(lib, ["has-exports", "no-permissions", "semver"]);
+println("release subset:");
+run(lib, ["semver", "license"]);
+@@@END
+
+@@@ROW 3da09247-1cb3-5e76-aeb7-13d97133860c
+@@@LOUP_TOPIC recording resolved path dependencies with content hashes
+@@@CHECK run
+@@@INSTRUCTION
+Alongside the manifest, our CLI wants its own small record of exactly which local path dependencies a build used. Write a memory-efficient snippet that hashes each dependency's files one at a time and writes a JSON record.
+@@@EXPLANATION
+The lockfile (`loup.lock`) records registry resolutions; for path dependencies, a project can keep its own record of what it built against. The snippet creates two small dependency directories, hashes each file's text with a simple polynomial hash as it reads it (only one file's text is held at a time), combines the per-file hashes per dependency, and writes `deps.record.json` with `system.json.stringify`. It is a project convention, clearly named so it is not mistaken for `loup.lock`.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText, readText);
+from io.path import (join);
+from system.json import (stringify);
+from system.time import (monotonicNs);
+
+func codesOf(src: string): list[int] {
+    let out: list[int] = [src.byteAt(i) for i in 0..src.length()];
+    return out;
+}
+
+func hashText(text: string, seed: int): int {
+    var h = seed;
+    for (ch in codesOf(text)) {
+        h = (h * 131 + ch) % 1000000007;
+    }
+    return h;
+}
+
+let root = join([env("TMPDIR") ?? "/tmp", i"deprecord-{$ monotonicNs() $}"]);
+let deps: dict[string, list[string]] = {"colors": ["ansi.loup", "palette.loup"], "argparse": ["flags.loup"]};
+try {
+    for ((dep, files) in deps.entries()) {
+        createDir(join([root, dep]));
+        for (f in files) {
+            writeText(
+                join([root, dep, f]),
+                "## " + f + "\npub func id(): string { return \"" + dep + "/" + f + "\"; }\n",
+            );
+        }
+    }
+    var record: dict[string, Any] = {};
+    for ((dep, files) in deps.entries()) {
+        var h = 17;
+        for (f in files) {
+            h = hashText(readText(join([root, dep, f])), h);
+        }
+        let entry: dict[string, Any] = {"path": "../" + dep, "files": files.length(), "hash": h};
+        record[dep] = entry;
+    }
+    let out = join([root, "deps.record.json"]);
+    writeText(out, stringify(record));
+    println(readText(out));
+} finally {
+    removeDir(root);
+}
+@@@END
+
+@@@ROW 652115e9-8953-5b7e-87ff-225eaa9e5b2d
+@@@LOUP_TOPIC parallel permission-policy checks across service manifests
+@@@CHECK run
+@@@INSTRUCTION
+Idiomatically check the `[permissions]` of all our web services against a platform policy in parallel: each service has an allowed set, and any grant outside it must be reported. Use `spawnBlocking` per service and keep the report ordered by service name.
+@@@EXPLANATION
+Checking one manifest against one policy entry is independent work, so each runs on its own task, receiving the manifest text and the allowed list by value and returning its findings. Sorting the results by service name before printing keeps the report stable, which matters for diffs between CI runs. The check flags grants outside the allowed set and services that declare no grant at all (which leaves them with the native profile's defaults, Packages §1-13.4f).
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+func check(service: string, text: string, policy: list[string]): (string, string) {
+    let perms = (((parse(text).get("permissions") ?? 0) as? dict[string, Any]) ?? noTable);
+    match (perms.get("grant") ?? 0) as? list[Any] {
+        None => { return (service, "no grant list (native profile defaults apply)"); },
+        Some(grant) => {
+            let extra = [str(g) for g in grant if not policy.contains(str(g))];
+            return (service, if (extra.length() == 0) { "ok" } else { "outside policy: " + extra.join(", ") });
+        },
+    }
+}
+
+let services: list[(string, string, list[string])] = [
+    ("search", "[permissions]\ngrant = [\"net\"]\n", ["net"]),
+    ("uploads", "[permissions]\ngrant = [\"net\", \"fs\", \"proc\"]\n", ["net", "fs"]),
+    ("auth", "name = \"auth\"\n", ["net"]),
+];
+var tasks: list[Task[(string, string)]] = [];
+for ((name, text, allowed) in services) {
+    tasks.push(spawnBlocking(func() => check(name, text, allowed)));
+}
+var results: list[(string, string)] = [];
+for (t in tasks) {
+    results.push(await t);
+}
+results.sort(func(a: (string, string), b: (string, string)) => a.0.compareTo(b.0));
+for ((name, verdict) in results) {
+    println(i"{$ name $}: {$ verdict $}");
+}
+@@@END
+
+@@@ROW 689acd32-60df-542d-8c1a-4c4e65ccddec
+@@@LOUP_TOPIC simulating dependency-ordered builds with limited workers
+@@@CHECK run
+@@@INSTRUCTION
+Model how a scalable build orchestrator would schedule a package graph across 2 worker threads: each package has a build duration and dependencies from its manifest; a package may start only when all its dependencies have finished. Print the schedule and the makespan.
+@@@EXPLANATION
+This is list scheduling over the dependency graph that the manifests define: at each step, among packages whose dependencies have all finished, start the ready ones on free workers in a stable (alphabetical) order, and advance time to the next finish. The simulation keeps each worker's free time and each package's finish time, prints start and end times, and reports the makespan; comparing it with the sum of durations shows the speedup the graph allows with two workers.
+@@@CODE
+@mode(host.scripted)
+
+let pkgs: dict[string, (int, list[string])] = {
+    "core": (4, []), "io": (3, ["core"]), "json": (2, ["core"]),
+    "http": (5, ["io"]), "cli": (2, ["json", "io"]), "app": (3, ["http", "cli"]),
+};
+
+var finish: dict[string, int] = {};
+var workers = [0, 0];
+var now = 0;
+while (finish.length() < pkgs.length()) {
+    var ready: list[string] = [];
+    for ((name, spec) in pkgs.entries()) {
+        let (dur, deps) = spec;
+        if (not finish.contains(name) and deps.all(func(d: string) => finish.contains(d) and finish[d] <= now)) {
+            ready.push(name);
+        }
+    }
+    ready.sort(func(a: string, b: string) => a.compareTo(b));
+    for (name in ready) {
+        for (w in 0..workers.length()) {
+            if (workers[w] <= now and not finish.contains(name)) {
+                let (dur, deps) = pkgs[name];
+                finish[name] = now + dur;
+                workers[w] = now + dur;
+                println(i"t={$ now $}: worker {$ w $} builds {$ name $} until t={$ now + dur $}");
+            }
+        }
+    }
+    var next = 1000000;
+    for (t in workers) {
+        if (t > now and t < next) {
+            next = t;
+        }
+    }
+    for ((n, t) in finish.entries()) {
+        if (t > now and t < next) {
+            next = t;
+        }
+    }
+    now = next;
+}
+var total = 0;
+var makespan = 0;
+for ((n, spec) in pkgs.entries()) {
+    total = total + spec.0;
+}
+for ((n, t) in finish.entries()) {
+    if (t > makespan) {
+        makespan = t;
+    }
+}
+println(i"makespan {$ makespan $} with 2 workers (serial would be {$ total $})");
+@@@END
+
+@@@ROW 6a093c7f-8c77-560d-ba90-c367103d1141
+@@@LOUP_TOPIC flagging dependencies that declare [permissions]
+@@@CHECK run
+@@@INSTRUCTION
+For code review of a thread-heavy service, validate the dependency closure: any dependency manifest that declares `[permissions]` should be flagged, because that section is ignored for dependencies and usually signals a misunderstanding.
+@@@EXPLANATION
+Only the root package's `[permissions]` apply; a dependency's section does not apply to a program that imports it, so a library can never widen the program it is linked into (Packages §1-13.4f). A library that declares one is either misinformed or trying to communicate a requirement in the wrong place. The check walks the path-dependency closure breadth first from the root and prints each dependency with a `[permissions]` section, along with what it asked for, so the reviewer can move that information into documentation.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let noList: list[Any] = [];
+
+let manifests: dict[string, string] = {
+    "svc": """
+    name = "svc"
+    version = "1.0.0"
+    [dependencies]
+    pool = { path = "pool" }
+    http = { path = "http" }
+    [permissions]
+    grant = ["net", "thread"]
+
+    """,
+    "pool": "name = \"pool\"\nversion = \"0.3.0\"\n[permissions]\ngrant = [\"thread\", \"proc\"]\n",
+    "http": "name = \"http\"\nversion = \"0.9.0\"\n[dependencies]\ntls = { path = \"tls\" }\n",
+    "tls": "name = \"tls\"\nversion = \"0.2.0\"\n[permissions]\ngrant = [\"entropy\"]\n",
+};
+
+var queue = ["svc"];
+var seen: list[string] = [];
+while (queue.length() > 0) {
+    let pkg = queue.remove(0);
+    if (seen.contains(pkg)) {
+        continue;
+    }
+    seen.push(pkg);
+    let doc = parse(manifests[pkg]);
+    if (pkg != "svc" and doc.contains("permissions")) {
+        let grant = ((((doc["permissions"] as? dict[string, Any]) ?? noTable)["grant"] as? list[Any]) ?? noList);
+        println(i"dependency {$ pkg $} declares [permissions] {$ grant $}: ignored, document the requirement instead");
+    }
+    for ((dep, spec) in (((doc.get("dependencies") ?? 0) as? dict[string, Any]) ?? noTable).entries()) {
+        queue.push(dep);
+    }
+}
+println(i"checked {$ seen.length() $} packages; only svc's grant applies");
+@@@END
+
+@@@ROW 7084d35b-6a10-59bf-a8cf-92ae10645ddf
+@@@LOUP_TOPIC mapping container environment variables to --option flags
+@@@CHECK run
+@@@INSTRUCTION
+Our production containers configure builds through environment variables like `LOUP_OPT_cache=small` and `LOUP_OPT_httpd.tls=on`. Wrap that convention in a small function that turns the environment into `--option` flags, validated against the declared options, without buffering anything large.
+@@@EXPLANATION
+`--option <name>=<value>` (or `<package>.<name>=<value>`) is how a build receives option values (§1-13.3), so a container entrypoint only needs to translate its environment into those flags. The function takes the variables as name/value pairs, keeps those with the project's prefix, strips it, checks each root-package option against the declared values so a typo fails before the build starts, and returns the flag list in sorted order for reproducible command lines. Dependency options (with a dot) are passed through for the toolchain to validate against that package.
+@@@CODE
+@mode(host.scripted)
+
+let PREFIX = "LOUP_OPT_";
+let declared: dict[string, list[string]] = {"cache": ["small", "large"], "log": ["warn", "debug"]};
+
+func toFlags(vars: list[(string, string)]): Result[list[string], string] {
+    var flags: list[string] = [];
+    for ((name, value) in vars) {
+        if (not name.startsWith(PREFIX)) {
+            continue;
+        }
+        let opt = name.substring(PREFIX.length(), name.length());
+        if (not opt.contains(".")) {
+            match declared.get(opt) {
+                None => {
+                    return Err(i"{$ name $}: option '{$ opt $}' is not declared");
+                },
+                Some(values) => {
+                    if (not values.contains(value)) {
+                        return Err(i"{$ name $}={$ value $}: expected one of {$ values $}");
+                    }
+                },
+            }
+        }
+        flags.push(opt + "=" + value);
+    }
+    flags.sort(func(a: string, b: string) => a.compareTo(b));
+    var argv: list[string] = [];
+    for (f in flags) {
+        argv = argv + ["--option", f];
+    }
+    return Ok(argv);
+}
+
+let containerEnv: list[(string, string)] = [
+    ("HOME", "/root"),
+    ("LOUP_OPT_log", "warn"),
+    ("LOUP_OPT_cache", "small"),
+    ("LOUP_OPT_httpd.tls", "on"),
+];
+for (vars in [containerEnv, [("LOUP_OPT_cache", "tiny")]]) {
+    match toFlags(vars) {
+        Ok(argv) => println(i"loup build {$ argv.join(" ") $}"),
+        Err(why) => println(i"refused: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW 725159d5-a11b-5b53-a39e-bc3a6177a697
+@@@LOUP_TOPIC cross-checking declared options against options.* reads
+@@@CHECK run
+@@@INSTRUCTION
+In review we want to catch both kinds of option drift: code that reads an `options.*` name the manifest doesn't declare, and declared options nothing reads any more. Implement that check over a manifest and its sources.
+@@@EXPLANATION
+A read of an undeclared option is `E_OPTION_UNKNOWN` at build time (§1-13.3), so the check catches it earlier; a declared option that no code reads is dead configuration that still multiplies the CI matrix, which nothing in the toolchain reports. The snippet extracts names after `options.` from each source line, compares them with the `[options]` declarations parsed from the manifest, and prints both lists. Because options are only ever read in `if const`, removing a dead one costs nothing at run time; the benefit is a smaller configuration space.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let manifest = """
+[options]
+compress = { values = ["off", "zstd"], default = "off" }
+legacy_api = { values = ["off", "on"], default = "off" }
+metrics = { values = ["off", "prom"], default = "prom" }
+
+""";
+let sources = [
+    "if const (options.compress == \"zstd\") { useZstd(); }",
+    "if const (options.metrics == \"prom\") { exportProm(); }",
+    "if const (options.tracing == \"on\") { trace(); }",
+];
+
+func optionReads(line: string): list[string] {
+    var out: list[string] = [];
+    var rest = line;
+    while (rest.contains("options.")) {
+        rest = rest.substring(rest.indexOf("options.") + 8, rest.length());
+        var name = "";
+        for (ch in rest.chars()) {
+            if ("abcdefghijklmnopqrstuvwxyz_".contains(ch)) {
+                name = name + ch;
+            } else {
+                break;
+            }
+        }
+        out.push(name);
+    }
+    return out;
+}
+
+let declared = ((parse(manifest)["options"] as? dict[string, Any]) ?? noTable).keys();
+var read: list[string] = [];
+for (line in sources) {
+    for (n in optionReads(line)) {
+        if (not read.contains(n)) {
+            read.push(n);
+        }
+    }
+}
+
+println(i"read but not declared (E_OPTION_UNKNOWN at build time): {$ [n for n in read if not declared.contains(n)] $}");
+println(i"declared but never read (dead options): {$ [n for n in declared if not read.contains(n)] $}");
+@@@END
+
+@@@ROW 835805c6-33a9-562b-a06c-67ee26e11e68
+@@@LOUP_TOPIC tidying an [exports] list against the modules on disk
+@@@CHECK run
+@@@INSTRUCTION
+Optimize the maintenance of our library's `[exports] modules` list: deduplicate and sort it, and check that every listed module actually exists as a source file (dotted names map to paths under the source root).
+@@@EXPLANATION
+Each `[exports]` entry is a module's dotted path relative to the package's source root, the directory of `[build] entry` (Packages §1-13.4d), so `net.http` must exist as `src/net/http.loup` (or another source extension) when the entry is under `src/`. A tidy list is sorted and free of duplicates so diffs stay small, and a listed module that does not exist is a stale entry. The snippet normalizes the list, maps each name to candidate paths, checks them against the package's file list, and prints the cleaned TOML line.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let noList: list[Any] = [];
+let manifest = """
+[build]
+entry = "src/api.loup"
+[exports]
+modules = ["net.http", "api", "api", "codec", "net.ws"]
+
+""";
+let files = ["src/api.loup", "src/net/http.loup", "src/codec.lpscr", "src/internal/pool.loup"];
+let doc = parse(manifest);
+let entry = ((((doc["build"] as? dict[string, Any]) ?? noTable)["entry"] as? string) ?? "");
+let root = entry.substring(0, entry.indexOf("/"));
+var modules: list[string] = [];
+for (m in ((((doc["exports"] as? dict[string, Any]) ?? noTable)["modules"] as? list[Any]) ?? noList)) {
+    let s = ((m as? string) ?? "");
+    if (not modules.contains(s)) {
+        modules.push(s);
+    }
+}
+
+modules.sort(func(a: string, b: string) => a.compareTo(b));
+var kept: list[string] = [];
+for (m in modules) {
+    let base = root + "/" + m.replace(".", "/");
+    let found = ["loup", "lpscr"].any(func(ext: string) => files.contains(base + "." + ext));
+    if (found) {
+        kept.push(m);
+    } else {
+        println(i"stale export: {$ m $} (no {$ base $}.loup or .lpscr)");
+    }
+}
+
+println("modules = [" + ["\"" + m + "\"" for m in kept].join(", ") + "]");
+@@@END
+
+@@@ROW 8784231b-ce2d-53a7-ad5c-54b7bc85cc7b
+@@@LOUP_TOPIC async loading and summarizing of manifests from files
+@@@CHECK run
+@@@INSTRUCTION
+Orchestrate an async snippet that loads several package manifests from files, one `async func` per file, and summarizes each (name, dependency count) as soon as it is parsed, so the full set of parsed documents never has to sit in memory together.
+@@@EXPLANATION
+Each manifest is read, parsed and reduced to a short summary string inside its own `async func`, so a task holds one parsed document only while it computes the summary; the caller collects only the strings. The files are written to a scratch directory first so the snippet is self-contained, and the directory is removed in `finally`. The tasks are created first and awaited in order, which keeps the output in file order.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText, readText);
+from io.path import (join);
+from data.toml import (parse);
+from system.time import (monotonicNs);
+
+let noTable: dict[string, Any] = {};
+
+async func summarize(path: string): Task[string] {
+    let doc = parse(readText(path));
+    let deps = (((doc.get("dependencies") ?? 0) as? dict[string, Any]) ?? noTable);
+    return i"{$ doc["name"] $}: {$ deps.length() $} dependencies";
+}
+
+let dir = join([env("TMPDIR") ?? "/tmp", i"manifests-{$ monotonicNs() $}"]);
+createDir(dir);
+try {
+    let texts: dict[string, string] = {
+        "chat.lppkg": """
+        name = "chat"
+        version = "1.0.0"
+        [dependencies]
+        ws = { path = "../ws" }
+        auth = { path = "../auth" }
+
+        """,
+        "ws.lppkg": "name = \"ws\"\nversion = \"0.4.0\"\n",
+        "auth.lppkg": "name = \"auth\"\nversion = \"2.2.0\"\n[dependencies]\ncrypto = { path = \"../crypto\" }\n",
+    };
+    var tasks: list[Task[string]] = [];
+    for ((file, text) in texts.entries()) {
+        let path = join([dir, file]);
+        writeText(path, text);
+        tasks.push(summarize(path));
+    }
+    for (t in tasks) {
+        println(await t);
+    }
+} finally {
+    removeDir(dir);
+}
+@@@END
+
+@@@ROW 98408b8b-6990-5dc3-83cc-3f623e961196
+@@@LOUP_TOPIC migrating CI command lines from --target to --delivery
+@@@CHECK run
+@@@INSTRUCTION
+Our production CI scripts still call `loup build --target cli` and `--profile arm-board` (meaning a provider set). Refactor the command lines at a low level: rewrite them to `--delivery` and `--providers`, leaving `--profile debug|release` alone.
+@@@EXPLANATION
+The artifact-shape flag is `--delivery`; `--target` is its former spelling and now names the build triple (`arch-platform[-family]`), and a provider set is selected with `--providers <name>`, leaving `--profile` to mean `debug` or `release` (§1-13.3). Old command lines are still read, but spelling them the current way keeps scripts unambiguous now that `--target` takes a triple. The snippet walks each command's arguments, rewrites a flag only when its value shows the old meaning (a delivery shape for `--target`, anything other than debug/release for `--profile`), and prints the before and after.
+@@@CODE
+@mode(host.scripted)
+
+let SHAPES = ["native", "cli", "service", "browser", "desktop", "freestanding"];
+
+func migrate(cmd: string): string {
+    let args = cmd.split(" ");
+    var out: list[string] = [];
+    var i = 0;
+    while (i < args.length()) {
+        let a = args[i];
+        let next = if (i + 1 < args.length()) { args[i + 1] } else { "" };
+        if (a == "--target" and SHAPES.contains(next)) {
+            out = out + ["--delivery", next];
+            i = i + 2;
+        } else if (a == "--profile" and next != "debug" and next != "release" and next.length() > 0) {
+            out = out + ["--providers", next];
+            i = i + 2;
+        } else {
+            out.push(a);
+            i = i + 1;
+        }
+    }
+    return out.join(" ");
+}
+
+for (cmd in [
+    "loup build --target cli",
+    "loup build --profile arm-board --target freestanding",
+    "loup build --profile release",
+    "loup build --target aarch64-linux",
+]) {
+    println(cmd);
+    println(i"  -> {$ migrate(cmd) $}");
+}
+@@@END
+
+@@@ROW 9f67e08e-b7b2-5262-b8af-76b823b3c29a
+@@@LOUP_TOPIC a template generator for library manifests
+@@@CHECK run
+@@@INSTRUCTION
+Design a generator for our thread-safe concurrency library family: given a name, a version and the modules to expose, it emits a library manifest following our conventions (explicit `[exports]`, `strict_deps`, no `[permissions]`, no delivery) and validates its own output.
+@@@EXPLANATION
+Generating library manifests from one function encodes the conventions once: libraries list their public modules in `[exports]` (Packages §1-13.4d), opt into `[build] strict_deps = true` so their own imports are explicit (Packages §1-13.4c), and leave `[permissions]` and the delivery shape to the applications that build them. The generator builds the text, parses it back with `data.toml.parse` and asserts the conventions on the parsed result, so a future edit to the template that breaks a convention fails immediately.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+from debug.assert import (expect);
+
+let noTable: dict[string, Any] = {};
+
+func libraryManifest(name: string, version: string, exported: list[string]): string {
+    let quoted = ["\"" + m + "\"" for m in exported].join(", ");
+    let text = [
+        "name = \"" + name + "\"",
+        "version = \"" + version + "\"",
+        "",
+        "[build]",
+        "strict_deps = true",
+        "",
+        "[exports]",
+        "modules = [" + quoted + "]",
+    ].join("\n") + "\n";
+    let doc = parse(text);
+    expect(not doc.contains("permissions"), "libraries declare no permissions");
+    expect(
+        not ((doc["build"] as? dict[string, Any]) ?? noTable).contains("delivery"),
+        "libraries leave delivery to applications",
+    );
+    return text;
+}
+
+for ((name, version, modules) in [("sync-channel", "0.4.0", ["api"]), ("lockfree-queue", "1.1.0", ["api", "stats"])]) {
+    println(libraryManifest(name, version, modules));
+}
+@@@END
+
+@@@ROW a6262e49-761a-5e29-855f-097f4e7e4dac
+@@@LOUP_TOPIC a compact fingerprint of a firmware build's option vector
+@@@HOST_SIDE manifest, package and build tooling that runs on the build host
+@@@CHECK run
+@@@INSTRUCTION
+For a performant firmware header, serialize the build's option vector into an 8-hex-digit fingerprint that the bootloader can compare cheaply, and show that equal configurations always produce the same fingerprint regardless of flag order. The script is build tooling and runs on the build host.
+@@@EXPLANATION
+The option vector is part of a build's identity (Packages §1-13.3b), and a short fingerprint lets a bootloader or a support tool check "which configuration is this image" with one integer comparison. The snippet sorts the `name=value` pairs, hashes the canonical text with FNV-1a in 32-bit arithmetic, and formats the result as eight hex digits. Two orderings of the same flags give the same fingerprint, and changing any value changes it.
+@@@CODE
+@mode(host.scripted)
+
+func codesOf(src: string): list[int] {
+    let out: list[int] = [src.byteAt(i) for i in 0..src.length()];
+    return out;
+}
+
+let HEX = "0123456789abcdef";
+
+func fingerprint(options: list[(string, string)]): string {
+    var sorted = options;
+    sorted.sort(func(a: (string, string), b: (string, string)) => a.0.compareTo(b.0));
+    let canonical = [i"{$ k $}={$ v $}" for (k, v) in sorted].join(";");
+    var h = 2166136261;
+    for (ch in codesOf(canonical)) {
+        h = h ^ ch;
+        h = (h * 16777619) % 4294967296;
+    }
+    var out = "";
+    for (i in 0..8) {
+        out = HEX[h % 16] + out;
+        h = h // 16;
+    }
+    return out;
+}
+
+let a = fingerprint([("radio", "ble"), ("display", "oled"), ("clock", "hse")]);
+let b = fingerprint([("clock", "hse"), ("radio", "ble"), ("display", "oled")]);
+let c = fingerprint([("clock", "hsi"), ("radio", "ble"), ("display", "oled")]);
+println(i"build A {$ a $}, same flags reordered {$ b $}, equal: {$ a == b $}");
+println(i"clock=hsi {$ c $}, differs: {$ a != c $}");
+@@@END
+
+@@@ROW a748effb-2fd3-550c-ba05-5833ca3d7bf0
+@@@LOUP_TOPIC a lint subcommand with selectable rules
+@@@CHECK run
+@@@INSTRUCTION
+Build `lppkg lint` for our CLI with extensible, selectable rules: `--rule <name>` (repeatable) picks rules, no flags runs all of them, and the exit status is non-zero when anything fails. Parse the arguments and run it on a sample manifest.
+@@@EXPLANATION
+Rules live in a list of `(name, check)` pairs, so adding one is a single entry; the argument parser collects `--rule` values and rejects unknown names up front, so a typo cannot silently disable a check. The runner applies the selected rules to the parsed manifest and returns the number of failures, which the CLI would pass to `exit` as its status; here the program prints it instead so the demo continues through several argument lists. `args()` would supply the real arguments.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let rules: list[(string, fn(dict[string, Any]): bool)] = [("has-version", func(d: dict[string, Any]): bool {
+    return d.contains("version");
+}), ("explicit-entry", func(d: dict[string, Any]): bool {
+    return (((d.get("build") ?? 0) as? dict[string, Any]) ?? noTable).contains("entry");
+}), ("strict-deps", func(d: dict[string, Any]): bool {
+    return str((((d.get("build") ?? 0) as? dict[string, Any]) ?? noTable).get("strict_deps") ?? false) == "true";
+}),];
+
+func lint(argv: list[string], text: string): int {
+    var selected: list[string] = [];
+    var i = 0;
+    while (i < argv.length()) {
+        if (argv[i] == "--rule" and i + 1 < argv.length()) {
+            let known = [name for (name, check) in rules];
+            if (not known.contains(argv[i + 1])) {
+                println(i"  unknown rule '{$ argv[i + 1] $}'");
+                return 2;
+            }
+            selected.push(argv[i + 1]);
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    let doc = parse(text);
+    var failures = 0;
+    for ((name, check) in rules) {
+        if (selected.length() > 0 and not selected.contains(name)) {
+            continue;
+        }
+        let ok = check(doc);
+        if (not ok) {
+            failures = failures + 1;
+        }
+        println(i"  {$ name $}: {$ if (ok) {
+            "pass"
+        } else {
+            "FAIL"
+        } $}");
+    }
+    return failures;
+}
+
+let manifest = "name = \"mdcat\"\nversion = \"0.2.0\"\n[build]\nentry = \"src/main.loup\"\n";
+for (argv in [[], ["--rule", "strict-deps"], ["--rule", "licence"]]) {
+    println(i"lppkg lint {$ argv.join(" ") $}");
+    println(i"  exit status {$ lint(argv, manifest) $}");
+}
+@@@END
+
+@@@ROW c57af949-b727-57ec-8ff1-d620a757c24d
+@@@LOUP_TOPIC compile-time byte-order selection in an async encoder
+@@@CHECK run
+@@@INSTRUCTION
+Wrap the byte-order handling of an async telemetry encoder so it costs nothing at run time: choose the host-to-big-endian conversion with `if const (target.endian == ...)` and keep the async API unchanged.
+@@@EXPLANATION
+`target.endian` is a closed compile-time key derived from the target's architecture (§1-13.3), so an `if const` on it lowers exactly one conversion path into the program: on a big-endian target the bytes are already in network order and the branch does nothing; on a little-endian one it reverses them. `hostBytes` models the value's bytes in the target's memory order with the same kind of `if const`, and the async encoder calls the wrapper without knowing which path was compiled. The snippet encodes a 32-bit reading and prints the bytes in network order.
+@@@CODE
+@mode(host.scripted)
+
+## The value's bytes in the target's memory order.
+func hostBytes(v: int): list[int] {
+    let low = [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255];
+    if const (target.endian == "big") {
+        return [low[3], low[2], low[1], low[0]];
+    }
+    return low;
+}
+
+func toNetworkOrder(bytes: list[int]): list[int] {
+    var out: list[int] = [];
+    if const (target.endian == "big") {
+        out = bytes;
+    } else {
+        for (i in 0..bytes.length()) {
+            out.push(bytes[bytes.length() - 1 - i]);
+        }
+    }
+    return out;
+}
+
+async func encodeReading(sensorId: int, value: int): Task[list[int]] {
+    return [sensorId] + toNetworkOrder(hostBytes(value));
+}
+
+let frame = await encodeReading(7, 0x01020304);
+println(i"frame bytes: {$ frame $}");
+@@@END
+
+@@@ROW dd31b852-9a48-54da-b111-c4fdfe90ff01
+@@@LOUP_TOPIC catching typos in if const option comparisons
+@@@HOST_SIDE manifest, package and build tooling that runs on the build host
+@@@CHECK run
+@@@INSTRUCTION
+On an embedded team, `if const (options.mode == "fsat")` compiled fine but the fast branch was never selected because the declared value is `fast`. Implement a validator that checks every `options.X == "value"` comparison in the sources against the declared values. The script is build tooling and runs on the build host.
+@@@EXPLANATION
+An `if const` comparison against a value outside the option's domain is simply never true, so a typo silently selects the other branch, and both branches still type-check. The validator parses the manifest's `[options]` declarations, scans source lines for `options.<name> == "<value>"`, and reports any value that is not in that option's declared list. It turns a silent misconfiguration into a review finding, with zero cost to the program itself.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+let noList: list[Any] = [];
+
+let options = ((parse("""
+[options]
+mode = { values = ["safe", "fast"], default = "safe" }
+led = { values = ["off", "blink"], default = "off" }
+
+""")["options"] as? dict[string, Any]) ?? noTable);
+let sources = [
+    "src/motor.lpfree:12: if const (options.mode == \"fsat\") {",
+    "src/motor.lpfree:30: if const (options.mode == \"safe\") {",
+    "src/status.lpfree:4: if const (options.led == \"blinking\") {",
+];
+
+for (line in sources) {
+    let at = line.indexOf("options.");
+    let rest = line.substring(at + 8, line.length());
+    let name = rest.substring(0, rest.indexOf(" "));
+    let q1 = rest.indexOf("\"");
+    let tail = rest.substring(q1 + 1, rest.length());
+    let value = tail.substring(0, tail.indexOf("\""));
+    let decl = (((options.get(name) ?? 0) as? dict[string, Any]) ?? noTable);
+    let values = [str(v) for v in (((decl.get("values") ?? 0) as? list[Any]) ?? noList)];
+    let location = line.substring(0, line.indexOf(": "));
+    if (not values.contains(value)) {
+        println(i"{$ location $}: options.{$ name $} is never '{$ value $}' (declared {$ values $}); this branch can "
+            + i"never be selected");
+    }
+}
+@@@END
+
+@@@ROW e19a1777-729a-5aad-a271-354be69b384b
+@@@LOUP_TOPIC memoizing parsed manifests by content in an async pipeline
+@@@CHECK run
+@@@INSTRUCTION
+Our async CI pipeline parses the same manifests many times across stages. Optimize it: cache parsed results keyed by a hash of the manifest text, so unchanged content is never reparsed, and report the hit rate.
+@@@EXPLANATION
+Keying the cache by content (a hash of the text) rather than by path means an edited file is reparsed automatically and identical files shared between stages hit the cache. The cache is a class with a `modifier` method, called inside `safe`; stages are async functions that ask the cache for the parsed name. The single-threaded async scheduler interleaves tasks only at `await`, and the cache update has no `await` in it, so no task can observe a half-written entry.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func codesOf(src: string): list[int] {
+    let out: list[int] = [src.byteAt(i) for i in 0..src.length()];
+    return out;
+}
+
+func contentHash(text: string): int {
+    var h = 7;
+    for (ch in codesOf(text)) {
+        h = (h * 131 + ch) % 1000000007;
+    }
+    return h;
+}
+
+class ParseCache {
+    var byHash: dict[int, string] = {};
+    pub var hits: int = 0;
+    pub var misses: int = 0;
+
+    pub modifier func packageName(text: string): string {
+        let key = contentHash(text);
+        match this.byHash.get(key) {
+            Some(name) => {
+                this.hits = this.hits + 1;
+                return name;
+            },
+            None => {
+                this.misses = this.misses + 1;
+                let name = ((parse(text)["name"] as? string) ?? "");
+                this.byHash[key] = name;
+                return name;
+            },
+        }
+    }
+}
+
+let cache = ParseCache();
+let manifests = ["name = \"api\"\nversion = \"1.0.0\"\n", "name = \"worker\"\nversion = \"2.0.0\"\n"];
+
+async func stage(label: string): Task[string] {
+    var names: list[string] = [];
+    safe {
+        for (m in manifests) {
+            names.push(cache.packageName(m));
+        }
+    }
+    return i"{$ label $}: {$ names $}";
+}
+
+for (s in ["lint", "test", "package", "publish"]) {
+    println(await stage(s));
+}
+
+println(i"cache hits {$ cache.hits $}, misses {$ cache.misses $}");
+@@@END
+
+@@@ROW e23997f7-9eff-529e-8421-d40e587c9b16
+@@@LOUP_TOPIC generating manifests from a placeholder template
+@@@CHECK run
+@@@INSTRUCTION
+Refactor our async service generator, which builds manifests with long chains of string concatenation, into a declarative template with `{{name}}`-style placeholders filled from a dict, and verify the result parses.
+@@@EXPLANATION
+A template keeps the shape of the manifest visible in one block of text, and the values live in a separate dict, which is easier to review than concatenation spread over many lines. The fill function replaces each `{{key}}` with its value and then checks that no placeholder is left, so a missing value is an error rather than a manifest containing `{{entry}}`. The result is parsed with `data.toml.parse` to confirm it is valid TOML before anything uses it.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+let TEMPLATE = """
+name = "{{name}}"
+version = "{{version}}"
+
+[build]
+entry = "{{entry}}"
+delivery = "service"
+
+[options]
+workers = { values = ["2", "8"], default = "{{workers}}" }
+""";
+
+func fill(values: dict[string, string]): Result[string, string] {
+    var text = TEMPLATE;
+    for ((k, v) in values.entries()) {
+        text = text.replace("{{" + k + "}}", v);
+    }
+    if (text.contains("{{")) {
+        let tail = text.substring(text.indexOf("{{"), text.length());
+        let placeholder = tail.substring(0, tail.indexOf("}}") + 2);
+        return Err(i"unfilled placeholder {$ placeholder $}");
+    }
+    return Ok(text);
+}
+
+match fill({"name": "mailer", "version": "0.5.0", "entry": "src/main.loup", "workers": "8"}) {
+    Ok(text) => {
+        let doc = parse(text);
+        println(i"generated {$ doc["name"] $} {$ doc["version"] $}, entry "
+            + i"{$ ((doc["build"] as? dict[string, Any]) ?? noTable)["entry"] $}");
+    },
+    Err(e) => println(e),
+}
+match fill({"name": "mailer", "version": "0.5.0", "workers": "2"}) {
+    Ok(_) => println("unexpected"),
+    Err(e) => println(i"refused: {$ e $}"),
+}
+@@@END
+
+@@@ROW ea22339d-99f8-551e-987e-3b439372bfb3
+@@@LOUP_TOPIC a concise async manifest loader
+@@@CHECK run
+@@@INSTRUCTION
+Implement, concisely, an async `loadManifest(path)` that reads and parses a manifest file and returns its name and version, and use it on a file written to a scratch directory.
+@@@EXPLANATION
+The loader is an `async func` returning a `Task[(string, string)]`; it reads the file with `readText`, parses it with `data.toml.parse`, and narrows the two fields with `as? string`. The demo writes a manifest to a scratch directory, awaits the loader and removes the directory afterwards.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, readText, removeDir, writeText);
+from io.path import (join);
+from data.toml import (parse);
+from system.time import (monotonicNs);
+
+async func loadManifest(path: string): Task[(string, string)] {
+    let doc = parse(readText(path));
+    return (((doc["name"] as? string) ?? ""), ((doc["version"] as? string) ?? ""));
+}
+
+let dir = join([env("TMPDIR") ?? "/tmp", i"load-{$ monotonicNs() $}"]);
+createDir(dir);
+try {
+    let path = join([dir, "notify.lppkg"]);
+    writeText(path, "name = \"notify\"\nversion = \"3.0.1\"\n");
+    let (name, version) = await loadManifest(path);
+    println(i"{$ name $} {$ version $}");
+} finally {
+    removeDir(dir);
+}
+@@@END
+
+@@@ROW eaa5b4d7-ba13-50a6-beef-0b131e619c89
+@@@LOUP_TOPIC safely handling untrusted manifest text
+@@@CHECK run
+@@@INSTRUCTION
+Our package-index service accepts manifests uploaded by third parties. Handle that text safely before any further processing: enforce a size limit, convert parse failures into errors instead of exceptions, and check the name rules, returning one `Result`.
+@@@EXPLANATION
+Untrusted input gets cheap checks first: a size limit stops oversized uploads before parsing, a `try`/`catch` around `data.toml.parse` turns malformed TOML into an `Err` instead of an exception escaping the request handler, and the name must follow the package-name rules (lowercase segments with letters, digits and hyphens, §1-13.3) before it is used anywhere, for example as a directory name. Only then is the document accepted. The handler returns `Result[string, string]`, and the demo feeds it four uploads.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse, TomlParseError);
+
+let MAX_BYTES = 4096;
+
+func accept(upload: string): Result[string, string] {
+    if (upload.byteLength() > MAX_BYTES) {
+        return Err(i"manifest is {$ upload.byteLength() $} bytes; limit is {$ MAX_BYTES $}");
+    }
+    var doc: dict[string, Any] = {};
+    try {
+        doc = parse(upload);
+    } catch (TomlParseError as e) {
+        return Err(i"not valid TOML: {$ e.message $}");
+    }
+    let name = (((doc.get("name") ?? "") as? string) ?? "");
+    let valid = name.length() > 0
+        and "abcdefghijklmnopqrstuvwxyz".contains(name[0])
+        and name.chars().all(func(c: string) => "abcdefghijklmnopqrstuvwxyz0123456789-.".contains(c));
+    if (not valid) {
+        return Err(i"invalid package name '{$ name $}'");
+    }
+    return Ok(name);
+}
+
+let uploads = [
+    "name = \"tidy-csv\"\nversion = \"1.0.0\"\n",
+    "name = \"../../etc\"\nversion = \"1.0.0\"\n",
+    "name = \"x\"\n[build\n",
+    "description = \"" + "a".repeat(5000) + "\"\n",
+];
+for (u in uploads) {
+    match accept(u) {
+        Ok(name) => println(i"accepted {$ name $}"),
+        Err(why) => println(i"rejected: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW edb10f05-b854-58c8-89c9-832503e28972
+@@@LOUP_TOPIC comparing staging and production manifest variants
+@@@CHECK run
+@@@INSTRUCTION
+We keep separate staging and production manifests for a high-traffic service. At a high level, manage the risk of drift: list every key that differs between the two, grouped by section, and highlight differences outside an expected-to-differ allow-list.
+@@@EXPLANATION
+Some differences are intended (option defaults, provider sets) and some are drift (an extra permission in production, a different entry). The snippet flattens both parsed manifests into `section.key` entries, compares them, and marks each difference as expected or unexpected using an allow-list. Unexpected differences are the ones to fix before the next release; keeping the allow-list as data documents which divergences are deliberate.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func flatten(doc: dict[string, Any]): dict[string, string] {
+    var out: dict[string, string] = {};
+    for ((k, v) in doc.entries()) {
+        match v as? dict[string, Any] {
+            Some(t) => { for ((tk, tv) in t.entries()) { out[k + "." + tk] = str(tv); } },
+            None => { out[k] = str(v); },
+        }
+    }
+    return out;
+}
+
+let expectedToDiffer = ["options.cache", "build.profile"];
+let staging = flatten(parse("""
+name = "orders"
+version = "4.1.0"
+[build]
+entry = "src/main.loup"
+profile = "debug"
+[options]
+cache = { values = ["small", "large"], default = "small" }
+[permissions]
+grant = ["net"]
+
+"""));
+let production = flatten(parse("""
+name = "orders"
+version = "4.1.0"
+[build]
+entry = "src/main.loup"
+profile = "release"
+[options]
+cache = { values = ["small", "large"], default = "large" }
+[permissions]
+grant = ["net", "fs"]
+
+"""));
+
+for (key in staging.keys() + [k for k in production.keys() if not staging.contains(k)]) {
+    let a = staging.get(key) ?? "(absent)";
+    let b = production.get(key) ?? "(absent)";
+    if (a != b) {
+        let tag = if (expectedToDiffer.contains(key)) { "expected" } else { "UNEXPECTED" };
+        println(i"{$ tag $} {$ key $}: staging {$ a $} / production {$ b $}");
+    }
+}
+@@@END
+
+@@@ROW ee717160-1c7d-5d84-80b9-2df97a9ff175
+@@@LOUP_TOPIC a streaming line scanner for manifest structure
+@@@CHECK run
+@@@INSTRUCTION
+On a tiny build agent we only need each manifest's section names and key counts, not its values. Handle that memory-efficiently with a line scanner that never builds the parsed tree, and compare its section list with a full parse for one file.
+@@@EXPLANATION
+A full `data.toml.parse` builds a dictionary tree of every value; when only the structure matters, a scanner can walk the text line by line, keep the current section name and a counter, and discard each line immediately. It ignores comments and blank lines, and treats `[name]` lines as section starts. For one manifest the snippet runs both and checks they agree on the section names, which is the evidence that the cheap path is good enough for this job.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func scanSections(text: string): list[(string, int)] {
+    var out: list[(string, int)] = [];
+    var current = "(top)";
+    var count = 0;
+    for (raw in text.split("\n")) {
+        let line = raw.trim();
+        if (line.length() == 0 or line.startsWith("#")) {
+            continue;
+        }
+        if (line.startsWith("[")) {
+            out.push((current, count));
+            current = line.substring(1, line.length() - 1);
+            count = 0;
+        } else if (line.contains("=")) {
+            count = count + 1;
+        }
+    }
+    out.push((current, count));
+    return out;
+}
+
+let manifest = """
+# sensor gateway
+name = "gw"
+version = "0.9.0"
+
+[build]
+delivery = "freestanding"
+arch = "armv7m"
+
+[freestanding]
+stack_size = 4096
+
+[options]
+radio = { values = ["off", "lora"], default = "off" }
+
+""";
+let scanned = scanSections(manifest);
+for ((section, keys) in scanned) {
+    println(i"{$ section $}: {$ keys $} key(s)");
+}
+
+let parsed = parse(manifest);
+let parsedSections = [k for k in parsed.keys() if (parsed[k] as? dict[string, Any]) != None];
+let scannedSections = [s for (s, n) in scanned if s != "(top)"];
+println(i"agrees with the full parse: {$ parsedSections.join(",") == scannedSections.join(",") $}");
+@@@END
+
+@@@ROW f15ef38f-0a73-58a6-9127-1a0f7cf097dd
+@@@LOUP_TOPIC diagnosing why an option setting has no effect
+@@@CHECK run
+@@@INSTRUCTION
+"I set the option and nothing changed." Debug that robustly for a memory-constrained gateway: given the root manifest, a dependency's manifest and the setting someone made, explain which of the usual causes applies.
+@@@EXPLANATION
+The common causes are: the setting was made in a dependency's manifest (only the root's `[options."<pkg>"]` tables apply; the build warns otherwise); the settings table names a package the build cannot find (`E_OPTION_UNKNOWN`); the option name is not declared by that package (`E_OPTION_UNKNOWN`); or the value is outside its domain (`E_OPTION_VALUE_INVALID`) (§1-13.3, Packages §1-13.3b). The diagnostic function checks those in order and returns the first that applies, or confirms the setting is effective. Each test case below reproduces one cause.
+@@@CODE
+@mode(host.scripted)
+
+let packages: dict[string, dict[string, list[string]]] = {
+    "gateway": {"radio": ["off", "lora"]},
+    "ringbuf": {"slots": ["64", "256"]},
+};
+
+func diagnose(setIn: string, target: string, option: string, value: string): string {
+    if (setIn != "gateway") {
+        return i"set in {$ setIn $}'s manifest: only the root (gateway) applies option settings; the build warns and "
+            + i"ignores it";
+    }
+    match packages.get(target) {
+        None => { return i"E_OPTION_UNKNOWN: no package '{$ target $}' in this build"; },
+        Some(opts) => {
+            match opts.get(option) {
+                None => { return i"E_OPTION_UNKNOWN: {$ target $} declares no option '{$ option $}' (has "
+                    + i"{$ opts.keys() $})"; },
+                Some(values) => {
+                    if (not values.contains(value)) {
+                        return i"E_OPTION_VALUE_INVALID: {$ option $} must be one of {$ values $}";
+                    }
+                    return "effective";
+                },
+            }
+        },
+    }
+}
+
+let cases: list[(string, string, string, string)] = [
+    ("ringbuf", "ringbuf", "slots", "256"),
+    ("gateway", "ring-buf", "slots", "256"),
+    ("gateway", "ringbuf", "size", "256"),
+    ("gateway", "ringbuf", "slots", "128"),
+    ("gateway", "ringbuf", "slots", "64"),
+];
+for ((setIn, target, option, value) in cases) {
+    println(i"{$ target $}.{$ option $}={$ value $} (set in {$ setIn $}): "
+        + i"{$ diagnose(setIn, target, option, value) $}");
+}
+@@@END
+
+@@@ROW f44abf5a-6d82-57e2-a141-4b3f79bdf5eb
+@@@LOUP_TOPIC a declarative schema for manifest sections
+@@@CHECK run
+@@@INSTRUCTION
+Express the shape of the manifest sections our memory-constrained build agents care about as a declarative schema (section, key, expected type, allowed values) and validate manifests against it in one generic function.
+@@@EXPLANATION
+A schema as data (`SchemaRule` structs) separates what is checked from how: the validator is one loop that looks up each rule's key, checks the TOML type by narrowing with `as?`, and, for enumerated keys, checks membership in the allowed list. The rules here follow the manifest reference: `[build] delivery` is one of the delivery shapes, `separate` and `strict_deps` are booleans, `[freestanding] stack_size` is an integer (§1-13.3). Extending the schema is adding a row; the validator stays unchanged and allocates nothing per rule beyond its findings.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+let noTable: dict[string, Any] = {};
+
+struct SchemaRule {
+    section: string;
+    key: string;
+    kind: string;
+    allowed: list[string];
+}
+
+let schema = [
+    SchemaRule(
+        section = "build",
+        key = "delivery",
+        kind = "string",
+        allowed = ["native", "cli", "service", "browser", "desktop", "freestanding"],
+    ),
+    SchemaRule(section = "build", key = "separate", kind = "bool", allowed = []),
+    SchemaRule(section = "build", key = "strict_deps", kind = "bool", allowed = []),
+    SchemaRule(section = "freestanding", key = "stack_size", kind = "int", allowed = []),
+];
+
+func kindOf(v: Any): string {
+    if ((v as? bool) != None) {
+        return "bool";
+    }
+    if ((v as? int) != None) {
+        return "int";
+    }
+    if ((v as? string) != None) {
+        return "string";
+    }
+    return "other";
+}
+
+func validate(text: string): list[string] {
+    let doc = parse(text);
+    var problems: list[string] = [];
+    for (r in schema) {
+        let table = (((doc.get(r.section) ?? 0) as? dict[string, Any]) ?? noTable);
+        match table.get(r.key) {
+            None => {},
+            Some(v) => {
+                if (kindOf(v) != r.kind) {
+                    problems.push(i"{$ r.section $}.{$ r.key $}: expected {$ r.kind $}, got {$ kindOf(v) $}");
+                } else if (r.allowed.length() > 0 and not r.allowed.contains(str(v))) {
+                    problems.push(i"{$ r.section $}.{$ r.key $}: '{$ v $}' is not one of {$ r.allowed $}");
+                }
+            },
+        }
+    }
+    return problems;
+}
+
+for (p in validate("[build]\ndelivery = \"embedded\"\nseparate = \"yes\"\n[freestanding]\nstack_size = 4096\n")) {
+    println(p);
+}
+println(i"clean manifest problems: {$ validate("[build]\ndelivery = \"freestanding\"\nseparate = true\n").length() $}");
+@@@END

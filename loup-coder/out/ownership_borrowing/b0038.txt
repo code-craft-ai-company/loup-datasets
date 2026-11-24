@@ -1,0 +1,1453 @@
+@@@ROW 53adabc4-9d4d-5dc3-83b9-362c83033dc9
+@@@LOUP_TOPIC unique class mutation without reference counting or safe blocks
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Low-level angle, please: a production service uses a bump allocator (`Arena`) that only one subsystem ever owns. In what way does marking it `unique class` in `host.native` help Loup's performance goals for the mutable side of the arena, compared with an ordinary class?
+@@@EXPLANATION
+An ordinary class instance is reference-counted, and since other references might exist, every call to a `modifier` method must sit in a `safe` context so the compiler can treat it as a mutation of a possibly shared object (§3-2.4.12). A `unique class` instance has exactly one owner at all times: it is moved instead of counted, so passing it carries no retain/release, and its modifiers can be called directly because no one else can observe the change (§1-8.11, §3-2.4.7). For an allocator that is mutated on every allocation, that removes both the count traffic and the ceremony. The program allocates from an arena, resets it, and hands it to a shutdown routine with `takes`.
+@@@CODE
+@mode(host.native)
+
+unique class Arena {
+    pub let capacity: int;
+    var used: int = 0;
+    var allocations: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func alloc(bytes: int): Option[int] {
+        let aligned = (bytes + 7) / 8 * 8;
+        if (this.used + aligned > this.capacity) {
+            return None;
+        }
+        let offset = this.used;
+        this.used = this.used + aligned;
+        this.allocations = this.allocations + 1;
+        return Some(offset);
+    }
+
+    pub modifier func reset(): void {
+        this.used = 0;
+    }
+
+    pub func stats(): string {
+        return i"{$ this.used $}/{$ this.capacity $} bytes, {$ this.allocations $} allocations";
+    }
+}
+
+func shutdown(takes a: Arena): void {
+    println(i"releasing arena: {$ a.stats() $}");
+}
+
+func main(): void {
+    unique let arena = Arena(64);
+    for (size in [10, 3, 24, 40]) {
+        match arena.alloc(size) {
+            Some(offset) => println(i"alloc {$ size $} -> offset {$ offset $}"),
+            None => println(i"alloc {$ size $} -> arena full"),
+        }
+    }
+    println(arena.stats());
+    arena.reset();
+    println(i"after reset: {$ arena.alloc(16).expect("empty arena") $}");
+    shutdown(takes: arena);
+}
+@@@END
+@@@ROW 58696393-1556-51c1-a479-b910accb37e6
+@@@LOUP_TOPIC compile-time mutation checks on a server-side idempotency store
+@@@CHECK run
+@@@INSTRUCTION
+Our payments API keeps an idempotency-key store so retried POSTs don't double-charge. Explain how Loup's rules about who may mutate that store make the service more robust, and why those rules cost nothing at run time on the request path.
+@@@EXPLANATION
+The store is a class whose map of keys is a private `var` field; only its `modifier` method `remember` can write it (`E_MODIFIER_REQUIRED` for anything else, §3-2.4.11), and handlers can only call that method inside `safe { }` or a `safe func` (§3-2.4.12). Lookups are plain methods, so they cannot accidentally insert or overwrite a key. All of this is checked by the compiler; the generated code contains no extra flags or checks, so robustness does not slow the request path. The program processes a request, its retry, and a new request.
+@@@CODE
+@mode(host.scripted)
+
+class IdempotencyStore {
+    var results: dict[string, string] = {};
+
+    pub func lookup(key: string): Option[string] {
+        return this.results.get(key);
+    }
+
+    pub modifier func remember(key: string, result: string): void {
+        this.results[key] = result;
+    }
+}
+
+var chargeCount = 0;
+
+safe func charge(edits store: IdempotencyStore, key: string, cents: int): string {
+    match store.lookup(key) {
+        Some(previous) => {
+            return i"replayed: {$ previous $}";
+        },
+        None => {
+            chargeCount = chargeCount + 1;
+            let result = i"charged {$ cents $} (txn {$ chargeCount $})";
+            store.remember(key, result);
+            return result;
+        },
+    }
+}
+
+var store = IdempotencyStore();
+safe {
+    println(charge(edits: store, "req-91f", 1999));
+    println(charge(edits: store, "req-91f", 1999));
+    println(charge(edits: store, "req-a20", 500));
+}
+println(i"real charges: {$ chargeCount $}");
+@@@END
+@@@ROW 636a4b5c-ad8c-58fa-9ad6-81cedf992fac
+@@@LOUP_TOPIC an immutable lookup table shared by reading threads
+@@@CHECK run
+@@@INSTRUCTION
+I'm parallelizing GeoIP lookups: one prefix table (country by /8 prefix) and four threads each resolving a batch of addresses. Does each thread end up with its own copy of the table, and how does treating the table as immutable help keep memory down?
+@@@EXPLANATION
+Collections are Sendable values, so a thread closure may capture the table; what the language guarantees is that the thread cannot change anything the main thread sees, and in particular that results come back only through `join()` (§2-1.8.1). Whether storage is physically shared is up to the runtime, which may share a value until a write (§1-10.3); because no thread ever writes the table, nothing forces a copy. The memory-relevant design choices are the ones you control: build the table once with `let`, never mutate it in workers, and return small results. The program resolves twelve addresses on four threads.
+@@@CODE
+@mode(host.scripted)
+
+let PREFIXES: dict[string, string] = {"3": "US", "5": "DE", "41": "ZA", "80": "GB", "133": "JP", "200": "BR"};
+
+func resolve(table: dict[string, string], addrs: list[string]): list[string] {
+    var out: list[string] = [];
+    for (a in addrs) {
+        let first = a.split(".")[0];
+        out.push(i"{$ a $}={$ table.get(first) ?? "??" $}");
+    }
+    return out;
+}
+
+let batches = [
+    ["3.4.5.6", "80.1.1.1", "9.9.9.9"],
+    ["133.0.0.7", "41.2.2.2", "5.6.7.8"],
+    ["200.1.2.3", "3.3.3.3", "8.8.8.8"],
+    ["5.5.5.5", "80.80.80.80", "133.1.1.1"],
+];
+var handles: list[ThreadHandle[list[string]]] = [];
+for (b in batches) {
+    handles.push(Thread.spawnWith(func() => resolve(PREFIXES, b)));
+}
+for (h in handles) {
+    println(h.join().join("  "));
+}
+@@@END
+@@@ROW 6b0685f8-0926-5f22-bd27-1f08d65ed23f
+@@@LOUP_TOPIC a fixed-capacity queue struct mutated through edits
+@@@CHECK run
+@@@INSTRUCTION
+A thermal receipt printer controller has room for exactly 5 queued jobs. Explain how Loup's mutable-borrow rules support a robust orchestration loop here: enqueue from the POS, print from the head, and reject overflow without ever growing past the limit.
+@@@EXPLANATION
+The queue is a struct with an immutable `capacity` field and `var` job list, so the limit cannot be changed by mistake after construction (§1-10.2). Enqueue and print take the queue `edits`, the only way to change it, and both enforce the limit and emptiness explicitly, returning a status instead of throwing on overflow (§3-2.4.9). A read-only `pending` function reports state. Because every change is a marked `edits:` call, the orchestration loop shows exactly where the queue can change. The program enqueues seven jobs, two of which are refused, and prints three.
+@@@CODE
+@mode(host.scripted)
+
+struct PrintQueue {
+    capacity: int;
+    var jobs: list[string];
+}
+
+func enqueue(edits q: PrintQueue, job: string): bool {
+    if (q.jobs.length() >= q.capacity) {
+        return false;
+    }
+    q.jobs.push(job);
+    return true;
+}
+
+func printNext(edits q: PrintQueue): Option[string] {
+    if (q.jobs.length() == 0) {
+        return None;
+    }
+    return Some(q.jobs.remove(0));
+}
+
+func pending(q: PrintQueue): int {
+    return q.jobs.length();
+}
+
+var q = PrintQueue(capacity = 5, jobs = []);
+for (n in 1..8) {
+    let ok = enqueue(edits: q, i"receipt #{$ n $}");
+    if (not ok) {
+        println(i"receipt #{$ n $} refused: queue full");
+    }
+}
+for (i in 0..3) {
+    println(i"printed {$ printNext(edits: q) ?? "nothing" $}");
+}
+println(i"still pending: {$ pending(q) $}");
+@@@END
+@@@ROW 6c4ab59d-233c-5803-9cbf-9e6c5edfe9d4
+@@@LOUP_TOPIC Atomic, Mutex and synchronized class compared for a shared counter
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Code-review question about a metrics exporter (`host.native`): the author protects a request counter with a `synchronized class`. Is that the cheapest thread-safe mutable option Loup offers, or should it be an `Atomic[int]`? Show both so I can compare.
+@@@EXPLANATION
+Both are correct. A `synchronized class` wraps every `modifier` call in the instance's lock, which is the right tool when a method updates several fields together, and even its read methods must be `modifier` so they run under the lock. A single counter needs no lock at all: an `Atomic[int]` field declared `let` in a class that `implements Sendable` supports lock-free `fetchAdd` and `load`, the cheap choice for a hot counter (§2-1.8.2, §3-2.4.13). So for one integer, suggest the atomic; keep `synchronized` for multi-field invariants. The program counts the same 400 events both ways.
+@@@CODE
+@mode(host.native)
+
+synchronized class LockedCounter implements Sendable {
+    var n: int = 0;
+    pub modifier func inc(): void {
+        this.n = this.n + 1;
+    }
+    pub modifier func value(): int {
+        return this.n;
+    }
+}
+
+class AtomicCounter implements Sendable {
+    pub let n: Atomic[int] = Atomic.new(0);
+    pub func inc(): void {
+        this.n.fetchAdd(1);
+    }
+}
+
+func main(): void {
+    let locked = LockedCounter();
+    let lockFree = AtomicCounter();
+    var ts: list[Thread] = [];
+    for (k in 0..4) {
+        ts.push(Thread.spawn(func(): void {
+            for (i in 0..100) {
+                locked.inc();
+                lockFree.inc();
+            }
+        }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+    println(i"synchronized: {$ locked.value() $}");
+    println(i"atomic:       {$ lockFree.n.load() $}");
+}
+@@@END
+@@@ROW 6d86e6a2-a580-540b-b770-d2ee67ea3e9d
+@@@LOUP_TOPIC exclusive borrows and the aliasing a mixer must handle
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing an audio mixer: `mix(dst, src, gain)` adds `src` into `dst`. The author wants to know what Loup does if someone calls it with the same buffer twice (mix a track into itself) and how low-level exclusivity rules help catch that. Explain and show a safe implementation.
+@@@EXPLANATION
+Loup's exclusive borrows forbid one binding being lent twice in one call: with `excl borrow` parameters, `f(x, x)` is `E_EXCL_BORROW_ALIAS` at compile time (§3-2.4.1.1), and `edits` is specified to have the same rule (`E_EDITS_ALIAS`). With `dst` as `edits` and `src` as a plain `reads` parameter, the source is a value the callee only reads, so writes into `dst` cannot corrupt the iteration over `src`. To deliberately mix a track into itself, the caller takes an explicit copy first, which states the intent. The program mixes two tracks, then doubles one track through a copy.
+@@@CODE
+@mode(host.scripted)
+
+## dst is the caller's buffer; src is read-only.
+func mix(edits dst: list[int], src: list[int], gainPercent: int): void {
+    for (i in 0..dst.length()) {
+        dst[i] = dst[i] + src[i] * gainPercent / 100;
+    }
+}
+
+var drums = [100, -100, 100, -100];
+let bass = [50, 50, -50, -50];
+mix(edits: drums, bass, 80);
+println(i"drums+bass: {$ drums $}");
+
+# Mixing a track into itself: be explicit about the source snapshot.
+var vocals = [10, 20, 30, 40];
+let vocalsDry = vocals;
+mix(edits: vocals, vocalsDry, 100);
+println(i"vocals x2: {$ vocals $}");
+@@@END
+@@@ROW 6efd5ada-9b83-597b-8873-c5256066c591
+@@@LOUP_TOPIC read-only parameters narrowing the search for a corrupting mutation
+@@@CHECK run
+@@@INSTRUCTION
+A subscription billing job produced wrong prorated amounts in production, and the plan list looked altered afterwards. How do Loup's immutable-by-default parameters make that kind of bug safer to debug, and what would the fixed proration code look like?
+@@@EXPLANATION
+Only functions declared `edits` (or `takes`/`shares`) can change or keep a caller's data; every other function receiving the plan list is read-only and the compiler proves it (`E_READS_MUTATION`, §3-2.4.9). So when the plan list changed, the suspects are only the call sites marked `edits:`. In the fixed code, proration is a pure function that reads the plan and returns an amount; the single `edits` function applies a price change deliberately. The program computes a proration before and after a deliberate price update and shows that computing never alters the plans.
+@@@CODE
+@mode(host.scripted)
+
+struct Plan {
+    name: string;
+    var monthlyCents: int;
+}
+
+func prorate(plans: list[Plan], name: string, daysUsed: int, daysInMonth: int): int {
+    for (p in plans) {
+        if (p.name == name) {
+            return p.monthlyCents * daysUsed / daysInMonth;
+        }
+    }
+    throw KeyError(i"no plan {$ name $}");
+}
+
+func reprice(edits plans: list[Plan], name: string, cents: int): void {
+    for (i in 0..plans.length()) {
+        if (plans[i].name == name) {
+            plans[i].monthlyCents = cents;
+        }
+    }
+}
+
+var plans = [Plan(name = "basic", monthlyCents = 900), Plan(name = "pro", monthlyCents = 2900)];
+println(i"pro, 10 of 30 days: {$ prorate(plans, "pro", 10, 30) $}");
+println(i"plans unchanged: pro={$ plans[1].monthlyCents $}");
+reprice(edits: plans, "pro", 3300);
+println(i"after reprice: {$ prorate(plans, "pro", 10, 30) $}");
+@@@END
+@@@ROW 6f1ef85c-caa8-5db4-9f99-cd2b511fce82
+@@@LOUP_TOPIC let bindings and reads parameters keeping a CLI diff tool predictable
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging `envdiff`, a CLI that compares two `.env` files, and I keep wondering whether some helper changed one of the parsed maps. Why does idiomatic Loup make that question easy to answer, and what does the tool look like written that way?
+@@@EXPLANATION
+The parsed maps are bound with `let`, so they cannot be reassigned, and every helper takes them with the default `reads` verb, so none of them can change the maps' contents (`E_READS_MUTATION`, §3-2.4.9). If a helper ever needed to mutate one, it would have to declare `edits` and the call would say `edits:`, so a quick look at the call sites settles the question. The comparison returns a new list of difference lines rather than marking entries in place. The program diffs two small env files.
+@@@CODE
+@mode(host.scripted)
+
+func parseEnv(text: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    for (line in text.split("\n")) {
+        let trimmed = line.trim();
+        if (trimmed.length() == 0 or trimmed.startsWith("#")) {
+            continue;
+        }
+        let eq = trimmed.indexOf("=");
+        out[trimmed.substring(0, eq)] = trimmed.substring(eq + 1, trimmed.length());
+    }
+    return out;
+}
+
+func diff(left: dict[string, string], right: dict[string, string]): list[string] {
+    var lines: list[string] = [];
+    for (k in left.keys()) {
+        if (not right.contains(k)) {
+            lines.push(i"- {$ k $}");
+        } else if (left[k] != right[k]) {
+            lines.push(i"~ {$ k $}: {$ left[k] $} -> {$ right[k] $}");
+        }
+    }
+    for (k in right.keys()) {
+        if (not left.contains(k)) {
+            lines.push(i"+ {$ k $}");
+        }
+    }
+    return lines;
+}
+
+let staging = parseEnv("DB_HOST=db.stage\nLOG_LEVEL=debug\n# comment\nFEATURE_X=on");
+let prod = parseEnv("DB_HOST=db.prod\nLOG_LEVEL=debug\nSENTRY_DSN=abc");
+for (l in diff(staging, prod)) {
+    println(l);
+}
+@@@END
+@@@ROW 757844e7-8c53-5852-9218-d2206944cc06
+@@@LOUP_TOPIC gathering async results into one owner instead of shared mutation
+@@@CHECK run
+@@@INSTRUCTION
+Async health checker for five internal services: my first version had each check append to a shared `results` list and the output order looked random to me while debugging. What's the idiomatic Loup arrangement of mutable and immutable data here?
+@@@EXPLANATION
+Make each check a pure `async func` that takes the service name as `reads` input and returns its status, and let the caller, which owns the one mutable list, append results in a fixed order after each `await`. Nothing but the caller ever mutates the list, so the output is deterministic regardless of how tasks are scheduled. If a check must share state, `atomic { }` regions keep check-then-update steps free of suspension points (§2-1.7), but the simpler design avoids shared state altogether. The program checks five services and prints a stable report.
+@@@CODE
+@mode(host.scripted)
+
+async func check(service: string): Task[string] {
+    if (service == "search") {
+        return "degraded (p99 1.8s)";
+    }
+    if (service == "mailer") {
+        return "down";
+    }
+    return "ok";
+}
+
+async func runChecks(services: list[string]): Task[list[string]] {
+    var report: list[string] = [];
+    for (s in services) {
+        let status = await check(s);
+        report.push(i"{$ s $}: {$ status $}");
+    }
+    return report;
+}
+
+let services = ["auth", "orders", "search", "mailer", "billing"];
+let report = await runChecks(services);
+for (line in report) {
+    println(line);
+}
+@@@END
+@@@ROW 7e65894b-c90f-5d06-af09-d4434f89ade5
+@@@LOUP_TOPIC borrowing large inputs in a CLI without copies
+@@@CHECK run
+@@@INSTRUCTION
+My log-tail CLI keeps the last 50,000 lines in memory and runs several filters over them. While debugging memory use I couldn't see where copies come from. Which of Loup's parameter forms are zero-cost here, and which innocent-looking lines actually copy the list?
+@@@EXPLANATION
+Passing the list to a function with no verb or with `borrow` costs nothing: the callee borrows the caller's storage read-only (§3-2.4.1, §3-2.4.9). What copies is binding: `var mine = lines;`, `let tail = lines[a:b]`, `lines.clone()`, and returning a field from a getter all produce new lists (§1-10.3, §1-5.3). For debugging memory, look for those forms rather than for function calls. The program runs three filters over a generated log with zero copies, then shows one slice that does allocate.
+@@@CODE
+@mode(host.scripted)
+
+func countLevel(borrow lines: list[string], level: string): int {
+    var n = 0;
+    for (l in lines) {
+        if (l.startsWith(level)) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+func firstMatching(lines: list[string], needle: string): Option[int] {
+    for (i in 0..lines.length()) {
+        if (lines[i].contains(needle)) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+var lines: list[string] = [];
+for (i in 0..50000) {
+    let level = if (i % 97 == 0) { "ERROR" } else if (i % 13 == 0) { "WARN" } else { "INFO" };
+    lines.push(i"{$ level $} req={$ i $}");
+}
+
+println(i"errors: {$ countLevel(borrow lines, "ERROR") $}");
+println(i"warnings: {$ countLevel(lines, "WARN") $}");
+match firstMatching(lines, "req=4242") {
+    Some(at) => println(i"first req=4242 at index {$ at $}"),
+    None => println("req=4242 not found"),
+}
+
+# This one allocates: a slice is a new list.
+let lastFive = lines[lines.length() - 5:];
+println(lastFive);
+@@@END
+@@@ROW 9a3660f8-9676-592e-91ec-cf9b1e1a9aeb
+@@@LOUP_TOPIC noescape callbacks mutating caller state without heap closures
+@@@CHECK run
+@@@INSTRUCTION
+Designing a spreadsheet recalculation engine for a device with very little heap. I want a `forEachDirty(sheet, visit)` that calls back per dirty cell, and the callback needs to update a running total in the caller. How does a `noescape fn` parameter keep that zero-cost, and how does the callback mutate caller state legally?
+@@@EXPLANATION
+A `noescape fn` parameter promises the callee only calls the function during the call, never stores or returns it (`E_NOESCAPE_ESCAPE`), so the compiler need not heap-allocate or retain the closure (§3-2.4.1). The closure is still an ordinary lambda that captures the caller's variables by reference, so assigning to an enclosing `var` works; a module-level variable needs a `global` declaration at the top of the closure body, a function local `nonlocal` (§1-7.3). The sheet itself is passed `reads`. The program sums dirty cells and counts them.
+@@@CODE
+@mode(host.scripted)
+
+struct Cell {
+    ref: string;
+    value: int;
+    dirty: bool;
+}
+
+func forEachDirty(sheet: list[Cell], visit: noescape fn(Cell): void): void {
+    for (c in sheet) {
+        if (c.dirty) {
+            visit(c);
+        }
+    }
+}
+
+let sheet = [
+    Cell(ref = "A1", value = 10, dirty = true),
+    Cell(ref = "A2", value = 5, dirty = false),
+    Cell(ref = "B1", value = 7, dirty = true),
+    Cell(ref = "B2", value = 1, dirty = true),
+];
+
+var total = 0;
+var refs: list[string] = [];
+forEachDirty(sheet, func(c: Cell): void {
+    global total;
+    total = total + c.value;
+    refs.push(c.ref);
+});
+println(i"recalculated {$ refs $}, dirty total {$ total $}");
+@@@END
+@@@ROW abe40724-eff0-5635-944a-0d59b4972458
+@@@LOUP_TOPIC read-only input and edits output buffer for a binary encoder library
+@@@CHECK run
+@@@INSTRUCTION
+My library encodes integers as protobuf-style varints. How do Loup's mutable/immutable parameter rules help me make the encoder robust for library users: the values they pass must never be touched, and the output buffer they supply should be appended to in place?
+@@@EXPLANATION
+The value list is a plain `reads` parameter: the compiler rejects any attempt to change it (`E_READS_MUTATION`), so users can pass their data without defensive copies (§3-2.4.9). The output buffer is declared `edits`, which tells users in the signature that it will change and requires them to write `edits: buf`, while the encoder appends straight into their list without allocating a temporary. Negative input is rejected with an error instead of producing garbage. The program encodes three numbers and decodes them back for a round-trip check.
+@@@CODE
+@mode(host.scripted)
+
+pub func encodeVarints(values: list[int], edits out: list[int]): int {
+    let before = out.length();
+    for (v in values) {
+        if (v < 0) {
+            throw ValueError(i"varint encoder takes non-negative values, got {$ v $}");
+        }
+        var rest = v;
+        while (rest >= 128) {
+            out.push((rest & 127) | 128);
+            rest = rest >> 7;
+        }
+        out.push(rest);
+    }
+    return out.length() - before;
+}
+
+pub func decodeVarints(bytes: list[int]): list[int] {
+    var out: list[int] = [];
+    var current = 0;
+    var shift = 0;
+    for (b in bytes) {
+        current = current | ((b & 127) << shift);
+        if (b < 128) {
+            out.push(current);
+            current = 0;
+            shift = 0;
+        } else {
+            shift = shift + 7;
+        }
+    }
+    return out;
+}
+
+let values = [1, 300, 70000];
+var buf: list[int] = [];
+let written = encodeVarints(values, edits: buf);
+println(i"wrote {$ written $} bytes: {$ buf $}");
+println(i"round trip: {$ decodeVarints(buf) $}, input {$ values $}");
+@@@END
+@@@ROW b18ce63c-32e1-58a2-b27c-5c0bd54a411f
+@@@LOUP_TOPIC E_WRITE_THROUGH_TEMPORARY catching writes that would be lost
+@@@CHECK run
+@@@INSTRUCTION
+Code review in our RPG: the author wrote `player.bag().push(potion)` and the compiler stopped them with `E_WRITE_THROUGH_TEMPORARY`. Explain how this check serves Loup's goals of performance and correctness, and propose the fix.
+@@@EXPLANATION
+`bag()` returns the bag's list as a value, a copy that belongs to the caller (§1-10.3), so pushing onto it would allocate, modify the copy and throw it away, a silent lost write. Loup reports any write through a temporary at compile time (`E_WRITE_THROUGH_TEMPORARY`, §1-10.3), so the bug never reaches a play-tester, and no run-time check is needed. The fix is to put the mutation where the data lives: a `modifier` method on the player that pushes onto its own field, called inside `safe`. That also avoids the useless copy. The program shows the fixed API.
+@@@CODE
+@mode(host.scripted)
+
+class Player {
+    pub let name: string;
+    var items: list[string] = [];
+
+    new(name: string) {
+        this.name = name;
+    }
+
+    pub func bag(): list[string] {
+        return this.items;
+    }
+
+    pub modifier func pickUp(item: string): void {
+        if (this.items.length() >= 4) {
+            throw ValueError(i"{$ this.name $}'s bag is full");
+        }
+        this.items.push(item);
+    }
+}
+
+let hero = Player("Rowan");
+# hero.bag().push("potion");   -> E_WRITE_THROUGH_TEMPORARY
+safe {
+    hero.pickUp("potion");
+    hero.pickUp("rope");
+}
+println(i"{$ hero.name $} carries {$ hero.bag() $}");
+@@@END
+@@@ROW b4c4ae43-8807-596e-a881-82ca0a57902b
+@@@LOUP_TOPIC immutable struct fields catching accidental writes
+@@@CHECK run
+@@@INSTRUCTION
+During review of a hiking-app GPS module, a reviewer noticed that `Waypoint.lat` and `.lon` were declared `var` and asked for them to be immutable while `visited` stays mutable. What does that change buy us in idiomatic Loup, and how should "moving" a waypoint be written afterwards?
+@@@EXPLANATION
+A struct field without `var` cannot be assigned after construction on any path, including inside `edits` functions; the compiler reports "cannot assign to immutable field" (§1-10.2). That turns a whole class of slips, such as mistakenly overwriting a coordinate while marking a waypoint visited, into compile errors. Fields that legitimately change, like `visited`, stay `var`. A real move is expressed by creating a new waypoint with the `with` copy expression (§1-10.7), which makes the intent obvious in review. The program marks waypoints visited in place and relocates one with `with`.
+@@@CODE
+@mode(host.scripted)
+
+struct Waypoint {
+    name: string;
+    lat: float;
+    lon: float;
+    var visited: bool;
+}
+
+func markVisited(edits route: list[Waypoint], name: string): void {
+    for (i in 0..route.length()) {
+        if (route[i].name == name) {
+            route[i].visited = true;
+            # route[i].lat = 0.0;   -> cannot assign to immutable field 'lat'
+        }
+    }
+}
+
+var route = [
+    Waypoint(name = "trailhead", lat = 46.5197, lon = 7.9601, visited = false),
+    Waypoint(name = "hut", lat = 46.5402, lon = 7.9805, visited = false),
+];
+markVisited(edits: route, "trailhead");
+route[1] = route[1] with (lat = 46.5411, lon = 7.9812);
+for (w in route) {
+    println(i"{$ w.name $} ({$ w.lat $}, {$ w.lon $}) visited={$ w.visited $}");
+}
+@@@END
+@@@ROW c5e70948-178c-53bd-b8c6-0d9275ac3e7d
+@@@LOUP_TOPIC modifier and plain methods as a concise API design signal
+@@@CHECK run
+@@@INSTRUCTION
+In two or three sentences plus code: how does the `modifier` keyword help a small Loup library (a `SemVer` class with bump methods and comparisons) stay concise yet clear about mutation?
+@@@EXPLANATION
+Loup requires `modifier` on every method that writes the object's `var` fields (`E_MODIFIER_REQUIRED`), so the class signature alone tells users which calls mutate, with no need for naming conventions or extra docs (§3-2.4.11). Callers mutate inside `safe { }`, read freely elsewhere. The result is a short class whose bump methods and queries are unambiguous.
+@@@CODE
+@mode(host.scripted)
+
+class SemVer {
+    var major: int;
+    var minor: int;
+    var patch: int;
+
+    new(major: int, minor: int, patch: int) {
+        this.major = major;
+        this.minor = minor;
+        this.patch = patch;
+    }
+
+    pub modifier func bumpMinor(): void {
+        this.minor = this.minor + 1;
+        this.patch = 0;
+    }
+
+    pub modifier func bumpPatch(): void {
+        this.patch = this.patch + 1;
+    }
+
+    pub func text(): string {
+        return i"{$ this.major $}.{$ this.minor $}.{$ this.patch $}";
+    }
+
+    pub func isBreakingFrom(other: SemVer): bool {
+        return this.major != other.major;
+    }
+}
+
+let v = SemVer(2, 3, 9);
+let released = SemVer(2, 3, 9);
+safe {
+    v.bumpPatch();
+    v.bumpMinor();
+}
+println(i"{$ released.text() $} -> {$ v.text() $}, breaking: {$ v.isBreakingFrom(released) $}");
+@@@END
+@@@ROW c73c9035-ce3e-5b55-866f-8d70fc85bf7c
+@@@LOUP_TOPIC immutable limits and edits-only state in a battery manager
+@@@LIB_NAME bms
+@@@CHECK run
+@@@INSTRUCTION
+A battery-management system balances four Li-ion cells. Safety limits (max cell voltage, max balancing current) are fixed at boot; cell voltages and bleed flags change continuously. How do Loup's immutable fields and mutable borrows help keep this safe?
+@@@EXPLANATION
+Declaring the limits as `let` fields set in the constructor makes them immutable after construction; any later assignment is a compile-time error, so no code path can loosen a safety limit. The per-cycle state, cell voltages and bleed flags, lives in fixed buffers that change only through the `balance` modifier, and the outside world reaches it only through `cycle(edits: pack)`, so every place that can change the pack is marked (§3-2.4.9, §3-2.4.11). The over-voltage check takes the pack with the default `reads` verb and cannot change it. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness loads four cell voltages, checks them and runs two balancing cycles.
+@@@LIB
+@mode(portable)
+
+pub const CELLS: int = 4;
+
+pub unique class Pack {
+    pub let maxCellMv: int;
+    pub let bleedMv: int;
+    var cells: buffer[int, 4];
+    var bleeding: buffer[bool, 4];
+
+    new(maxCellMv: int, bleedMv: int) {
+        this.maxCellMv = maxCellMv;
+        this.bleedMv = bleedMv;
+    }
+
+    pub modifier func setCell(i: int, mv: int): void {
+        this.cells[i] = mv;
+    }
+
+    pub func cell(i: int): int {
+        return this.cells[i];
+    }
+
+    pub func isBleeding(i: int): bool {
+        return this.bleeding[i];
+    }
+
+    ## The one place where per-cycle state changes.
+    pub modifier func balance(): void {
+        var lowest = this.cells[0];
+        for (i in 0..CELLS) {
+            if (this.cells[i] < lowest) {
+                lowest = this.cells[i];
+            }
+        }
+        for (i in 0..CELLS) {
+            this.bleeding[i] = this.cells[i] - lowest > 20;
+            if (this.bleeding[i]) {
+                this.cells[i] = this.cells[i] - this.bleedMv;
+            }
+        }
+    }
+}
+
+## Read-only check: bit i set when cell i is over the limit.
+pub func overVoltage(p: Pack): int {
+    var mask = 0;
+    for (i in 0..CELLS) {
+        if (p.cell(i) > p.maxCellMv) {
+            mask = mask + (1 << i);
+        }
+    }
+    return mask;
+}
+
+pub func cycle(edits p: Pack): void {
+    p.balance();
+}
+@@@CODE
+@mode(host.scripted)
+
+from bms import (Pack, CELLS, overVoltage, cycle);
+
+unique let pack = Pack(4200, 15);
+let start = [4180, 4215, 4150, 4190];
+for (i in 0..CELLS) {
+    pack.setCell(i, start[i]);
+}
+println(i"over-voltage mask: {$ overVoltage(pack) $}");
+for (c in 1..3) {
+    cycle(edits: pack);
+    var cells: list[int] = [];
+    var bleed: list[bool] = [];
+    for (i in 0..CELLS) {
+        cells.push(pack.cell(i));
+        bleed.push(pack.isBleeding(i));
+    }
+    println(i"cycle {$ c $}: {$ cells $} bleeding {$ bleed $}");
+}
+@@@END
+@@@ROW d3f01dad-9a0f-5824-924b-408fe7ecfa27
+@@@LOUP_TOPIC edits on a batch of struct values to avoid per-element copies
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-starved native renderer I transform a batch of vertices every frame. Explain how passing the vertex list with `edits` instead of returning a transformed list supports Loup's low-level performance goal, and show a translate-then-scale pass.
+@@@EXPLANATION
+A `list[Vertex]` is a value; a function returning a transformed list allocates a new list and new struct elements for every frame (§1-10.3). With `edits`, the function receives a mutable borrow of the caller's list and writes each element's fields where they lie, so the steady-state frame loop allocates nothing (§3-2.4.9). Element field writes such as `vs[i].x = …` through an `edits` path land in the caller's storage. The program runs two passes over four vertices.
+@@@CODE
+@mode(host.native)
+
+struct Vertex {
+    var x: int;
+    var y: int;
+}
+
+func translate(edits vs: list[Vertex], dx: int, dy: int): void {
+    for (i in 0..vs.length()) {
+        vs[i].x = vs[i].x + dx;
+        vs[i].y = vs[i].y + dy;
+    }
+}
+
+func scale(edits vs: list[Vertex], factor: int): void {
+    for (i in 0..vs.length()) {
+        vs[i].x = vs[i].x * factor;
+        vs[i].y = vs[i].y * factor;
+    }
+}
+
+func show(vs: list[Vertex]): string {
+    var parts: list[string] = [];
+    for (v in vs) {
+        parts.push(i"({$ v.x $},{$ v.y $})");
+    }
+    return parts.join(" ");
+}
+
+func main(): void {
+    var quad = [Vertex(x = 0, y = 0), Vertex(x = 2, y = 0), Vertex(x = 2, y = 1), Vertex(x = 0, y = 1)];
+    translate(edits: quad, 1, 1);
+    scale(edits: quad, 3);
+    println(show(quad));
+}
+@@@END
+@@@ROW e6204745-8182-5571-bea5-ee69ff11c4ad
+@@@LOUP_TOPIC borrowed telemetry state serialized into an edits byte buffer
+@@@LIB_NAME beacon
+@@@CHECK run
+@@@INSTRUCTION
+A CubeSat beacon serializes housekeeping telemetry into a fixed downlink frame every 30 seconds. In what way do Loup's read-only borrows and mutable `edits` parameters keep that serializer maintainable as fields get added over the mission?
+@@@EXPLANATION
+The serializer takes the telemetry state as `borrow`, so it can only read it, never "correct" a value while encoding (§3-2.4.1), and it takes the frame `edits`, so it is obviously the code that fills the frame (§3-2.4.9). Adding a field over the mission means adding a field to `Housekeeping` and one line to `serialize`; the signatures, and so every caller, stay the same. The frame is a `unique class` with a fixed buffer, the right shape for a downlink slot. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness serializes one housekeeping record.
+@@@LIB
+@mode(portable)
+
+pub enum Mode {
+    Nominal,
+    Safe
+}
+
+pub struct Housekeeping {
+    pub batteryMv: int;
+    pub tempDeciC: int;
+    pub resets: int;
+    pub mode: Mode;
+}
+
+pub unique class Frame {
+    pub var size: int = 0;
+    var bytes: buffer[int, 16];
+
+    pub modifier func clear(): void {
+        this.size = 0;
+    }
+
+    pub modifier func push(b: int): void {
+        this.bytes[this.size] = b;
+        this.size = this.size + 1;
+    }
+
+    pub func at(i: int): int {
+        return this.bytes[i];
+    }
+}
+
+func pushU16(edits frame: Frame, v: int): void {
+    frame.push((v >> 8) & 255);
+    frame.push(v & 255);
+}
+
+## Reads the telemetry through a borrow; fills the frame through `edits`.
+pub func serialize(borrow hk: Housekeeping, edits frame: Frame): void {
+    frame.clear();
+    frame.push(0xA5);
+    pushU16(edits: frame, hk.batteryMv);
+    pushU16(edits: frame, hk.tempDeciC + 1000);
+    frame.push(hk.resets & 255);
+    frame.push(if (hk.mode == Mode.Safe) {
+        1
+    } else {
+        0
+    });
+}
+@@@CODE
+@mode(host.scripted)
+
+from beacon import (Mode, Housekeeping, Frame, serialize);
+
+let hk = Housekeeping(batteryMv = 7412, tempDeciC = -85, resets = 3, mode = Mode.Nominal);
+unique let frame = Frame();
+serialize(borrow hk, edits: frame);
+var bytes: list[int] = [];
+for (i in 0..frame.size) {
+    bytes.push(frame.at(i));
+}
+println(i"frame ({$ frame.size $} bytes): {$ bytes $}");
+@@@END
+@@@ROW eb15cb86-5d91-524a-876e-5d0d2f001ddc
+@@@LOUP_TOPIC struct snapshots giving consistent serialization
+@@@CHECK run
+@@@INSTRUCTION
+Our multiplayer game autosaves every minute while the simulation keeps mutating the world. What does Loup's value semantics do to make the save consistent (no half-updated state in the file), and how should the save step be written in production?
+@@@EXPLANATION
+The world state is a struct, so `let snapshot = world;` takes an independent copy: subsequent mutations of `world` through `edits` calls cannot reach the snapshot (§1-10.3). The save step then serializes the snapshot with a read-only function at its leisure, and the file always reflects one instant. Classes would not behave this way, because copying a reference shares the object. The program snapshots the world, keeps simulating, and serializes both to show the snapshot is frozen.
+@@@CODE
+@mode(host.scripted)
+
+struct World {
+    var tick: int;
+    var gold: dict[string, int];
+}
+
+func simulate(edits w: World): void {
+    w.tick = w.tick + 1;
+    for (p in w.gold.keys()) {
+        w.gold[p] = w.gold[p] + 5;
+    }
+}
+
+func serialize(w: World): string {
+    var parts: list[string] = [];
+    for (p in ["aria", "bram"]) {
+        parts.push(i"{$ p $}={$ w.gold[p] $}");
+    }
+    return i"tick={$ w.tick $};{$ parts.join(";") $}";
+}
+
+var world = World(tick = 0, gold = {"aria": 100, "bram": 40});
+simulate(edits: world);
+let snapshot = world;
+simulate(edits: world);
+simulate(edits: world);
+println(i"save file: {$ serialize(snapshot) $}");
+println(i"live:      {$ serialize(world) $}");
+@@@END
+@@@ROW effe8fbe-5f89-536d-a7f2-cc9472628622
+@@@LOUP_TOPIC per-thread chunks with no shared mutable state
+@@@CHECK run
+@@@INSTRUCTION
+How can a memory-tight log archiver run run-length encoding on three chunks in parallel threads without any thread ever mutating shared data? I need it to be correct under Loup's threading rules and to keep only one encoded result per chunk alive.
+@@@EXPLANATION
+Each thread captures its own chunk, a Sendable string value, and returns its encoded string through `join()`; it never touches the archive list, which would also be impossible for an ordinary class (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The main thread appends results in chunk order, so output is deterministic and only one encoded copy per chunk exists. Nothing needs locking because nothing mutable is shared. The program compresses three chunks and verifies a round trip.
+@@@CODE
+@mode(host.scripted)
+
+func rle(s: string): string {
+    if (s.length() == 0) {
+        return "";
+    }
+    var out = "";
+    var run = 1;
+    for (i in 1..s.length() + 1) {
+        if (i < s.length() and s[i] == s[i - 1]) {
+            run = run + 1;
+        } else {
+            out = out + i"{$ run $}{$ s[i - 1] $}";
+            run = 1;
+        }
+    }
+    return out;
+}
+
+let chunks = ["aaaabbbcc", "zzzzzzzzzz", "abcabc"];
+var handles: list[ThreadHandle[string]] = [];
+for (c in chunks) {
+    handles.push(Thread.spawnWith(func() => rle(c)));
+}
+var archive: list[string] = [];
+for (h in handles) {
+    archive.push(h.join());
+}
+println(archive);
+@@@END
+@@@ROW f13d2878-ea5c-5e65-b65e-6f50c488feef
+@@@LOUP_TOPIC read-only validator signatures for a policy library
+@@@CHECK run
+@@@INSTRUCTION
+Short one: why should every check in my password-policy library take the candidate password and policy with no verb, and how does that support Loup's goals? Include a compact implementation.
+@@@EXPLANATION
+A parameter without a verb is a read-only `reads` borrow, so a validator cannot alter the candidate or the policy (`E_READS_MUTATION`, §3-2.4.9) and callers never need copies. Validators return their findings as values, which keeps them composable and testable. That is Loup's general stance: mutation is opt-in and visible, so the common case is both safe and cheap.
+@@@CODE
+@mode(host.scripted)
+
+struct Policy {
+    minLength: int;
+    needDigit: bool;
+    banned: list[string];
+}
+
+func violations(pw: string, p: Policy): list[string] {
+    var out: list[string] = [];
+    if (pw.length() < p.minLength) {
+        out.push(i"shorter than {$ p.minLength $}");
+    }
+    if (p.needDigit) {
+        var hasDigit = false;
+        for (ch in pw.chars()) {
+            if ("0123456789".contains(ch)) {
+                hasDigit = true;
+            }
+        }
+        if (not hasDigit) {
+            out.push("no digit");
+        }
+    }
+    if (p.banned.contains(pw.toLowerCase())) {
+        out.push("on the banned list");
+    }
+    return out;
+}
+
+let policy = Policy(minLength = 10, needDigit = true, banned = ["password123", "letmein2024"]);
+for (pw in ["hunter2", "Password123", "correct-horse-7"]) {
+    println(i"{$ pw $}: {$ violations(pw, policy) $}");
+}
+@@@END
+@@@ROW fc93cedf-da29-53e6-b57a-64021c46ec28
+@@@LOUP_TOPIC class aggregates mutated through safe handlers in a web service
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing a high-level shopping-cart service: carts live in memory as objects, HTTP handlers add and remove items, and a pricing function computes totals. How do Loup's mutability rules shape that implementation and help it reach its quality goals without me adding locks or copies?
+@@@EXPLANATION
+Each cart is a class instance, so the handler and the store refer to the same object and no copy is made per request. Item changes live in `modifier` methods, and handlers that call them are `safe func`s taking the cart `edits` (§3-2.4.11–12), so every mutating path is declared. Pricing takes the cart with no verb and is read-only. For single-threaded request handling that is all the protection needed; the checks are compile-time, so there are no locks on the hot path. The program runs add, add, remove and prices the cart.
+@@@CODE
+@mode(host.scripted)
+
+class Cart {
+    pub let id: string;
+    var lines: dict[string, int] = {};
+
+    new(id: string) {
+        this.id = id;
+    }
+
+    pub modifier func add(sku: string, qty: int): void {
+        this.lines[sku] = (this.lines.get(sku) ?? 0) + qty;
+    }
+
+    pub modifier func removeSku(sku: string): void {
+        this.lines.remove(sku);
+    }
+
+    pub func quantities(): dict[string, int] {
+        return this.lines;
+    }
+}
+
+safe func postItem(edits c: Cart, sku: string, qty: int): string {
+    c.add(sku, qty);
+    return i"201 {$ sku $} x{$ qty $}";
+}
+
+safe func deleteItem(edits c: Cart, sku: string): string {
+    c.removeSku(sku);
+    return i"204 {$ sku $}";
+}
+
+func price(c: Cart, catalog: dict[string, int]): int {
+    var total = 0;
+    let q = c.quantities();
+    for (sku in q.keys()) {
+        total = total + q[sku] * (catalog.get(sku) ?? 0);
+    }
+    return total;
+}
+
+let catalog = {"tea": 450, "mug": 1200, "honey": 800};
+var cart = Cart("c-77");
+safe {
+    println(postItem(edits: cart, "tea", 2));
+    println(postItem(edits: cart, "mug", 1));
+    println(deleteItem(edits: cart, "tea"));
+}
+println(i"total: {$ price(cart, catalog) $} cents");
+@@@END
+@@@ROW ff25d1d6-d81d-5c23-ae0f-221c89ad7647
+@@@LOUP_TOPIC borrowed validation of a firmware image object in host.native
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Before flashing, a production OTA updater validates a `FirmwareImage` object (header magic, size, CRC-like sum). Describe the low-level gains from passing the image as `borrow` to each validation step in a `host.native` build, and confirm that validation can't mutate the image.
+@@@EXPLANATION
+Each validation step receives the image's reference without retain or release, because `borrow` declares that the caller keeps the object alive for the call (§3-2.4.1); with three or four checks per image, that is several atomic operations saved per update and no extra allocation. A `borrow` parameter is read-only: calling a `modifier` method or writing a field through it is rejected (`E_READS_MUTATION`). Only after all checks pass does the updater call the image's `modifier` to mark it approved. The program validates a good and a truncated image.
+@@@CODE
+@mode(host.native)
+
+class FirmwareImage {
+    pub let name: string;
+    pub let bytes: list[int];
+    pub let declaredSize: int;
+    var approved: bool = false;
+
+    new(name: string, bytes: list[int], declaredSize: int) {
+        this.name = name;
+        this.bytes = bytes;
+        this.declaredSize = declaredSize;
+    }
+
+    pub modifier func approve(): void {
+        this.approved = true;
+    }
+
+    pub func isApproved(): bool {
+        return this.approved;
+    }
+}
+
+func hasMagic(borrow img: FirmwareImage): bool {
+    return img.bytes.length() >= 2 and img.bytes[0] == 0x4C and img.bytes[1] == 0x50;
+}
+
+func sizeMatches(borrow img: FirmwareImage): bool {
+    return img.bytes.length() == img.declaredSize;
+}
+
+func sumOk(borrow img: FirmwareImage): bool {
+    var s = 0;
+    for (i in 0..img.bytes.length() - 1) {
+        s = (s + img.bytes[i]) & 255;
+    }
+    return s == img.bytes[img.bytes.length() - 1];
+}
+
+func main(): void {
+    let good = FirmwareImage("v2.4.1", [0x4C, 0x50, 1, 2, 3, 162], 6);
+    let truncated = FirmwareImage("v2.4.2", [0x4C, 0x50, 1, 2], 6);
+    for (img in [good, truncated]) {
+        let ok = hasMagic(borrow img) and sizeMatches(borrow img) and sumOk(borrow img);
+        if (ok) {
+            safe {
+                img.approve();
+            }
+        }
+        println(i"{$ img.name $}: approved={$ img.isApproved() $}");
+    }
+}
+@@@END
+@@@ROW 0a4e5095-8d16-5fec-b6f0-1d63939302e0
+@@@LOUP_TOPIC borrowing a config struct for validation in portable firmware code
+@@@LIB_NAME motorcfg
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate a motor-driver configuration struct on a microcontroller without copying it and without any chance that the validator tweaks it? The struct has pole pairs, max RPM and a PWM frequency.
+@@@EXPLANATION
+Pass the struct as `borrow`: the validator uses the caller's value in place, with no copy, and any write is rejected by the compiler (`E_READS_MUTATION`, §3-2.4.1). Return the problems as a bit mask rather than mutating anything; the calling code decides what to do, here refusing to arm. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness validates a good and a bad configuration and names the problems.
+@@@LIB
+@mode(portable)
+
+pub struct DriverConfig {
+    pub polePairs: int;
+    pub maxRpm: int;
+    pub pwmHz: int;
+}
+
+## Bit flags: 1 pole pairs, 2 max rpm, 4 PWM frequency.
+pub func problems(borrow c: DriverConfig): int {
+    var mask = 0;
+    if (c.polePairs < 1 or c.polePairs > 24) {
+        mask = mask + 1;
+    }
+    if (c.maxRpm > 30000) {
+        mask = mask + 2;
+    }
+    if (c.pwmHz < 8000 or c.pwmHz > 64000) {
+        mask = mask + 4;
+    }
+    return mask;
+}
+@@@CODE
+@mode(host.scripted)
+
+from motorcfg import (DriverConfig, problems);
+
+let names = ["pole pairs out of 1..24", "max rpm above 30000", "pwm out of 8k..64k"];
+let ok = DriverConfig(polePairs = 7, maxRpm = 12000, pwmHz = 20000);
+let bad = DriverConfig(polePairs = 0, maxRpm = 45000, pwmHz = 20000);
+for (c in [ok, bad]) {
+    let mask = problems(borrow c);
+    if (mask == 0) {
+        println("armed");
+    } else {
+        var found: list[string] = [];
+        for (bit in 0..3) {
+            if ((mask & (1 << bit)) != 0) {
+                found.push(names[bit]);
+            }
+        }
+        println(i"refused: {$ found $}");
+    }
+}
+@@@END
+@@@ROW 2116e13c-b499-5410-9070-8270b8d7a2c2
+@@@LOUP_TOPIC borrowed read paths and a single edits counter on a hot path
+@@@CHECK run
+@@@INSTRUCTION
+How do I make an ad-bidding function both fast and robust in Loup? It reads a large campaign list for every bid request and updates only a small spend tracker; I don't want the campaign list copied or modified by accident.
+@@@EXPLANATION
+Read the campaign list through a `borrow` parameter: no copy, no mutation allowed (§3-2.4.1). Put the small piece of mutable state, the spend tracker, in its own struct passed `edits`, so the one write per request is explicit and goes straight to the caller's tracker (§3-2.4.9). Splitting large read-only data from small mutable state is the general optimization: the expensive thing is shared freely, the cheap thing is the only thing that changes. The program runs four bid requests against a budget.
+@@@CODE
+@mode(host.scripted)
+
+struct Campaign {
+    id: string;
+    keyword: string;
+    bidCents: int;
+}
+
+struct Spend {
+    var cents: int;
+    budget: int;
+    var wins: int;
+}
+
+func bestBid(borrow campaigns: list[Campaign], keyword: string): Option[Campaign] {
+    var best: Option[Campaign] = None;
+    for (c in campaigns) {
+        if (c.keyword == keyword) {
+            match best {
+                Some(b) => {
+                    if (c.bidCents > b.bidCents) {
+                        best = Some(c);
+                    }
+                },
+                None => {
+                    best = Some(c);
+                },
+            }
+        }
+    }
+    return best;
+}
+
+func bid(borrow campaigns: list[Campaign], edits spend: Spend, keyword: string): string {
+    match bestBid(campaigns, keyword) {
+        Some(c) => {
+            if (spend.cents + c.bidCents > spend.budget) {
+                return "no bid: budget exhausted";
+            }
+            spend.cents = spend.cents + c.bidCents;
+            spend.wins = spend.wins + 1;
+            return i"bid {$ c.bidCents $} for {$ c.id $}";
+        },
+        None => {
+            return "no bid: no campaign";
+        },
+    }
+}
+
+let campaigns = [
+    Campaign(id = "c1", keyword = "running shoes", bidCents = 120),
+    Campaign(id = "c2", keyword = "running shoes", bidCents = 180),
+    Campaign(id = "c3", keyword = "tents", bidCents = 90),
+];
+var spend = Spend(cents = 0, budget = 300, wins = 0);
+for (kw in ["running shoes", "tents", "running shoes", "kayaks"]) {
+    println(bid(borrow campaigns, edits: spend, kw));
+}
+println(i"spent {$ spend.cents $} on {$ spend.wins $} wins");
+@@@END
+@@@ROW 30d91df5-b0e1-5aba-a7a0-585d52740062
+@@@LOUP_TOPIC an edits bitmap allocator with read-only queries
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a block bitmap allocator (64 blocks tracked in two 32-bit words) in Loup so that allocation and freeing mutate the bitmap in place while the free-space query is guaranteed read-only?
+@@@EXPLANATION
+Hold the bitmap in a list of ints and give the mutating operations an `edits` parameter; bit operations (`&`, `|`, `^`, `<<`) update a word in place in the caller's list, and callers must write `edits:` (§3-2.4.9). The free-count query takes the bitmap with no verb, so the compiler guarantees it cannot flip a bit (`E_READS_MUTATION`). Freeing an already free block throws, which keeps double frees from going unnoticed. The program allocates three blocks, frees one, and reports free space after each step.
+@@@CODE
+@mode(host.scripted)
+
+func allocBlock(edits words: list[int]): int {
+    for (w in 0..words.length()) {
+        for (bit in 0..32) {
+            if ((words[w] & (1 << bit)) == 0) {
+                words[w] = words[w] | (1 << bit);
+                return w * 32 + bit;
+            }
+        }
+    }
+    throw RuntimeError("disk full");
+}
+
+func freeBlock(edits words: list[int], block: int): void {
+    let w = block // 32;
+    let mask = 1 << (block % 32);
+    if ((words[w] & mask) == 0) {
+        throw RuntimeError(i"block {$ block $} is already free");
+    }
+    words[w] = words[w] ^ mask;
+}
+
+func freeCount(words: list[int]): int {
+    var n = 0;
+    for (w in words) {
+        for (bit in 0..32) {
+            if ((w & (1 << bit)) == 0) {
+                n = n + 1;
+            }
+        }
+    }
+    return n;
+}
+
+var bitmap = [0, 0];
+let a = allocBlock(edits: bitmap);
+let b = allocBlock(edits: bitmap);
+let c = allocBlock(edits: bitmap);
+println(i"allocated {$ a $},{$ b $},{$ c $}; free {$ freeCount(bitmap) $}");
+freeBlock(edits: bitmap, b);
+println(i"freed {$ b $}; free {$ freeCount(bitmap) $}; next alloc {$ allocBlock(edits: bitmap) $}");
+try {
+    freeBlock(edits: bitmap, 40);
+} catch (RuntimeError as e) {
+    println(i"error: {$ e.message $}");
+}
+@@@END
+@@@ROW 62213ed4-f6b6-5a4c-ac1b-5a5e674d541b
+@@@LOUP_TOPIC serializing immutable settings with a pure function
+@@@LIB_NAME thermostat
+@@@CHECK run
+@@@INSTRUCTION
+How do you write a maintainable serializer for a smart thermostat's settings (schedule name, setpoints, hold flag) so that saving settings can never change them, and loading produces a fresh immutable value?
+@@@EXPLANATION
+Declare the settings struct with immutable fields, so a value can only be created, never edited in place (§1-10.2). The serializer takes it with no verb and writes into a separate record it receives `edits`, so it cannot alter the settings (§3-2.4.9). The loader reads the record and constructs a new value, and a changed configuration, such as vacation mode, is a new value too. Struct equality is structural, so a round trip can be checked with `==`. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness saves, restores and compares the settings, then stores a vacation profile.
+@@@LIB
+@mode(portable)
+
+pub enum Schedule {
+    Weekday,
+    Weekend,
+    Vacation
+}
+
+## Immutable fields: a value can only be created, never edited in place.
+pub struct Settings {
+    pub schedule: Schedule;
+    pub heatC: int;
+    pub coolC: int;
+    pub hold: bool;
+}
+
+pub unique class Record {
+    var words: buffer[int, 4];
+
+    pub func at(i: int): int {
+        return this.words[i];
+    }
+
+    pub modifier func set(i: int, v: int): void {
+        this.words[i] = v;
+    }
+}
+
+## Saving reads the settings; it cannot change them.
+pub func save(s: Settings, edits out: Record): void {
+    out.set(0, match s.schedule {
+        Schedule.Weekday => 0,
+        Schedule.Weekend => 1,
+        Schedule.Vacation => 2,
+    });
+    out.set(1, s.heatC);
+    out.set(2, s.coolC);
+    out.set(3, if (s.hold) {
+        1
+    } else {
+        0
+    });
+}
+
+## Loading builds a fresh value.
+pub func load(r: Record): Settings {
+    let sched = if (r.at(0) == 1) {
+        Schedule.Weekend
+    } else if (r.at(0) == 2) {
+        Schedule.Vacation
+    } else {
+        Schedule.Weekday
+    };
+    return Settings(schedule = sched, heatC = r.at(1), coolC = r.at(2), hold = r.at(3) == 1);
+}
+@@@CODE
+@mode(host.scripted)
+
+from thermostat import (Schedule, Settings, Record, save, load);
+
+let current = Settings(schedule = Schedule.Weekday, heatC = 20, coolC = 25, hold = false);
+unique let flash = Record();
+save(current, edits: flash);
+println(i"stored words: {$ flash.at(0) $} {$ flash.at(1) $} {$ flash.at(2) $} {$ flash.at(3) $}");
+let restored = load(flash);
+println(i"round trip equal: {$ restored == current $}");
+let vacation = Settings(schedule = Schedule.Vacation, heatC = 15, coolC = restored.coolC, hold = true);
+save(vacation, edits: flash);
+println(i"vacation stored: heat {$ flash.at(1) $}, hold {$ flash.at(3) $}");
+@@@END
+@@@ROW 640896d9-ffb9-5727-a580-bad321350850
+@@@LOUP_TOPIC in-place updates through element paths of an edits parameter
+@@@CHECK run
+@@@INSTRUCTION
+How do you update one student's score deep inside a gradebook (`dict[string, list[int]]` keyed by course) without copying the whole structure? Memory is tight on the school's old server, and the gradebook has thousands of entries.
+@@@EXPLANATION
+Pass the gradebook `edits` and write through the element path, `book[course][index] = score` or `book[course].push(score)`: a write through value-type steps that starts at a variable lands in that variable's storage, so only the one element changes (§1-10.3). Avoid `var list = book[course]; list[i] = …`, which copies the course list and loses the write unless you assign it back, and avoid `book.get(course).unwrap().push(…)`, which is rejected as a write through a temporary. The program records two scores and corrects one.
+@@@CODE
+@mode(host.scripted)
+
+func record(edits book: dict[string, list[int]], course: string, score: int): void {
+    if (not book.contains(course)) {
+        book[course] = [];
+    }
+    book[course].push(score);
+}
+
+func correct(edits book: dict[string, list[int]], course: string, index: int, score: int): void {
+    book[course][index] = score;
+}
+
+func average(book: dict[string, list[int]], course: string): int {
+    var sum = 0;
+    for (s in book[course]) {
+        sum = sum + s;
+    }
+    return sum / book[course].length();
+}
+
+var book: dict[string, list[int]] = {"algebra": [72, 88], "biology": [91]};
+record(edits: book, "algebra", 64);
+record(edits: book, "chemistry", 79);
+correct(edits: book, "algebra", 2, 84);
+println(book);
+println(i"algebra average {$ average(book, "algebra") $}");
+@@@END
+@@@ROW 7f6602fa-dc91-5409-a5f7-1537e98ea040
+@@@LOUP_TOPIC noescape visitors for zero-allocation header parsing
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement an HTTP header scanner for a busy server that calls back for every header, where the callback updates a few local counters, without allocating a closure object per request?
+@@@EXPLANATION
+Declare the callback parameter as `noescape fn(string, string): void`. The scanner promises only to call it during the scan, so the compiler can avoid heap-allocating or retaining the closure (§3-2.4.1); storing it would be `E_NOESCAPE_ESCAPE`. The caller's lambda mutates its counters through ordinary captures (with `global` for module variables). The raw header block is passed with no verb, so the scanner cannot change it. The program scans one request's headers.
+@@@CODE
+@mode(host.scripted)
+
+func scanHeaders(raw: string, onHeader: noescape fn(string, string): void): int {
+    var n = 0;
+    for (line in raw.split("\n")) {
+        let colon = line.indexOf(":");
+        if (colon > 0) {
+            onHeader(line.substring(0, colon).toLowerCase(), line.substring(colon + 1, line.length()).trim());
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+let raw = "Host: api.example\nCookie: a=1\nCookie: b=2\nUser-Agent: curl/8.4\nContent-Length: 42";
+var cookies = 0;
+var bodyBytes = 0;
+let count = scanHeaders(raw, func(name: string, value: string): void {
+    global cookies;
+    global bodyBytes;
+    if (name == "cookie") {
+        cookies = cookies + 1;
+    } else if (name == "content-length") {
+        bodyBytes = value.toInt();
+    }
+});
+println(i"{$ count $} headers, {$ cookies $} cookies, body {$ bodyBytes $} bytes");
+@@@END
+@@@ROW 84a0dc6a-de09-5fb1-8629-a0945c9d8ea0
+@@@LOUP_TOPIC a read-only input and an edits output in one signature
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle a function that must read one collection and write another, idiomatically, in Loup? My package manager's resolver reads the dependency graph and fills an install-order list, and I want the graph to stay untouchable.
+@@@EXPLANATION
+Give each parameter the verb that matches its role: the graph is a plain `reads` parameter, so the resolver cannot change it (`E_READS_MUTATION`), and the install order is `edits`, so writes land in the caller's list and the call site says `edits: order` (§3-2.4.9). Internal bookkeeping such as the visited set lives in locals. Cycles are reported as errors. The program resolves a small graph with a depth-first topological sort and then shows a cycle being detected.
+@@@CODE
+@mode(host.scripted)
+
+func visit(graph: dict[string, list[string]], pkg: string, edits order: list[string], edits stack: list[string]): void {
+    if (order.contains(pkg)) {
+        return;
+    }
+    if (stack.contains(pkg)) {
+        throw RuntimeError(i"dependency cycle through {$ pkg $}");
+    }
+    stack.push(pkg);
+    for (dep in graph.get(pkg) ?? []) {
+        visit(graph, dep, edits: order, edits: stack);
+    }
+    stack.pop();
+    order.push(pkg);
+}
+
+func resolve(graph: dict[string, list[string]], root: string): list[string] {
+    var order: list[string] = [];
+    var stack: list[string] = [];
+    visit(graph, root, edits: order, edits: stack);
+    return order;
+}
+
+let graph: dict[string, list[string]] = {"app": ["http", "json"], "http": ["tls", "json"], "tls": [], "json": []};
+println(resolve(graph, "app"));
+
+let cyclic: dict[string, list[string]] = {"a": ["b"], "b": ["c"], "c": ["a"]};
+try {
+    resolve(cyclic, "a");
+} catch (RuntimeError as e) {
+    println(e.message);
+}
+@@@END

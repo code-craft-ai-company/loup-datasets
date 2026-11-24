@@ -1,0 +1,1623 @@
+@@@ROW 27d1bc44-27db-5abd-8d84-2a28085caa36
+@@@LOUP_TOPIC registered extractors run in parallel threads
+@@@CHECK run
+@@@INSTRUCTION
+I'd like a worked example of an extensible nightly ETL in production: data-source extractors (CRM, billing, support desk) are registered in a list, each runs on its own thread, and adding a source must not touch the orchestration code.
+@@@EXPLANATION
+Extractors implement one interface, `Extractor`, and also declare `Sendable` so thread closures may capture them (§2-1.8.1). The orchestration iterates the registered list, starts one `Thread.spawnWith` per extractor, and joins the handles in registration order, collecting each extractor's row count or its failure (§2-1.8.3). A new source is a new class and one entry in the registry; the loop never changes. Failures are reported per source, so a broken source does not hide the others' results. The program runs three extractors, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+class ExtractError : Exception {}
+
+interface Extractor {
+    func name(): string;
+    func extract(): int;
+}
+
+class CrmExtractor implements Extractor, Sendable {
+    pub func name(): string {
+        return "crm";
+    }
+
+    pub func extract(): int {
+        return 18420;
+    }
+}
+
+class BillingExtractor implements Extractor, Sendable {
+    pub func name(): string {
+        return "billing";
+    }
+
+    pub func extract(): int {
+        return 96003;
+    }
+}
+
+class SupportExtractor implements Extractor, Sendable {
+    pub func name(): string {
+        return "support";
+    }
+
+    pub func extract(): int {
+        throw ExtractError("support desk API token expired");
+    }
+}
+
+let REGISTRY: list[Extractor] = [CrmExtractor(), BillingExtractor(), SupportExtractor()];
+let handles = REGISTRY.map(func(e: Extractor) => Thread.spawnWith(func(): int {
+    return e.extract();
+}));
+var loaded = 0;
+for (i in 0..REGISTRY.length()) {
+    try {
+        let rows = handles[i].join();
+        loaded = loaded + rows;
+        println(i"{$ REGISTRY[i].name() $}: {$ rows $} rows");
+    } catch (ExtractError as e) {
+        println(i"{$ REGISTRY[i].name() $}: FAILED ({$ e.message $})");
+    }
+}
+
+println(i"loaded {$ loaded $} rows into the warehouse");
+@@@END
+
+@@@ROW 3f2fb0b2-a0ad-5d34-9c5f-d2fdc630b96e
+@@@LOUP_TOPIC validating uploaded images off the event loop
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate a high-level async endpoint for a photo-contest site that validates each submitted image (dimensions, aspect ratio, file size) off the event loop and returns one verdict per image.
+@@@EXPLANATION
+The endpoint is async, so it does not start OS threads itself (§2-1.8.3); each image's validation runs through `spawnBlocking`, which executes the synchronous checker on the blocking pool and gives back a `Task[string]` to await (§2-1.9.3). Each closure captures one `ImageMeta` struct, which is `Sendable` (§2-1.8.1). Starting every validation before awaiting any keeps the handler simple and returns verdicts in submission order. The checker itself is a plain function, easy to test separately. The program validates three submissions.
+@@@CODE
+@mode(host.scripted)
+
+struct ImageMeta {
+    name: string;
+    width: int;
+    height: int;
+    kb: int;
+}
+
+func check(m: ImageMeta): string {
+    if (m.width < 1600 or m.height < 1600) {
+        return i"{$ m.name $}: rejected, needs at least 1600px per side";
+    }
+    if (m.kb > 20000) {
+        return i"{$ m.name $}: rejected, larger than 20 MB";
+    }
+    let ratioPct = m.width * 100 / m.height;
+    if (ratioPct > 200 or ratioPct < 50) {
+        return i"{$ m.name $}: rejected, aspect ratio too extreme";
+    }
+    return i"{$ m.name $}: accepted";
+}
+
+async func validateSubmissions(images: list[ImageMeta]): Task[list[string]] {
+    var tasks: list[Task[string]] = [];
+    for (img in images) {
+        let m = img;
+        tasks.push(spawnBlocking(func(): string { return check(m); }));
+    }
+    var verdicts: list[string] = [];
+    for (t in tasks) {
+        verdicts.push(await t);
+    }
+    return verdicts;
+}
+
+let entries = [
+    ImageMeta(name = "dunes.jpg", width = 4000, height = 2667, kb = 8200),
+    ImageMeta(name = "panorama.jpg", width = 9000, height = 1800, kb = 15000),
+    ImageMeta(name = "tiny.png", width = 800, height = 600, kb = 300),
+];
+for (v in await validateSubmissions(entries)) {
+    println(v);
+}
+@@@END
+
+@@@ROW 40342111-2bc3-548f-9c06-5398e6e5fd6b
+@@@LOUP_TOPIC refactoring a sequential loop into spawnWith without extra machinery
+@@@CHECK run
+@@@INSTRUCTION
+Could you show a production refactor of this sequential loop in our invoice-totals job into threads, with no helper classes or extra abstractions, and show that the results are identical?
+
+```
+var totals: list[int] = [];
+for (inv in invoices) { totals.push(total(inv)); }
+```
+@@@EXPLANATION
+The zero-overhead refactor keeps the same shape and changes one thing: instead of calling `total(inv)` directly, each iteration starts it with `Thread.spawnWith` and keeps the handle; a second loop joins the handles in order and pushes the results (§2-1.8.3). There is no pool, wrapper or shared state, so nothing is added beyond the threads themselves, and because handles are joined in input order, `totals` comes out in the same order as before. Each closure captures one invoice struct, which is `Sendable` (§2-1.8.1). The program computes the totals both ways and compares.
+@@@CODE
+@mode(host.scripted)
+
+struct Invoice {
+    id: string;
+    lines: list[int];
+    vatPct: int;
+}
+
+func total(inv: Invoice): int {
+    var net = 0;
+    for (l in inv.lines) {
+        net = net + l;
+    }
+    return net + net * inv.vatPct / 100;
+}
+
+let invoices = [
+    Invoice(id = "I-1", lines = [1000, 2500], vatPct = 19),
+    Invoice(id = "I-2", lines = [99], vatPct = 7),
+    Invoice(id = "I-3", lines = [450, 450, 450], vatPct = 19),
+];
+
+var before: list[int] = [];
+for (inv in invoices) {
+    before.push(total(inv));
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (inv in invoices) {
+    handles.push(Thread.spawnWith(func(): int { return total(inv); }));
+}
+var after: list[int] = [];
+for (h in handles) {
+    after.push(h.join());
+}
+println(i"sequential: {$ before $}");
+println(i"threaded:   {$ after $}");
+println(i"identical: {$ str(before) == str(after) $}");
+@@@END
+
+@@@ROW 4306cba8-e683-5307-9a6a-9aff29271226
+@@@LOUP_TOPIC pluggable scoring functions run on a pool from async code
+@@@CHECK run
+@@@INSTRUCTION
+Build a small example of an async recommendation endpoint that runs several pluggable scoring functions (popularity, recency, personal affinity) in parallel on a thread pool and combines their scores, where new scorers can be added to a list.
+@@@EXPLANATION
+Scorers are function values of type `fn(Item): int` kept in a list, so adding one is a single entry. From async code, the CPU work goes through a shared `ThreadPool`: for each item the handler submits every scorer with `pool.run` and awaits the returned `Task` for the scorer's result (§2-1.8.4); an async task does not start threads itself (§2-1.8.3). The item is a `Sendable` struct and the scorers capture nothing mutable (§2-1.8.1). Scores are summed and the items ranked. The program ranks three items with three scorers.
+@@@CODE
+@mode(host.scripted)
+
+struct Item {
+    title: string;
+    views: int;
+    ageDays: int;
+    tagOverlap: int;
+}
+
+func popularity(i: Item): int {
+    return i.views / 100;
+}
+
+func recency(i: Item): int {
+    return if (i.ageDays < 7) { 30 } else { 5 };
+}
+
+func affinity(i: Item): int {
+    return i.tagOverlap * 12;
+}
+
+let SCORERS: list[fn(Item): int] = [popularity, recency, affinity];
+
+struct Scored {
+    title: string;
+    score: int;
+}
+
+async func recommend(pool: ThreadPool, items: list[Item]): Task[list[string]] {
+    var scored: list[Scored] = [];
+    for (it in items) {
+        var total = 0;
+        for (s in SCORERS) {
+            let item = it;
+            let v: int = await pool.run(func(): int { return s(item); });
+            total = total + v;
+        }
+        scored.push(Scored(title = it.title, score = total));
+    }
+    scored.sort(func(a: Scored, b: Scored) => b.score - a.score);
+    return scored.map(func(x: Scored) => i"{$ x.score $} {$ x.title $}");
+}
+
+let pool = ThreadPool.new(3);
+let items = [
+    Item(title = "Trail running basics", views = 5400, ageDays = 30, tagOverlap = 3),
+    Item(title = "New GPS watch review", views = 1200, ageDays = 2, tagOverlap = 2),
+    Item(title = "Marathon nutrition", views = 9800, ageDays = 90, tagOverlap = 1),
+];
+for (line in await recommend(pool, items)) {
+    println(line);
+}
+pool.shutdown();
+@@@END
+
+@@@ROW 45ba11d7-b174-517f-8565-bec27b507f42
+@@@LOUP_TOPIC counting over a shared text by line ranges
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked for a memory-efficient implementation of "count error lines in a large log in parallel". Show it with the log held once in a shared object and threads receiving only line ranges.
+@@@EXPLANATION
+The log's lines are held in a class with one `let` field, declared `implements Sendable`, so every thread reads the same list by reference instead of capturing its own copy (§2-1.8.1). Each thread receives a start and stop index, counts error lines in that range, and returns the count through `join()` (§2-1.8.3). Per-thread memory is therefore two integers in and one integer out, regardless of log size. The ranges are computed to cover every line exactly once. The program counts errors in a nine-line log with three threads.
+@@@CODE
+@mode(host.scripted)
+
+class LogLines implements Sendable {
+    pub let lines: list[string];
+    new(lines: list[string]) {
+        this.lines = lines;
+    }
+}
+
+func countErrors(log: LogLines, lo: int, hi: int): int {
+    var n = 0;
+    for (i in lo..hi) {
+        if (log.lines[i].startsWith("ERROR")) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+let log = LogLines([
+    "INFO start", "ERROR disk full", "INFO retry", "WARN slow", "ERROR timeout",
+    "INFO ok", "ERROR timeout", "INFO ok", "INFO stop",
+]);
+let n = log.lines.length();
+let per = (n + 2) / 3;
+var hs: list[ThreadHandle[int]] = [];
+var lo = 0;
+while (lo < n) {
+    let a = lo;
+    let b = if (lo + per > n) { n } else { lo + per };
+    hs.push(Thread.spawnWith(func(): int { return countErrors(log, a, b); }));
+    lo = b;
+}
+var total = 0;
+for (h in hs) {
+    total = total + h.join();
+}
+println(i"{$ total $} error lines in {$ n $} lines (log held once)");
+@@@END
+
+@@@ROW 4c719287-db22-58b6-a9a0-decfcd0e2fbf
+@@@LOUP_TOPIC a two-worker pool with per-item retry on a tiny device
+@@@CHECK run
+@@@INSTRUCTION
+Example request: on a memory-starved telemetry modem, upload 6 queued records using a pool of just 2 workers, retrying each record up to twice on a transient error, and report what finally failed. Keep it robust and frugal.
+@@@EXPLANATION
+A `ThreadPool` of two workers caps the threads, and therefore the stacks, at two for the whole batch (§2-1.8.4). Each record is submitted with `pool.run`, whose closure performs the upload with its own small retry loop, so a transient error is retried in place without involving the caller; a record that still fails after its retries throws, and awaiting the `Task` that `run` returned rethrows it to the caller, which records it and moves on. Each closure captures one record struct (§2-1.8.1). The pool is shut down after the batch. The program uploads six records, two of which hit transient errors and one of which fails permanently.
+@@@CODE
+@mode(host.scripted)
+
+class UplinkError : Exception {}
+
+struct Record {
+    seq: int;
+    failuresBeforeOk: int;
+}
+
+func uploadWithRetry(r: Record, maxTries: int): string {
+    var tryNo = 1;
+    while (true) {
+        if (tryNo > r.failuresBeforeOk) {
+            return i"record {$ r.seq $} sent on try {$ tryNo $}";
+        }
+        if (tryNo >= maxTries) {
+            throw UplinkError(i"record {$ r.seq $}: no signal after {$ maxTries $} tries");
+        }
+        tryNo = tryNo + 1;
+    }
+}
+
+let pool = ThreadPool.new(2);
+let queue = [
+    Record(seq = 1, failuresBeforeOk = 0), Record(seq = 2, failuresBeforeOk = 1),
+    Record(seq = 3, failuresBeforeOk = 0), Record(seq = 4, failuresBeforeOk = 5),
+    Record(seq = 5, failuresBeforeOk = 2), Record(seq = 6, failuresBeforeOk = 0),
+];
+var failed: list[int] = [];
+for (r in queue) {
+    try {
+        let msg: string = await pool.run(func(): string { return uploadWithRetry(r, 3); });
+        println(msg);
+    } catch (UplinkError as e) {
+        println(e.message);
+        failed.push(r.seq);
+    }
+}
+pool.shutdown();
+println(i"kept for next window: {$ failed $}");
+@@@END
+
+@@@ROW 4d18d7e4-db99-5f67-8ac9-a6735d49a1df
+@@@LOUP_TOPIC handling a large message burst in fixed waves of threads
+@@@CHECK run
+@@@INSTRUCTION
+Sketch how a memory-tight vehicle gateway can handle a burst of 40 CAN messages using exactly two threads at a time, processing the burst in waves and keeping only aggregated results between waves.
+@@@EXPLANATION
+The burst is processed in waves: each wave takes the next slice of messages, splits it between two `Thread.spawnWith` workers, and joins both before the next wave starts (§2-1.8.3). Between waves only the running aggregate is kept, here counts per message id, so memory depends on the number of ids, not on the burst size, and at most two threads exist at any time. Messages are `Sendable` structs (§2-1.8.1). The wave size is a single constant that can be tuned to the available RAM. The program processes 40 messages in waves of eight.
+@@@CODE
+@mode(host.scripted)
+
+struct CanMsg {
+    id: int;
+    dlc: int;
+}
+
+func countIds(msgs: list[CanMsg]): dict[int, int] {
+    var c: dict[int, int] = {};
+    for (m in msgs) {
+        c[m.id] = (c.get(m.id) ?? 0) + 1;
+    }
+    return c;
+}
+
+var burst: list[CanMsg] = [];
+for (i in 0..40) {
+    burst.push(CanMsg(id = [0x100, 0x1A0, 0x2F0][i % 3], dlc = 8));
+}
+
+let WAVE = 8;
+var totals: dict[int, int] = {};
+var waves = 0;
+var start = 0;
+while (start < burst.length()) {
+    let stop = if (start + WAVE > burst.length()) { burst.length() } else { start + WAVE };
+    let mid = (start + stop) / 2;
+    let left = burst.slice(start, mid);
+    let right = burst.slice(mid, stop);
+    let a = Thread.spawnWith(func(): dict[int, int] { return countIds(left); });
+    let b = Thread.spawnWith(func(): dict[int, int] { return countIds(right); });
+    for (part in [a.join(), b.join()]) {
+        for (id in part.keys()) {
+            totals[id] = (totals.get(id) ?? 0) + part[id];
+        }
+    }
+    waves = waves + 1;
+    start = stop;
+}
+println(i"{$ burst.length() $} messages in {$ waves $} waves of 2 threads");
+for (id in [0x100, 0x1A0, 0x2F0]) {
+    println(i"  id {$ id $}: {$ totals.get(id) ?? 0 $} messages");
+}
+@@@END
+
+@@@ROW 573e745c-d924-5578-b609-849b33b19627
+@@@LOUP_TOPIC capping the thread count with a maxThreads parameter
+@@@CHECK run
+@@@INSTRUCTION
+In review, someone flagged that `hashAll(files)` spawns one thread per file. Give me a worked example of the performant version with a `maxThreads` parameter that groups files so at most that many threads run, and show it with 10 files and `maxThreads = 3`.
+@@@EXPLANATION
+The function groups the files round-robin into `maxThreads` groups (or fewer when there are fewer files), starts one `Thread.spawnWith` per group, and joins the groups, so the thread count is bounded by the parameter regardless of how many files arrive (§2-1.8.3). Round-robin grouping spreads similar files across groups; each group returns a list of (file, hash) pairs, which are reassembled and sorted for stable output. Files are `Sendable` strings (§2-1.8.1). The program hashes ten files with three threads and reports how many threads it used.
+@@@CODE
+@mode(host.scripted)
+
+struct FileHash {
+    file: string;
+    hash: int;
+}
+
+func hashOne(f: string): int {
+    var h = 7;
+    for (i in 0..f.byteLength()) {
+        h = (h * 31 + f.byteAt(i)) % 100003;
+    }
+    return h;
+}
+
+func hashAll(files: list[string], maxThreads: int): list[FileHash] {
+    let n = if (files.length() < maxThreads) { files.length() } else { maxThreads };
+    var groups: list[list[string]] = [];
+    for (g in 0..n) {
+        groups.push([]);
+    }
+    for (i in 0..files.length()) {
+        groups[i % n].push(files[i]);
+    }
+    let handles = groups.map(func(g: list[string]) => Thread.spawnWith(func(): list[FileHash] {
+        return g.map(func(f: string) => FileHash(file = f, hash = hashOne(f)));
+    }));
+    println(i"  using {$ handles.length() $} threads for {$ files.length() $} files");
+    var all: list[FileHash] = [];
+    for (h in handles) {
+        for (fh in h.join()) {
+            all.push(fh);
+        }
+    }
+    all.sort(func(a: FileHash, b: FileHash) => a.file.compareTo(b.file));
+    return all;
+}
+
+var files: list[string] = [];
+for (i in 0..10) {
+    files.push(i"src/module_{$ i $}.loup");
+}
+let result = hashAll(files, 3);
+println(i"{$ result.length() $} hashes, first: {$ result[0].file $} = {$ result[0].hash $}");
+@@@END
+
+@@@ROW 5cc2ce29-58c1-50a1-9388-7a82b3d77019
+@@@LOUP_TOPIC parallel statement rendering from a declared field layout
+@@@CHECK run
+@@@INSTRUCTION
+Let's see a declarative production example: monthly bank statements for many accounts are rendered in parallel threads, and the statement layout (which fields, in which order, with which labels) is declared once as data.
+@@@EXPLANATION
+The layout is a list of `(label, extractor)` pairs, declared once and shared read-only by all threads; changing the statement format means editing that list. Each account's statement is rendered on its own `Thread.spawnWith`, which walks the layout and returns the finished text (§2-1.8.3); account data is a `Sendable` struct (§2-1.8.1), and the layout's extractors are plain functions, so nothing mutable is shared. Joining in account order makes the output deterministic. The program renders statements for two accounts.
+@@@CODE
+@mode(host.scripted)
+
+struct Account {
+    iban: string;
+    holder: string;
+    openingCents: int;
+    movements: list[int];
+}
+
+struct Field {
+    label: string;
+    extract: fn(Account): string;
+}
+
+func closing(a: Account): int {
+    var c = a.openingCents;
+    for (m in a.movements) {
+        c = c + m;
+    }
+    return c;
+}
+
+func fHolder(a: Account): string {
+    return a.holder;
+}
+
+func fIban(a: Account): string {
+    return a.iban;
+}
+
+func fOpening(a: Account): string {
+    return str(a.openingCents);
+}
+
+func fMoves(a: Account): string {
+    return str(a.movements.length());
+}
+
+func fClosing(a: Account): string {
+    return str(closing(a));
+}
+
+let LAYOUT = [
+    Field(label = "Holder", extract = fHolder),
+    Field(label = "IBAN", extract = fIban),
+    Field(label = "Opening", extract = fOpening),
+    Field(label = "Movements", extract = fMoves),
+    Field(label = "Closing", extract = fClosing),
+];
+
+func render(a: Account): string {
+    var parts: list[string] = [];
+    for (f in LAYOUT) {
+        let ex = f.extract;
+        parts.push(f.label + "=" + ex(a));
+    }
+    return parts.join("; ");
+}
+
+let accounts = [
+    Account(
+        iban = "DE44500105175407324931",
+        holder = "M. Keller",
+        openingCents = 120000,
+        movements = [-4500, 230000, -18000]
+    ),
+    Account(iban = "DE02100100109307118603", holder = "S. Ortiz", openingCents = 5000, movements = [-1200]),
+];
+let hs = accounts.map(func(a: Account) => Thread.spawnWith(func(): string { return render(a); }));
+for (h in hs) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 5d6b1f66-ee86-5106-b453-519897332ed5
+@@@LOUP_TOPIC parallel population count over chunks of a bitmap
+@@@CHECK run
+@@@INSTRUCTION
+Show me a performant example for a flash-wear tracker with little RAM: count the set bits in a block bitmap (one int per 16 blocks) in parallel chunks, and report how many blocks are worn.
+@@@EXPLANATION
+Population count is embarrassingly parallel: the bitmap words are split into contiguous chunks, each `Thread.spawnWith` counts the set bits of its chunk with a simple shift-and-mask loop, and the chunk counts are summed after `join()` (§2-1.8.3). Each thread captures only its chunk, a `Sendable` `list[int]` (§2-1.8.1), and returns one integer, so nothing is shared and the per-thread memory is just the chunk. Counting 16 bits per word keeps the arithmetic simple for 16-bit flash words. The program counts worn blocks in an eight-word bitmap with two threads.
+@@@CODE
+@mode(host.scripted)
+
+func popcount16(w: int): int {
+    var v = w;
+    var n = 0;
+    for (i in 0..16) {
+        n = n + (v & 1);
+        v = v >> 1;
+    }
+    return n;
+}
+
+func countChunk(words: list[int]): int {
+    var n = 0;
+    for (w in words) {
+        n = n + popcount16(w);
+    }
+    return n;
+}
+
+let bitmap = [0xFFFF, 0x0000, 0x0F0F, 0x8001, 0x00FF, 0x1111, 0x0000, 0x7FFE];
+let mid = bitmap.length() / 2;
+let first = bitmap.slice(0, mid);
+let second = bitmap.slice(mid, bitmap.length());
+let a = Thread.spawnWith(func(): int { return countChunk(first); });
+let b = Thread.spawnWith(func(): int { return countChunk(second); });
+let worn = a.join() + b.join();
+println(i"{$ worn $} of {$ bitmap.length() * 16 $} blocks worn");
+@@@END
+
+@@@ROW 6e7b1a09-5fb1-543b-90a8-ed261abf4556
+@@@LOUP_TOPIC per-axis processing on separate threads
+@@@CHECK run
+@@@LIB_NAME imuaxis
+@@@INSTRUCTION
+Show a declarative example for an IMU on a drone: the X, Y and Z accelerometer axes are each filtered and checked for vibration on their own thread, and the axes are described by a table rather than by three copies of the code.
+@@@EXPLANATION
+The axes are data: a list of `AxisSpec` structs (name, samples, vibration limit), and one function processes any axis. Mapping the table to `Thread.spawnWith` handles runs the three axes side by side, and mapping the handles through `join()` collects their reports in table order (§2-1.8.3). Each thread captures one `AxisSpec`, a `Sendable` struct (§2-1.8.1). The mean and peak-deviation arithmetic is flight firmware, so it lives in a `@mode(portable)` library, `imuaxis`, reading samples through a function value rather than a list (§1-2.4.7). Adding a gyroscope axis later is one more row. The program processes three axes, one with excessive vibration.
+@@@LIB
+@mode(portable)
+
+pub func meanOf(count: int, sampleAt: fn(int): int): int {
+    var sum = 0;
+    for (i in 0..count) {
+        sum = sum + sampleAt(i);
+    }
+    return sum / count;
+}
+
+pub func peakDeviation(count: int, sampleAt: fn(int): int, mean: int): int {
+    var peak = 0;
+    for (i in 0..count) {
+        let s = sampleAt(i);
+        let dev = if (s > mean) { s - mean } else { mean - s };
+        if (dev > peak) {
+            peak = dev;
+        }
+    }
+    return peak;
+}
+@@@CODE
+@mode(host.scripted)
+
+from imuaxis import (meanOf, peakDeviation);
+
+struct AxisSpec {
+    name: string;
+    samples: list[int];
+    vibrationLimit: int;
+}
+
+func processAxis(a: AxisSpec): string {
+    let n = a.samples.length();
+    let at = func(i: int): int => a.samples[i];
+    let mean = meanOf(n, at);
+    let peak = peakDeviation(n, at, mean);
+    let status = if (peak > a.vibrationLimit) { "VIBRATION" } else { "ok" };
+    return i"{$ a.name $}: mean {$ mean $}, peak deviation {$ peak $} ({$ status $})";
+}
+
+let AXES = [
+    AxisSpec(name = "X", samples = [12, 15, 11, 14, 13], vibrationLimit = 10),
+    AxisSpec(name = "Y", samples = [-3, 40, -35, 38, -30], vibrationLimit = 10),
+    AxisSpec(name = "Z", samples = [981, 979, 983, 980, 982], vibrationLimit = 10),
+];
+let reports = AXES
+    .map(func(a: AxisSpec) => Thread.spawnWith(func(): string { return processAxis(a); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+for (r in reports) {
+    println(r);
+}
+@@@END
+
+@@@ROW 702c7ebe-a2a2-56e0-a9a5-440867d17bcf
+@@@LOUP_TOPIC a schema-driven TSV serialiser running chunks in parallel
+@@@CHECK run
+@@@INSTRUCTION
+Give me an example for a data-export package: records are serialised to TSV in parallel chunks, and the column schema (name and how to read it) is declared once so the header and every row come from the same declaration.
+@@@EXPLANATION
+The schema is a list of `Column` structs, each with a name and an extractor function, declared once. The header is built from the names, and each row from the extractors, so the two can never disagree. Rows are serialised in parallel: the records are split into chunks, each `Thread.spawnWith` maps its chunk through the row function and returns the lines (§2-1.8.3), and the chunks are concatenated in order after joining. Records are `Sendable` structs and the schema is read-only (§2-1.8.1). The program exports five records in two chunks.
+@@@CODE
+@mode(host.scripted)
+
+struct Shipment {
+    id: string;
+    origin: string;
+    kg: int;
+}
+
+struct Column {
+    name: string;
+    read: fn(Shipment): string;
+}
+
+func cId(s: Shipment): string {
+    return s.id;
+}
+
+func cOrigin(s: Shipment): string {
+    return s.origin;
+}
+
+func cKg(s: Shipment): string {
+    return str(s.kg);
+}
+
+let SCHEMA = [
+    Column(name = "id", read = cId),
+    Column(name = "origin", read = cOrigin),
+    Column(name = "kg", read = cKg)
+];
+
+func row(s: Shipment): string {
+    var cells: list[string] = [];
+    for (c in SCHEMA) {
+        let r = c.read;
+        cells.push(r(s));
+    }
+    return cells.join("\t");
+}
+
+let records = [
+    Shipment(id = "SH-1", origin = "Rotterdam", kg = 1200), Shipment(id = "SH-2", origin = "Hamburg", kg = 340),
+    Shipment(id = "SH-3", origin = "Antwerp", kg = 980), Shipment(id = "SH-4", origin = "Gdansk", kg = 55),
+    Shipment(id = "SH-5", origin = "Le Havre", kg = 7000),
+];
+let chunks = [records.slice(0, 3), records.slice(3, 5)];
+let hs = chunks.map(func(c: list[Shipment]) => Thread.spawnWith(func(): list[string] {
+    return c.map(func(s: Shipment) => row(s));
+}));
+println(SCHEMA.map(func(c: Column) => c.name).join("\t"));
+for (h in hs) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW 7abca26d-1917-5b88-ace0-faa352de4472
+@@@LOUP_TOPIC parallel any and all predicates for a collections package
+@@@CHECK run
+@@@INSTRUCTION
+I'd like to see declarative `parallelAny(items, pred)` and `parallelAll(items, pred)` implemented with threads for a collections package, used to check a batch of passwords against policy rules.
+@@@EXPLANATION
+Both functions declare what they compute and leave the threads inside: each runs the predicate over contiguous chunks with `Thread.spawnWith`, gets one boolean per chunk through `join()` (§2-1.8.3), and combines them with "or" for `parallelAny` and "and" for `parallelAll`. Callers pass a predicate that captures only `Sendable` values (§2-1.8.1). The chunking is shared in one helper, so the two functions differ only in how they combine. The program checks whether any password is too short and whether all contain a digit.
+@@@CODE
+@mode(host.scripted)
+
+func chunkResults(items: list[string], chunks: int, pred: fn(string): bool, wantAll: bool): list[bool] {
+    let size = (items.length() + chunks - 1) / chunks;
+    var hs: list[ThreadHandle[bool]] = [];
+    var start = 0;
+    while (start < items.length()) {
+        let stop = if (start + size > items.length()) {
+            items.length()
+        } else {
+            start + size
+        };
+        let part = items.slice(start, stop);
+        hs.push(Thread.spawnWith(func(): bool {
+            for (x in part) {
+                if (pred(x) != wantAll) {
+                    return not wantAll;
+                }
+            }
+            return wantAll;
+        }));
+        start = stop;
+    }
+    return hs.map(func(h: ThreadHandle[bool]) => h.join());
+}
+
+func parallelAny(items: list[string], pred: fn(string): bool): bool {
+    return chunkResults(items, 2, pred, false).filter(func(b: bool) => b).length() > 0;
+}
+
+func parallelAll(items: list[string], pred: fn(string): bool): bool {
+    return chunkResults(items, 2, pred, true).filter(func(b: bool) => not b).length() == 0;
+}
+
+func tooShort(p: string): bool {
+    return p.length() < 10;
+}
+
+func hasDigit(p: string): bool {
+    for (d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]) {
+        if (p.contains(d)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+let passwords = ["correct-horse-9", "battery-staple-42", "tr0ub4dor", "hunter2-hunter2"];
+println(i"any password too short: {$ parallelAny(passwords, tooShort) $}");
+println(i"all passwords contain a digit: {$ parallelAll(passwords, hasDigit) $}");
+@@@END
+
+@@@ROW 81f40407-18db-5ce5-abda-69376ef0063a
+@@@LOUP_TOPIC an imperative segmented prime sieve on two threads
+@@@CHECK run
+@@@INSTRUCTION
+Walk through code for an imperative, memory-frugal segmented sieve on a two-core controller: two threads each sieve their own half of 2..200 using the small primes up to the square root, and the results are merged.
+@@@EXPLANATION
+The small "base" primes up to sqrt(200) are computed once on the main thread; each segment thread then marks multiples of those base primes only within its own range, using a boolean list sized to that range, and returns the primes it found through `join()` (§2-1.8.3). The two halves are independent, so they share nothing mutable, and each thread's memory is proportional to its segment. Base primes and ranges are `Sendable` values (§2-1.8.1). Joining the lower half first keeps the merged list sorted. The program finds the primes up to 200.
+@@@CODE
+@mode(host.scripted)
+
+func basePrimes(limit: int): list[int] {
+    var out: list[int] = [];
+    for (n in 2..limit + 1) {
+        var prime = true;
+        for (p in out) {
+            if (n % p == 0) {
+                prime = false;
+                break;
+            }
+        }
+        if (prime) {
+            out.push(n);
+        }
+    }
+    return out;
+}
+
+func sieveSegment(lo: int, hi: int, base: list[int]): list[int] {
+    var composite: list[bool] = [];
+    for (i in lo..hi) {
+        composite.push(false);
+    }
+    for (p in base) {
+        var start = (lo + p - 1) / p * p;
+        if (start < p * p) {
+            start = p * p;
+        }
+        var m = start;
+        while (m < hi) {
+            composite[m - lo] = true;
+            m = m + p;
+        }
+    }
+    var primes: list[int] = [];
+    for (i in lo..hi) {
+        if (not composite[i - lo]) {
+            primes.push(i);
+        }
+    }
+    return primes;
+}
+
+let LIMIT = 200;
+let base = basePrimes(14);
+let low = Thread.spawnWith(func(): list[int] { return sieveSegment(2, 101, base); });
+let high = Thread.spawnWith(func(): list[int] { return sieveSegment(101, LIMIT + 1, base); });
+var primes = low.join();
+for (p in high.join()) {
+    primes.push(p);
+}
+println(
+    i"{$ primes.length() $} primes up to {$ LIMIT $}; last five: " +
+    i"{$ primes.slice(primes.length() - 5, primes.length()) $}"
+);
+@@@END
+
+@@@ROW 8e50303f-7a9b-5fe5-841b-5607413cb076
+@@@LOUP_TOPIC validating firmware sections in parallel from a section table
+@@@CHECK run
+@@@LIB_NAME sectioncheck
+@@@INSTRUCTION
+Show a maintainable example of validating a firmware image on a constrained bootloader host: the image's sections (bootloader, app, config) are listed in a table with expected checksums, and each section is verified on its own thread.
+@@@EXPLANATION
+The section table is data, a list of `Section` structs with name, offset, length and expected checksum, so adding a section means adding a row. Each section is verified by a `Thread.spawnWith` that runs `sectionChecksum` over its byte range (§2-1.8.3); that function is the bootloader's own check, in a `@mode(portable)` library, `sectioncheck`, which reads bytes through a function value, so the device and the host tool compute the same sum (§1-2.4.7); the image is shared through a `Sendable` class with a `let` field, so it is not copied per thread (§2-1.8.1). Results come back in table order, and the boot decision requires every section to pass. The program verifies three sections, one of which is corrupted.
+@@@LIB
+@mode(portable)
+
+pub func sectionChecksum(offset: int, length: int, byteAt: fn(int): int): int {
+    var s = 0;
+    for (i in offset..(offset + length)) {
+        s = (s + byteAt(i)) % 65536;
+    }
+    return s;
+}
+@@@CODE
+@mode(host.scripted)
+
+from sectioncheck import (sectionChecksum);
+
+class Image implements Sendable {
+    pub let bytes: list[int];
+    new(bytes: list[int]) {
+        this.bytes = bytes;
+    }
+}
+
+struct Section {
+    name: string;
+    offset: int;
+    length: int;
+    expected: int;
+}
+
+func checksum(data: list[int]): int {
+    let sum = sectionChecksum(0, data.length(), func(i: int): int => data[i]);
+    return sum;
+}
+
+func verify(img: Image, s: Section): string {
+    let bytes = img.bytes;
+    let actual = sectionChecksum(s.offset, s.length, func(i: int): int => bytes[i]);
+    if (actual == s.expected) {
+        return i"{$ s.name $}: ok";
+    }
+    return i"{$ s.name $}: BAD (expected {$ s.expected $}, got {$ actual $})";
+}
+
+var raw: list[int] = [];
+for (i in 0..48) {
+    raw.push((i * 13) % 256);
+}
+let image = Image(raw);
+let table = [
+    Section(name = "bootloader", offset = 0, length = 16, expected = checksum(raw.slice(0, 16))),
+    Section(name = "app", offset = 16, length = 24, expected = checksum(raw.slice(16, 40)) + 1),
+    Section(name = "config", offset = 40, length = 8, expected = checksum(raw.slice(40, 48))),
+];
+let results = table
+    .map(func(s: Section) => Thread.spawnWith(func(): string { return verify(image, s); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+for (r in results) {
+    println(r);
+}
+println(i"boot allowed: {$ results.filter(func(r: string) => r.endsWith(": ok")).length() == table.length() $}");
+@@@END
+
+@@@ROW 9b5cacc4-8d60-5cd6-9ddc-18f01708ffc4
+@@@LOUP_TOPIC parallel validation of service unit files
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable systems example: an init system validates all of its service unit files in parallel before booting, each validator thread checking one unit, with the rules kept in one validation function.
+@@@EXPLANATION
+All rules live in one `validateUnit` function, so maintaining them means editing one place, and the function is easy to test alone. Each unit file is validated on its own `Thread.spawnWith`, returning a list of problems through `join()` (§2-1.8.3); units are plain strings, so captures are `Sendable` (§2-1.8.1). The init system joins every validator and refuses to boot if any unit has problems, printing all problems at once. The program validates three unit files.
+@@@CODE
+@mode(host.scripted)
+
+func validateUnit(name: string, text: string): list[string] {
+    var problems: list[string] = [];
+    let lines = text.split("\n");
+    if (not lines.contains("[Service]")) {
+        problems.push(i"{$ name $}: missing [Service] section");
+    }
+    var hasExec = false;
+    for (l in lines) {
+        if (l.startsWith("ExecStart=")) {
+            hasExec = true;
+            if (not l.slice(10, l.length()).startsWith("/")) {
+                problems.push(i"{$ name $}: ExecStart must be an absolute path");
+            }
+        }
+    }
+    if (not hasExec) {
+        problems.push(i"{$ name $}: no ExecStart");
+    }
+    return problems;
+}
+
+let UNITS: dict[string, string] = {
+    "sshd.service": "[Unit]\nDescription=SSH\n[Service]\nExecStart=/usr/sbin/sshd -D",
+    "backup.service": "[Unit]\nDescription=Backup\n[Service]\nExecStart=backup.sh",
+    "broken.service": "[Unit]\nDescription=Nothing",
+};
+var hs: list[ThreadHandle[list[string]]] = [];
+for (n in UNITS.keys()) {
+    let text = UNITS[n];
+    hs.push(Thread.spawnWith(func(): list[string] { return validateUnit(n, text); }));
+}
+var all: list[string] = [];
+for (h in hs) {
+    for (p in h.join()) {
+        all.push(p);
+    }
+}
+if (all.length() == 0) {
+    println("all units valid: booting");
+} else {
+    println(i"refusing to boot, {$ all.length() $} problem(s):");
+    for (p in all) {
+        println(i"  {$ p $}");
+    }
+}
+@@@END
+
+@@@ROW 9fbb03fe-d1f1-5096-81a7-a01191a8ea35
+@@@LOUP_TOPIC a library-managed background indexing thread with status reporting
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example for a note-taking library that builds its search index on a background thread: `startIndexing(notes)`, `progress()` and `finish()` are the only API, and the library manages the thread itself.
+@@@EXPLANATION
+The library owns the thread: `startIndexing` spawns it with `Thread.spawnWith` and keeps the handle privately; `progress()` reads an `Atomic[int]` that the indexer bumps after each note (§2-1.8.2), so callers can show a progress bar at any time; and `finish()` joins the handle exactly once and returns the finished index or rethrows the indexing error (§2-1.8.3). Callers never touch the handle, so they cannot forget to join it or join it twice. The notes are `Sendable` strings (§2-1.8.1). The program indexes four notes, reads the progress once indexing has finished (a reading taken mid-run depends on timing), and queries the index.
+@@@CODE
+@mode(host.scripted)
+
+class Indexer {
+    let done: Atomic[int] = Atomic.new(0);
+    var handle: Option[ThreadHandle[dict[string, int]]] = None;
+    var total: int = 0;
+
+    pub modifier func startIndexing(notes: list[string]): void {
+        this.total = notes.length();
+        let counter = this.done;
+        this.handle = Some(Thread.spawnWith(func(): dict[string, int] {
+            var index: dict[string, int] = {};
+            for (n in notes) {
+                for (w in n.toLowerCase().split(" ")) {
+                    index[w] = (index.get(w) ?? 0) + 1;
+                }
+                counter.fetchAdd(1);
+            }
+            return index;
+        }));
+    }
+
+    pub modifier func progress(): string {
+        return i"{$ this.done.load() $}/{$ this.total $} notes indexed";
+    }
+
+    pub modifier func finish(): dict[string, int] {
+        match this.handle {
+            Some(h) => {
+                this.handle = None;
+                return h.join();
+            },
+            None => return {},
+        }
+    }
+}
+
+let indexer = Indexer();
+safe {
+    indexer.startIndexing(["Buy milk", "Call the dentist", "Milk and eggs for the cake", "Dentist at 3pm"]);
+    let index = indexer.finish();
+    println(indexer.progress());
+    println(i"'milk' appears {$ index.get("milk") ?? 0 $} times, 'dentist' {$ index.get("dentist") ?? 0 $} times");
+}
+@@@END
+
+@@@ROW a12ec446-831e-51f1-b84b-3e70f3e5df4b
+@@@LOUP_TOPIC joining immediately versus keeping handles for later
+@@@CHECK run
+@@@INSTRUCTION
+Code-review example please: a teammate wrote `Thread.spawnWith(...).join()` inside a loop, which runs the work one item at a time. Show the version that keeps the handles and joins after the loop, and explain why it costs nothing extra but behaves differently.
+@@@EXPLANATION
+`Thread.spawnWith(...).join()` in a loop starts a thread and immediately waits for it, so iteration two cannot start before iteration one has finished: the program pays for threads and still runs sequentially. Keeping each handle in a list and joining after the loop lets all threads be in flight at once, with the same number of threads, the same results and the same exception behaviour at `join()` (§2-1.8.3), so the fix adds nothing but changes when the waiting happens. The program converts temperatures both ways and shows identical results.
+@@@CODE
+@mode(host.scripted)
+
+func fahrenheitToCelsiusDeci(f: int): int {
+    return (f - 32) * 50 / 9;
+}
+
+let readings = [212, 98, 32, -40, 451];
+
+var serial: list[int] = [];
+for (f in readings) {
+    serial.push(Thread.spawnWith(func(): int { return fahrenheitToCelsiusDeci(f); }).join());
+}
+
+var pending: list[ThreadHandle[int]] = [];
+for (f in readings) {
+    pending.push(Thread.spawnWith(func(): int { return fahrenheitToCelsiusDeci(f); }));
+}
+var overlapped: list[int] = [];
+for (h in pending) {
+    overlapped.push(h.join());
+}
+
+println(i"join inside the loop: {$ serial $}");
+println(i"join after the loop:  {$ overlapped $}");
+@@@END
+
+@@@ROW a42fb8e2-a44d-5f63-988f-456347ae9b97
+@@@LOUP_TOPIC first failure stops the remaining workers cooperatively
+@@@CHECK run
+@@@INSTRUCTION
+Show how to handle "stop everything on the first error" across threads with zero extra machinery, as asked in a review of our migration verifier: worker threads verify table batches, and once one finds a mismatch, the others should stop at their next batch.
+@@@EXPLANATION
+A single `Atomic[int]` stop flag is enough: a worker that finds a mismatch sets it with `store(1)`, and every worker checks it with `load()` before each batch and stops if it is set (§2-1.8.2). The worker that failed returns its error description; the others return how many batches they completed before noticing. Everything comes back through `join()` (§2-1.8.3), so the verifier can report the first error and how far the others got. No locks, queues or cancellation objects are involved. The program verifies three ranges of batches, one containing a mismatch; how many batches the other workers finish before they see the flag depends on timing, so it prints the mismatch and the verdict.
+@@@CODE
+@mode(host.scripted)
+
+let stop = Atomic.new(0);
+
+func verifyRange(name: string, batches: list[bool]): string {
+    var done = 0;
+    for (ok in batches) {
+        if (stop.load() == 1) {
+            return i"{$ name $}: stopped after {$ done $} batches";
+        }
+        if (not ok) {
+            stop.store(1);
+            return i"{$ name $}: MISMATCH in batch {$ done $}";
+        }
+        done = done + 1;
+    }
+    return i"{$ name $}: all {$ done $} batches verified";
+}
+
+var hs: list[ThreadHandle[string]] = [];
+hs.push(Thread.spawnWith(func(): string { return verifyRange("orders", [true, true, false, true]); }));
+hs.push(Thread.spawnWith(func(): string { return verifyRange("users", [true, true, true]); }));
+hs.push(Thread.spawnWith(func(): string { return verifyRange("invoices", [true, true]); }));
+for (h in hs) {
+    let report = h.join();
+    if (report.contains("MISMATCH")) {
+        println(report);
+    }
+}
+println(i"migration verified: {$ stop.load() == 0 $}");
+@@@END
+
+@@@ROW a8eb5dbb-b35e-5301-b83a-2ea61dda1a03
+@@@LOUP_TOPIC per-thread write logs for debugging shared updates
+@@@CHECK run
+@@@LIB_NAME ledlevel
+@@@INSTRUCTION
+Illustrate a thread-safe debugging technique for an embedded light controller where several threads set the brightness of a shared LED channel and the final value surprises us: record which thread wrote what, so we can see the sequence of updates afterwards.
+@@@EXPLANATION
+The channel's brightness is an `Atomic[int]`, so each write is indivisible, and `exchange(v)` returns the value it replaced (§2-1.8.2). Each thread keeps a local log of its writes as strings, "set to v (replaced w)", and returns the log through `join()` (§2-1.8.3); no shared logging structure is needed. Printing the logs after the run shows exactly which value each write replaced, which reconstructs the order in which the writes happened, and explains the final value. Each value is first clamped by `clampLevel` from the light controller firmware's `@mode(portable)` library, `ledlevel`, so the log shows what the channel really received (§1-2.4.7). The program has three controller threads set the brightness and prints their logs; here the controllers run one after another so the log is reproducible, and with overlapping controllers the same log shows whatever order actually happened.
+@@@LIB
+@mode(portable)
+
+pub const MAX_LEVEL: int = 100;
+
+pub func clampLevel(v: int): int {
+    if (v < 0) {
+        return 0;
+    }
+    if (v > MAX_LEVEL) {
+        return MAX_LEVEL;
+    }
+    return v;
+}
+@@@CODE
+@mode(host.scripted)
+
+from ledlevel import (clampLevel);
+
+let brightness = Atomic.new(0);
+
+func controller(name: string, values: list[int]): list[string] {
+    var log: list[string] = [];
+    for (v in values) {
+        let level = clampLevel(v);
+        let old = brightness.exchange(level);
+        log.push(i"{$ name $}: set {$ level $} (replaced {$ old $})");
+    }
+    return log;
+}
+
+for ((name, values) in [("schedule", [40, 60]), ("motion", [100]), ("daylight", [20])]) {
+    let h = Thread.spawnWith(func(): list[string] { return controller(name, values); });
+    for (line in h.join()) {
+        println(line);
+    }
+}
+println(i"final brightness: {$ brightness.load() $}");
+@@@END
+
+@@@ROW a8f4350d-cf45-510e-9577-ca6c4b43560e
+@@@LOUP_TOPIC pluggable DSP stages applied per channel on threads
+@@@CHECK run
+@@@LIB_NAME dsp
+@@@INSTRUCTION
+Give me an extensible embedded example: an audio interface processes four input channels in parallel, one thread per channel, and the processing chain (gain, DC removal, hard limiter) is a list of pluggable stages shared by all channels.
+@@@EXPLANATION
+Each stage is a function `fn(list[int]): list[int]`, and the chain is a list of them; adding a stage (say, a noise gate) means appending a function. Each channel runs on its own `Thread.spawnWith`, folding its samples through the chain and returning the processed samples (§2-1.8.3). The chain is read-only and the samples are `Sendable` lists, so each thread works on its own data with no locks (§2-1.8.1). The per-sample arithmetic of each stage (`amplify`, `centred`, `hardLimit`) is the interface's DSP firmware, in a `@mode(portable)` library, `dsp`; the list-level stages and threads are the hosted harness that composes it (§1-2.4.7). The program processes four short channels through three stages.
+@@@LIB
+@mode(portable)
+
+pub const LIMIT: int = 100;
+
+pub func amplify(x: int): int {
+    return x * 2;
+}
+
+pub func centred(x: int, mean: int): int {
+    return x - mean;
+}
+
+pub func hardLimit(x: int): int {
+    if (x > LIMIT) {
+        return LIMIT;
+    }
+    if (x < -LIMIT) {
+        return -LIMIT;
+    }
+    return x;
+}
+@@@CODE
+@mode(host.scripted)
+
+from dsp import (amplify, centred, hardLimit);
+
+func gain(xs: list[int]): list[int] {
+    return xs.map(func(x: int) => amplify(x));
+}
+
+func removeDc(xs: list[int]): list[int] {
+    var sum = 0;
+    for (x in xs) {
+        sum = sum + x;
+    }
+    let mean = sum / xs.length();
+    return xs.map(func(x: int) => centred(x, mean));
+}
+
+func limiter(xs: list[int]): list[int] {
+    return xs.map(func(x: int) => hardLimit(x));
+}
+
+let CHAIN: list[fn(list[int]): list[int]] = [gain, removeDc, limiter];
+
+func processChannel(samples: list[int]): list[int] {
+    var current = samples;
+    for (stage in CHAIN) {
+        current = stage(current);
+    }
+    return current;
+}
+
+let channels = [[10, 12, 8, 10], [50, 70, 30, 50], [5, 5, 5, 5], [-20, 80, -60, 40]];
+let outputs = channels.map(func(c: list[int]) => Thread.spawnWith(func(): list[int] {
+    return processChannel(c);
+})).map(func(h: ThreadHandle[list[int]]) => h.join());
+var ch = 1;
+for (o in outputs) {
+    println(i"channel {$ ch $}: {$ o $}");
+    ch = ch + 1;
+}
+@@@END
+
+@@@ROW c5191410-ff2e-5155-9239-c9fceca447ae
+@@@LOUP_TOPIC parallel package checksum verification for a package manager
+@@@CHECK run
+@@@INSTRUCTION
+I'd like a performant example from a package-manager library: verify the checksums of all downloaded packages in parallel before installation, and report every mismatch rather than stopping at the first.
+@@@EXPLANATION
+Each package's checksum is computed on its own `Thread.spawnWith`, which returns a verdict through `join()` (§2-1.8.3); package contents and expected checksums are `Sendable` values (§2-1.8.1), so the threads share nothing. Joining every handle and collecting mismatches before deciding means the user sees all bad packages in one run instead of fixing them one at a time. Installation proceeds only if the mismatch list is empty. The program verifies three packages, one of which was tampered with.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (toBytes);
+
+struct Package {
+    name: string;
+    content: string;
+    expected: int;
+}
+
+func digest(s: string): int {
+    let data = toBytes(s);
+    var h = 2166136261;
+    var i = 0;
+    while (i < data.length()) {
+        h = ((h * 16777619) + data[i]) % 4294967296;
+        i = i + 1;
+    }
+    return h;
+}
+
+func verify(p: Package): Option[string] {
+    let actual = digest(p.content);
+    if (actual == p.expected) {
+        return None;
+    }
+    return Some(i"{$ p.name $}: checksum mismatch");
+}
+
+let packages = [
+    Package(name = "http-client-2.1.0", content = "fn get fn post", expected = digest("fn get fn post")),
+    Package(name = "json-4.0.2", content = "fn parse fn stringify!", expected = digest("fn parse fn stringify")),
+    Package(name = "log-1.3.0", content = "fn info fn warn", expected = digest("fn info fn warn")),
+];
+let handles = packages.map(func(p: Package) => Thread.spawnWith(func(): Option[string] { return verify(p); }));
+var mismatches: list[string] = [];
+for (h in handles) {
+    match h.join() {
+        Some(m) => { mismatches.push(m); }
+        None => { }
+    }
+}
+if (mismatches.length() == 0) {
+    println("all packages verified: installing");
+} else {
+    for (m in mismatches) {
+        println(m);
+    }
+    println(i"installation aborted ({$ mismatches.length() $} of {$ packages.length() $} packages failed)");
+}
+@@@END
+
+@@@ROW c6891fb0-6f88-5094-8c26-dc8162f885e9
+@@@LOUP_TOPIC per-thread binary frame encoding with a fixed header
+@@@CHECK run
+@@@INSTRUCTION
+For a code review of our telemetry encoder, show the zero-overhead pattern for encoding binary frames in parallel: each thread encodes its own frame into a byte list with a fixed 4-byte header (type, length, sequence), and the frames are concatenated in sequence order.
+@@@EXPLANATION
+Each thread builds its own byte list from a `Sendable` struct (§2-1.8.1), writing the fixed header followed by the payload, and returns the frame through `join()` (§2-1.8.3). Nothing is shared during encoding and no buffer is resized behind another thread's back; the only coordination is the order in which the frames are joined, which is the sequence order, so concatenation produces the final stream without any sorting. The header layout is written once in `encodeFrame`. The program encodes three frames and prints the resulting stream.
+@@@CODE
+@mode(host.scripted)
+
+struct FrameSpec {
+    kind: int;
+    seq: int;
+    payload: list[int];
+}
+
+func encodeFrame(f: FrameSpec): list[int] {
+    var out: list[int] = [f.kind, f.payload.length(), (f.seq >> 8) & 0xFF, f.seq & 0xFF];
+    for (b in f.payload) {
+        out.push(b);
+    }
+    return out;
+}
+
+let frames = [
+    FrameSpec(kind = 0x01, seq = 300, payload = [0x10, 0x20]),
+    FrameSpec(kind = 0x02, seq = 301, payload = [0xFF]),
+    FrameSpec(kind = 0x01, seq = 302, payload = [0x11, 0x22, 0x33]),
+];
+let encoded = frames.map(func(f: FrameSpec) => Thread.spawnWith(func(): list[int] { return encodeFrame(f); }));
+var stream: list[int] = [];
+for (h in encoded) {
+    for (b in h.join()) {
+        stream.push(b);
+    }
+}
+println(i"{$ stream.length() $} bytes: {$ stream $}");
+@@@END
+
+@@@ROW d4583b74-493f-5eb9-8c0d-289b906fe1c2
+@@@LOUP_TOPIC a --fail-fast flag implemented with waves of threads
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate how an imperative `test-runner` CLI can support a `--fail-fast` flag: test files run in waves of two threads, and with the flag set no new wave is started once a wave has produced a failure; without the flag every file runs.
+@@@EXPLANATION
+Waves give a natural decision point: the CLI starts up to two `Thread.spawnWith` workers, joins both (receiving each file's pass or fail result, §2-1.8.3), and only then decides whether to start the next wave. With `--fail-fast`, a failure in a wave ends the loop, so later files never start; without it, the loop continues to the end. Running threads are never interrupted, which keeps every reported result complete. Test files are `Sendable` strings (§2-1.8.1). The program runs five test files with and without the flag.
+@@@CODE
+@mode(host.scripted)
+
+func runTestFile(name: string): bool {
+    return not name.contains("broken");
+}
+
+func runAll(files: list[string], failFast: bool): string {
+    var ran = 0;
+    var failed = 0;
+    var start = 0;
+    while (start < files.length()) {
+        let stop = if (start + 2 > files.length()) { files.length() } else { start + 2 };
+        let wave = files.slice(start, stop);
+        let hs = wave.map(func(f: string) => Thread.spawnWith(func(): bool { return runTestFile(f); }));
+        for (h in hs) {
+            ran = ran + 1;
+            if (not h.join()) {
+                failed = failed + 1;
+            }
+        }
+        if (failFast and failed > 0) {
+            break;
+        }
+        start = stop;
+    }
+    return i"ran {$ ran $}/{$ files.length() $} files, {$ failed $} failed";
+}
+
+let files = ["parser_test", "broken_lexer_test", "typecheck_test", "codegen_test", "broken_cli_test"];
+println(i"--fail-fast:    {$ runAll(files, true) $}");
+println(i"no --fail-fast: {$ runAll(files, false) $}");
+@@@END
+
+@@@ROW e2d72984-caa2-522f-8201-b2c947626db5
+@@@LOUP_TOPIC optional results from threads with Option[T]
+@@@CHECK run
+@@@INSTRUCTION
+Show a library example where a thread's result may legitimately be absent: looking up a user's avatar in several CDNs in parallel, where "not found" is normal and not an error. How do I handle that with no exception overhead?
+@@@EXPLANATION
+"Not found" is an expected outcome, so it belongs in the return type: each lookup returns `Option[string]`, which is `Sendable` because `string` is (§2-1.8.1), and `join()` hands the `Option` back like any other value (§2-1.8.3). The caller uses `match` to pick the first CDN that had the avatar, and no exception is thrown or caught on the normal path. Exceptions remain available for real failures such as a malformed response. The program looks up two users across three CDNs.
+@@@CODE
+@mode(host.scripted)
+
+func lookupAvatar(cdn: string, userId: int): Option[string] {
+    if ((userId + cdn.length()) % 3 == 0) {
+        return Some(i"https://{$ cdn $}/avatars/{$ userId $}.webp");
+    }
+    return None;
+}
+
+func findAvatar(userId: int): string {
+    let cdns = ["img.eu.example", "img.us.example", "img.ap.example"];
+    let results = cdns
+        .map(func(c: string) => Thread.spawnWith(func(): Option[string] { return lookupAvatar(c, userId); }))
+        .map(func(h: ThreadHandle[Option[string]]) => h.join());
+    for (r in results) {
+        match r {
+            Some(url) => return url,
+            None => {},
+        }
+    }
+    return "default-avatar.svg";
+}
+
+for (user in [1001, 1003]) {
+    println(i"user {$ user $}: {$ findAvatar(user) $}");
+}
+@@@END
+
+@@@ROW e5e0ba13-771d-513d-96e9-54234ea3fb8c
+@@@LOUP_TOPIC aggregating per wave instead of storing all thread results
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example of optimising memory when a thermal camera produces 24 frames to analyse on a small device: process them in waves of three threads and fold each wave's results into a running aggregate, instead of keeping every frame's result.
+@@@EXPLANATION
+Keeping all 24 per-frame results until the end costs memory proportional to the number of frames. Folding as you go keeps only the aggregate: each wave starts three `Thread.spawnWith` workers, joins them (§2-1.8.3), and immediately merges their results (max temperature, hottest frame, count of frames over a threshold) into a small running summary, then discards the per-frame results. At most three frames are in flight, and the summary is a fixed-size struct. Frames are `Sendable` values (§2-1.8.1). The program analyses 24 simulated frames in waves of three.
+@@@CODE
+@mode(host.scripted)
+
+struct FrameResult {
+    frame: int;
+    maxTempDeci: int;
+}
+
+struct Summary {
+    hottestFrame: int;
+    hottestDeci: int;
+    overThreshold: int;
+}
+
+func analyse(frame: int): FrameResult {
+    return FrameResult(frame = frame, maxTempDeci = 300 + (frame * 37) % 160);
+}
+
+let FRAMES = 24;
+let WAVE = 3;
+let THRESHOLD = 420;
+var summary = Summary(hottestFrame = -1, hottestDeci = 0, overThreshold = 0);
+var f = 0;
+while (f < FRAMES) {
+    var hs: list[ThreadHandle[FrameResult]] = [];
+    for (k in f..(if (f + WAVE > FRAMES) { FRAMES } else { f + WAVE })) {
+        hs.push(Thread.spawnWith(func(): FrameResult { return analyse(k); }));
+    }
+    for (h in hs) {
+        let r = h.join();
+        var hot = summary.hottestFrame;
+        var hotT = summary.hottestDeci;
+        if (r.maxTempDeci > hotT) {
+            hot = r.frame;
+            hotT = r.maxTempDeci;
+        }
+        let over = summary.overThreshold + (if (r.maxTempDeci > THRESHOLD) { 1 } else { 0 });
+        summary = Summary(hottestFrame = hot, hottestDeci = hotT, overThreshold = over);
+    }
+    f = f + WAVE;
+}
+println(
+    i"hottest frame {$ summary.hottestFrame $} at {$ summary.hottestDeci / 10 $}.{$ summary.hottestDeci % 10 $} " +
+    i"C; {$ summary.overThreshold $} frames over {$ THRESHOLD / 10 $} C"
+);
+@@@END
+
+@@@ROW e7f3ff7b-f84e-51b5-aa1f-fc8971f29450
+@@@LOUP_TOPIC compile-then-link orchestration with a join barrier
+@@@CHECK run
+@@@INSTRUCTION
+Give me an idiomatic systems example: a small build driver compiles four translation units in parallel threads and links them only after every compile has finished, failing the build cleanly if any unit fails to compile.
+@@@EXPLANATION
+Each unit compiles on its own `Thread.spawnWith`, returning an object-file name or throwing a compile error (§2-1.8.3). The driver joins every compile thread, collecting objects and errors, and the joins together form the barrier: linking starts only after the last compile has finished. If any errors were collected, the driver reports them all and skips linking. Sources are `Sendable` strings (§2-1.8.1). The program builds a project once with a syntax error in one unit and once with it fixed.
+@@@CODE
+@mode(host.scripted)
+
+class CompileError : Exception {}
+
+func compileUnit(name: string, source: string): string {
+    if (source.contains("(;")) {
+        throw CompileError(i"{$ name $}: syntax error near '(;'");
+    }
+    return name.replace(".loup", ".o");
+}
+
+func build(units: dict[string, string]): string {
+    var hs: list[ThreadHandle[string]] = [];
+    for (n in units.keys()) {
+        let src = units[n];
+        hs.push(Thread.spawnWith(func(): string { return compileUnit(n, src); }));
+    }
+    var objects: list[string] = [];
+    var errors: list[string] = [];
+    for (h in hs) {
+        try {
+            objects.push(h.join());
+        } catch (CompileError as e) {
+            errors.push(e.message);
+        }
+    }
+    if (errors.length() > 0) {
+        return i"build failed: {$ errors.join("; ") $}";
+    }
+    return i"linked app from {$ objects $}";
+}
+
+println(build({"main.loup": "main()", "net.loup": "connect(;", "db.loup": "query()", "ui.loup": "draw()"}));
+println(build({"main.loup": "main()", "net.loup": "connect()", "db.loup": "query()", "ui.loup": "draw()"}));
+@@@END
+
+@@@ROW ea1c26a9-ae65-577c-b7d3-a170343c5bab
+@@@LOUP_TOPIC cost-aware partitioning of work across threads
+@@@CHECK run
+@@@INSTRUCTION
+Can you show an extensible example of optimising thread work distribution when items have very different costs, for a video-transcode farm where clips range from 10 seconds to 40 minutes? I'd like the partitioning strategy to be a function I can swap.
+@@@EXPLANATION
+Splitting by item count gives one thread all the long clips if they happen to be adjacent. A cost-aware strategy, "longest processing time first", sorts clips by duration and assigns each to the thread with the least total so far, which balances total work. Making the strategy a function `fn(list[Clip], int): list[list[Clip]]` keeps the farm extensible: the thread code starts one `Thread.spawnWith` per partition and joins them (§2-1.8.3), whatever strategy produced the partitions. Clips are `Sendable` structs (§2-1.8.1). The program compares the per-thread load of a naive split and the cost-aware split.
+@@@CODE
+@mode(host.scripted)
+
+struct Clip {
+    name: string;
+    seconds: int;
+}
+
+func naiveSplit(clips: list[Clip], threads: int): list[list[Clip]] {
+    let per = (clips.length() + threads - 1) / threads;
+    var out: list[list[Clip]] = [];
+    for (t in 0..threads) {
+        let lo = t * per;
+        let hi = if (lo + per > clips.length()) { clips.length() } else { lo + per };
+        out.push(if (lo < hi) { clips.slice(lo, hi) } else { [] });
+    }
+    return out;
+}
+
+func longestFirst(clips: list[Clip], threads: int): list[list[Clip]] {
+    var sorted = clips;
+    sorted.sort(func(a: Clip, b: Clip) => b.seconds - a.seconds);
+    var out: list[list[Clip]] = [];
+    var load: list[int] = [];
+    for (t in 0..threads) {
+        out.push([]);
+        load.push(0);
+    }
+    for (c in sorted) {
+        var best = 0;
+        for (t in 1..threads) {
+            if (load[t] < load[best]) {
+                best = t;
+            }
+        }
+        out[best].push(c);
+        load[best] = load[best] + c.seconds;
+    }
+    return out;
+}
+
+func runFarm(clips: list[Clip], threads: int, strategy: fn(list[Clip], int): list[list[Clip]]): list[int] {
+    let parts = strategy(clips, threads);
+    let hs = parts.map(func(p: list[Clip]) => Thread.spawnWith(func(): int {
+        var secs = 0;
+        for (c in p) {
+            secs = secs + c.seconds;
+        }
+        return secs;
+    }));
+    return hs.map(func(h: ThreadHandle[int]) => h.join());
+}
+
+let clips = [
+    Clip(name = "keynote", seconds = 2400), Clip(name = "panel", seconds = 1800), Clip(name = "teaser", seconds = 10),
+    Clip(name = "promo", seconds = 30), Clip(name = "demo", seconds = 600), Clip(name = "outro", seconds = 20),
+];
+println(i"naive split load (s):   {$ runFarm(clips, 3, naiveSplit) $}");
+println(i"longest-first load (s): {$ runFarm(clips, 3, longestFirst) $}");
+@@@END
+
+@@@ROW eb12552d-323f-56d6-9dd9-fbe0942260ec
+@@@LOUP_TOPIC parallel shard queries merged with a k-way merge
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative example for a high-concurrency search backend: query three index shards in parallel threads, each returning its hits already sorted by score, and merge them into one sorted top-5 list with a k-way merge.
+@@@EXPLANATION
+Each shard is queried on its own `Thread.spawnWith` and returns a list of `Hit` structs sorted by descending score (§2-1.8.3); the structs are `Sendable` (§2-1.8.1). After joining, the backend runs an imperative k-way merge: keep one cursor per shard list, repeatedly pick the shard whose current hit has the highest score, append it, and advance that cursor, stopping at five results. This avoids concatenating and re-sorting everything and uses the order the shards already provide. The program merges hits from three shards.
+@@@CODE
+@mode(host.scripted)
+
+struct Hit {
+    doc: string;
+    score: int;
+}
+
+func queryShard(shard: int, term: string): list[Hit] {
+    var hits: list[Hit] = [];
+    for (i in 0..3) {
+        hits.push(Hit(doc = i"s{$ shard $}-doc{$ i $}", score = 90 - i * 15 - shard * 7 + term.length()));
+    }
+    return hits;
+}
+
+let handles = [0, 1, 2].map(func(s: int) => Thread.spawnWith(func(): list[Hit] { return queryShard(s, "kettle"); }));
+let lists = handles.map(func(h: ThreadHandle[list[Hit]]) => h.join());
+
+var cursors = [0, 0, 0];
+var top: list[Hit] = [];
+while (top.length() < 5) {
+    var best = -1;
+    for (s in 0..lists.length()) {
+        if (cursors[s] < lists[s].length()) {
+            if (best < 0 or lists[s][cursors[s]].score > lists[best][cursors[best]].score) {
+                best = s;
+            }
+        }
+    }
+    if (best < 0) {
+        break;
+    }
+    top.push(lists[best][cursors[best]]);
+    cursors[best] = cursors[best] + 1;
+}
+for (h in top) {
+    println(i"{$ h.score $}  {$ h.doc $}");
+}
+@@@END
+
+@@@ROW ecdc9e1e-e821-5801-97f7-107d81031fc5
+@@@LOUP_TOPIC mapping worker failures to structured HTTP responses
+@@@CHECK run
+@@@INSTRUCTION
+Example for a maintainable web server: each request's heavy work runs on a worker thread, and different failure types must become the right HTTP status (400 for bad input, 404 for missing data, 500 for anything else) in one place.
+@@@EXPLANATION
+Worker failures surface at `join()` with their original exception class (§2-1.8.3), so the mapping to HTTP lives in one `respond` function that joins the handle and catches the exception classes in order: `BadInput` to 400, `NotFound` to 404, and the base `Exception` last to 500. Handlers just start their work on a thread and pass the handle to `respond`, so the status policy is maintained in one place and every handler gets it. Request parameters are `Sendable` values (§2-1.8.1). The program processes four requests that exercise each branch.
+@@@CODE
+@mode(host.scripted)
+
+class BadInput : Exception {}
+class NotFound : Exception {}
+
+func lookupOrder(id: string): string {
+    if (id == "") {
+        throw BadInput("order id is required");
+    }
+    if (id == "0") {
+        throw RuntimeError("database connection reset");
+    }
+    if (not id.startsWith("ORD-")) {
+        throw NotFound(i"order {$ id $} does not exist");
+    }
+    return i"order {$ id $}: shipped";
+}
+
+func respond(h: ThreadHandle[string]): string {
+    try {
+        return i"200 {$ h.join() $}";
+    } catch (BadInput as e) {
+        return i"400 {$ e.message $}";
+    } catch (NotFound as e) {
+        return i"404 {$ e.message $}";
+    } catch (Exception as e) {
+        return "500 internal error";
+    }
+}
+
+for (id in ["ORD-1042", "", "X-9", "0"]) {
+    let worker = Thread.spawnWith(func(): string { return lookupOrder(id); });
+    println(respond(worker));
+}
+@@@END

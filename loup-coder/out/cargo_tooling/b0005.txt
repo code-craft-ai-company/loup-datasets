@@ -1,0 +1,1652 @@
+@@@ROW 61276e84-d8e3-5783-aaa6-1c61d9f9049d
+@@@LOUP_TOPIC subtracting loop overhead with an empty baseline
+@@@CHECK run
+@@@INSTRUCTION
+Help me debug a benchmark that reports suspiciously similar numbers for a cheap and a trivial operation in our flash-wear leveller. The leveller's `pickBlock` function is tiny, and I suspect the loop around it dominates the measurement.
+@@@EXPLANATION
+When the measured operation is small, the cost of the loop itself (incrementing the counter, testing the bound, calling a function value) can be most of what the clock sees. The debugging step is to time an empty baseline with the same loop shape and subtract it, which isolates the operation's own cost. The program measures the loop with a no-op call, the loop with `pickBlock`, and reports both raw numbers and the difference; the raw numbers are close, the difference is the real answer. Inputs are a fixed 16-entry erase-count table, so nothing allocates inside the timed loops.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+let eraseCounts = [12, 40, 7, 33, 7, 19, 51, 8, 27, 7, 44, 9, 15, 30, 22, 11];
+
+func pickBlock(start: int): int {
+    var best = start % 16;
+    for (k in 1..4) {
+        let cand = (start + k * 5) % 16;
+        if (eraseCounts[cand] < eraseCounts[best]) {
+            best = cand;
+        }
+    }
+    return best;
+}
+
+func noop(start: int): int {
+    return start;
+}
+
+func loopNs(f: fn(int): int, n: int): int {
+    var sink = 0;
+    let t0 = monotonicNs();
+    for (i in 0..n) {
+        sink = sink + f(i);
+    }
+    return (monotonicNs() - t0) // n;
+}
+
+let n = 1000;
+let baseline = loopNs(noop, n);
+let measured = loopNs(pickBlock, n);
+println(i"loop + noop     : {$ baseline $} ns/iter");
+println(i"loop + pickBlock: {$ measured $} ns/iter");
+println(i"pickBlock alone : about {$ measured - baseline $} ns");
+println(i"pickBlock(0) = block {$ pickBlock(0) $}");
+@@@END
+
+@@@ROW 63791fa1-b64f-5d0f-b329-8f2f8eca91a4
+@@@LOUP_TOPIC per-call CPU accounting with system.time.processCpuNs
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-starved gateway, wrap a low-level 12-bit ADC sample packer (two samples into three bytes) so that each batch reports CPU time rather than wall time. The packer runs on a memory-starved gateway, so it must write into a fixed-size output list.
+@@@EXPLANATION
+`system.time.processCpuNs()` counts CPU time used by the process, which ignores time the process spends descheduled, so it is the better measure of the packer's own cost on a busy gateway. The wrapper `cpuTimed(batch)` reads it before and after one packing call and returns the CPU nanoseconds alongside the packed byte count. The packer writes into a preallocated output list of exactly `samples * 3 / 2` bytes, passed with `edits`, so no list grows during the hot loop. Four batches are processed and the CPU time per sample is reported for each.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (processCpuNs);
+
+## Pack pairs of 12-bit samples into 3 bytes each.
+func pack12(samples: list[int], edits out: list[int]): int {
+    var o = 0;
+    var i = 0;
+    while (i + 1 < samples.length()) {
+        let a = samples[i];
+        let b = samples[i + 1];
+        out[o] = a >> 4;
+        out[o + 1] = ((a & 15) << 4) | (b >> 8);
+        out[o + 2] = b & 255;
+        o = o + 3;
+        i = i + 2;
+    }
+    return o;
+}
+
+func cpuTimed(samples: list[int], edits out: list[int]): (int, int) {
+    let c0 = processCpuNs();
+    let written = pack12(samples, edits: out);
+    return (written, processCpuNs() - c0);
+}
+
+let batchSize = 512;
+var out = [0 for i in 0..(batchSize * 3 // 2)];
+for (batch in 0..4) {
+    let samples = [(batch * 977 + i * 13) % 4096 for i in 0..batchSize];
+    let (written, cpu) = cpuTimed(samples, edits: out);
+    println(i"batch {$ batch $}: {$ written $} bytes, {$ cpu // batchSize $} ns CPU/sample");
+}
+println(i"first packed bytes: {$ out[0] $} {$ out[1] $} {$ out[2] $}");
+@@@END
+
+@@@ROW 7192c65a-24c4-520c-8e1a-7045a7402a18
+@@@LOUP_TOPIC diagnosing skewed work partitions across workers
+@@@CHECK run
+@@@INSTRUCTION
+Debugging story: a production batch job's four workers finish at very different times. Items near the end of the list are much more expensive to process, and the job splits the list into four contiguous chunks. Show how to find the imbalance and fix the split.
+@@@EXPLANATION
+When cost grows along the list, contiguous chunks give the last worker most of the work, so the batch waits on one straggler; the debugging step is to have each worker report how much work and time it had. The program runs the job twice: once with contiguous chunks and once with interleaved assignment (worker `w` takes items `w, w+4, w+8, …`), each worker returning its `(cost units, ns)`. The contiguous run shows a large spread between the fastest and slowest worker; the interleaved run evens it out. Workers receive the list as a value and return tuples, so nothing is shared while they run.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+func process(items: list[int]): (int, int) {
+    let t0 = monotonicNs();
+    var units = 0;
+    for (cost in items) {
+        for (k in 0..cost) {
+            units = units + 1;
+        }
+    }
+    return (units, monotonicNs() - t0);
+}
+
+let items: list[int] = [1 + i // 4 for i in 0..240];
+
+async func runSplit(label: string, parts: list[list[int]]): Task[void] {
+    var tasks: list[Task[(int, int)]] = [];
+    for (p in parts) {
+        tasks.push(spawnBlocking(func() => process(p)));
+    }
+    var lines: list[string] = [];
+    for (t in tasks) {
+        let (units, ns) = await t;
+        lines.push(i"{$ units $}u/{$ ns // 1000 $}us");
+    }
+    println(i"{$ label $}: {$ lines.join("  ") $}");
+}
+
+await runSplit("contiguous ", [items[w * 60:(w + 1) * 60] for w in 0..4]);
+await runSplit("interleaved", [[items[i] for i in 0..items.length() if i % 4 == w] for w in 0..4]);
+@@@END
+
+@@@ROW 74b09fd2-1cc4-5d80-a901-4bc9296f1f84
+@@@LOUP_TOPIC serializing a header struct to bytes and timing the round trip
+@@@CHECK run
+@@@INSTRUCTION
+Serialize a fixed 8-byte packet header (version, flags, length, sequence) to Loup `bytes` in little-endian order, decoding it back, and timing both directions for a systems-level protocol stack.
+@@@EXPLANATION
+The header is a struct, so encoding builds a `list[int]` of byte values with shifts and masks and turns it into `bytes` with the prelude's `bytesFromInts`; decoding indexes the `bytes` (each index yields an integer) and reassembles the fields. The program checks that decoding returns the original fields and prints the encoded bytes as hex with `toHex()`, then times 300 encodes and 300 decodes separately with the monotonic clock. Timing each direction separately matters because receivers decode far more often than they encode in many protocols.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+struct Header {
+    version: int;
+    flags: int;
+    length: int;
+    sequence: int;
+}
+
+func encode(h: Header): bytes {
+    return bytesFromInts([
+        h.version, h.flags,
+        h.length & 255, (h.length >> 8) & 255,
+        h.sequence & 255, (h.sequence >> 8) & 255, (h.sequence >> 16) & 255, (h.sequence >> 24) & 255,
+    ]);
+}
+
+func decode(b: bytes): Header {
+    return Header(
+        version = b[0],
+        flags = b[1],
+        length = b[2] | (b[3] << 8),
+        sequence = b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24),
+    );
+}
+
+let h = Header(version = 2, flags = 5, length = 1400, sequence = 305419896);
+let wire = encode(h);
+let back = decode(wire);
+println(i"wire: {$ wire.toHex() $}");
+println(i"round trip equal: {$ back == h $}");
+
+let n = 300;
+let e0 = monotonicNs();
+for (i in 0..n) {
+    encode(h with (sequence = i));
+}
+let encNs = (monotonicNs() - e0) // n;
+let d0 = monotonicNs();
+for (i in 0..n) {
+    decode(wire);
+}
+let decNs = (monotonicNs() - d0) // n;
+println(i"encode {$ encNs $} ns, decode {$ decNs $} ns");
+@@@END
+
+@@@ROW 8d19591a-bc13-56c2-bd3b-e38739150250
+@@@LOUP_TOPIC parallel benchmark of a password-verification hot path
+@@@CHECK run
+@@@INSTRUCTION
+Safely parallelize a benchmark of our login endpoint's password verification (an iterated hash plus a constant-time comparison) across four workers, each verifying its own batch of credentials.
+@@@EXPLANATION
+Each worker gets its own batch of `(user, attempt, storedHash)` tuples by value and returns `(verified, ns)`, so the benchmark has no shared mutable state. The verification uses a deliberately slow iterated hash (the property you want from a password hash) and a comparison that walks the whole string and accumulates differences instead of returning at the first mismatch, so its timing does not reveal how many leading characters matched. The program prints per-worker throughput and the total number of successful logins, which is checked against the expected count.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+func codesOf(src: string): list[int] {
+    let out: list[int] = [src.byteAt(i) for i in 0..src.length()];
+    return out;
+}
+
+func slowHash(password: string, salt: string): string {
+    var h = 5381;
+    for (round in 0..60) {
+        for (ch in codesOf((salt + password))) {
+            h = (h * 33 + ch + round) % 1000000007;
+        }
+    }
+    return str(h);
+}
+
+func constantTimeEqual(a: string, b: string): bool {
+    if (a.length() != b.length()) {
+        return false;
+    }
+    var diff = 0;
+    for (i in 0..a.length()) {
+        if (a[i] != b[i]) {
+            diff = diff + 1;
+        }
+    }
+    return diff == 0;
+}
+
+func verifyBatch(batch: list[(string, string, string)]): (int, int) {
+    let t0 = monotonicNs();
+    var ok = 0;
+    for ((user, guess, stored) in batch) {
+        if (constantTimeEqual(slowHash(guess, user), stored)) {
+            ok = ok + 1;
+        }
+    }
+    return (ok, monotonicNs() - t0);
+}
+
+var batches: list[list[(string, string, string)]] = [];
+for (w in 0..4) {
+    var b: list[(string, string, string)] = [];
+    for (i in 0..5) {
+        let user = i"user{$ w * 5 + i $}";
+        let guess = if (i == 4) {
+            "wrong-pass"
+        } else {
+            "hunter2"
+        };
+        b.push((user, guess, slowHash("hunter2", user)));
+    }
+    batches.push(b);
+}
+
+var tasks: list[Task[(int, int)]] = [];
+for (b in batches) {
+    tasks.push(spawnBlocking(func() => verifyBatch(b)));
+}
+
+var total = 0;
+for (t in tasks) {
+    let (ok, ns) = await t;
+    total = total + ok;
+    println(i"worker: {$ ok $}/5 verified, {$ ns // 5000 $} us/login");
+}
+
+println(i"successful logins: {$ total $} (expected 16)");
+@@@END
+
+@@@ROW 991980f0-7b62-50b3-97af-7a954bd7203f
+@@@LOUP_TOPIC keeping a rolling benchmark history in a JSON file
+@@@CHECK run
+@@@INSTRUCTION
+Keep a production benchmark's history manageable: each run appends its result to a JSON history file, the file keeps only the last 5 runs, and the script prints the trend against the oldest kept run.
+@@@EXPLANATION
+A history file turns individual runs into a trend you can act on. The program keeps the history as a JSON array of numbers in a file inside a temporary directory (a real deployment would use a fixed path): on each run it reads the file if it exists, parses it with `system.json.parse` (matching the `Result`, so a corrupt file starts a fresh history instead of crashing the benchmark), appends the new measurement, drops entries beyond the last five, and writes it back with `stringify`. To show several runs in one execution, it performs six simulated runs in a loop; the measured function's cost grows slightly each run to make the trend visible. The directory is removed in `finally`.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify, parse);
+from io.fs import (createDir, removeDir, writeText, readText, exists);
+from io.path import (join);
+from system.time import (monotonicNs);
+
+func checkout(items: int): int {
+    var total = 0;
+    for (i in 0..items) {
+        total = total + (i * 199) % 1000;
+    }
+    return total;
+}
+
+## Earlier runs, oldest first; a missing or unreadable file starts a new history.
+func loadHistory(path: string): list[int] {
+    var history: list[int] = [];
+    if (not exists(path)) {
+        return history;
+    }
+    match parse(readText(path)) {
+        Ok(doc) => {
+            let entries: list[Any] = (doc as? list[Any]) ?? [];
+            for (x in entries) {
+                match x as? int {
+                    Some(ns) => history.push(ns),
+                    None => {},
+                }
+            }
+        },
+        Err(msg) => println(i"ignoring unreadable history: {$ msg $}"),
+    }
+    return history;
+}
+
+let dir = join([env("TMPDIR") ?? "/tmp", i"bench-history-{$ monotonicNs() $}"]);
+createDir(dir);
+try {
+    let path = join([dir, "checkout-history.json"]);
+    for (run in 0..6) {
+        let t0 = monotonicNs();
+        checkout(200 + run * 40);
+        let ns = monotonicNs() - t0;
+        var history = loadHistory(path);
+        history.push(ns);
+        if (history.length() > 5) {
+            history = history[history.length() - 5:];
+        }
+        let asAny: list[Any] = [h for h in history];
+        writeText(path, stringify(asAny));
+        let trend = (history[history.length() - 1] - history[0]) * 100 // history[0];
+        println(i"run {$ run $}: {$ ns // 1000 $} us, kept {$ history.length() $} runs, trend {$ trend $}% vs oldest");
+    }
+} finally {
+    removeDir(dir);
+}
+@@@END
+
+@@@ROW 9db4c85f-7d70-5ca4-a894-e0bbd32263dd
+@@@LOUP_TOPIC benchmark cases as structs holding function values
+@@@CHECK run
+@@@INSTRUCTION
+As a platform engineer I want an extensible production benchmark where each case is a struct with a name, a setup function and a measured function, so the image-resizing team can add a case without touching the runner.
+@@@EXPLANATION
+A struct field can hold a function value, so a case is plain data: `name: string`, `setup: fn(): list[int]` and `run: fn(list[int]): int`. The runner calls `setup` once outside the timed region, runs `run` once to get the checksum it prints, times `run` over the same prepared input, and prints a uniform line; adding a case means adding one struct to the list. Keeping setup separate from the measured function is the important design point, because it prevents input preparation from leaking into the timings. Two resizing strategies are registered: nearest-neighbour and a 2x2 box filter.
+@@@CODE
+@mode(host.scripted)
+
+from core.time import (timeIt);
+
+struct Case {
+    name: string;
+    setup: fn(): list[int];
+    run: fn(list[int]): int;
+}
+
+func image(): list[int] {
+    return [(x * 7 + y * 3) % 256 for y in 0..32 for x in 0..32];
+}
+
+func nearest(px: list[int]): int {
+    var sum = 0;
+    for (y in 0..16) {
+        for (x in 0..16) {
+            sum = sum + px[(y * 2) * 32 + x * 2];
+        }
+    }
+    return sum;
+}
+
+func box(px: list[int]): int {
+    var sum = 0;
+    for (y in 0..16) {
+        for (x in 0..16) {
+            let i = (y * 2) * 32 + x * 2;
+            sum = sum + (px[i] + px[i + 1] + px[i + 32] + px[i + 33]) // 4;
+        }
+    }
+    return sum;
+}
+
+let cases = [
+    Case(name = "nearest-neighbour", setup = image, run = nearest),
+    Case(name = "box-2x2", setup = image, run = box),
+];
+
+for (c in cases) {
+    let setup = c.setup;
+    let measured = c.run;
+    let input = setup();
+    let checksum = measured(input);
+    let d = timeIt(func(): void { measured(input); });
+    println(i"{$ c.name $}: checksum {$ checksum $}, {$ d.totalNanoseconds() // 1000 $} us");
+}
+@@@END
+
+@@@ROW a1d86b5e-ed62-5a38-9a51-40916a0fe605
+@@@LOUP_TOPIC str() vs interpolation in a hot serializer
+@@@CHECK run
+@@@INSTRUCTION
+Quick code-review example: our metrics serializer builds `name=value` lines with `name + "=" + str(value)`. A reviewer suggested `i"{$ name $}={$ value $}"`. Show a concise benchmark that settles which is cheaper and proves they produce the same text.
+@@@EXPLANATION
+Both forms produce the same string; interpolation converts each embedded value to text and concatenates the pieces, the `+` form does the same steps explicitly. The program checks equality on all 200 metrics first, then times each form and prints nanoseconds per line. Whatever the numbers say on this runtime, prefer the more readable form unless the difference is large on the real workload; the benchmark is what tells you whether it is.
+@@@CODE
+@mode(host.scripted)
+
+from core.time import (timeIt);
+
+let metrics = [(i"http_requests_{$ i % 7 $}", i * 13) for i in 0..200];
+
+func viaPlus(name: string, value: int): string {
+    return name + "=" + str(value);
+}
+
+func viaInterp(name: string, value: int): string {
+    return i"{$ name $}={$ value $}";
+}
+
+var same = true;
+for ((n, v) in metrics) {
+    if (viaPlus(n, v) != viaInterp(n, v)) {
+        same = false;
+    }
+}
+println(i"identical lines: {$ same $}, e.g. {$ viaInterp("cpu", 93) $}");
+println(i"plus + str():  "
+    + i"{$ timeIt(func(): void { for ((n, v) in metrics) { viaPlus(n, v); } }).totalNanoseconds() // 200 $} ns/line");
+println(i"interpolation: "
+    + i"{$ timeIt(func(): void { for ((n, v) in metrics) { viaInterp(n, v); } }).totalNanoseconds() // 200 $} ns/line");
+@@@END
+
+@@@ROW ae4b5248-7990-5f04-a13b-3deda75305de
+@@@LOUP_TOPIC shared class fixtures leaking state between benchmark runs
+@@@CHECK run
+@@@INSTRUCTION
+From a code review: a benchmark of an inventory reservation system builds one `Warehouse` object and passes it to both the "old" and the "new" reservation strategy. The second strategy always looks faster. Debug it and show the safe fix.
+@@@EXPLANATION
+Class instances are references: both strategies receive the same `Warehouse`, so the first one reserves stock and the second runs against a nearly empty warehouse where most reservations fail fast. The tell-tale sign in the program's first half is that the two strategies report different numbers of successful reservations. The fix is to build a fresh fixture for each strategy with a factory function, after which both see identical starting stock, reserve the same number of items, and the timing comparison becomes meaningful. Each strategy takes the warehouse with the `edits` verb, because `reserve` is a `modifier`, so the call sites show which object is being changed. Structs would have been copied automatically; classes need the explicit fresh instance.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+class Warehouse {
+    pub var stock: dict[string, int] = {};
+
+    pub modifier func reserve(sku: string, qty: int): bool {
+        let have = this.stock.get(sku) ?? 0;
+        if (have < qty) {
+            return false;
+        }
+        this.stock[sku] = have - qty;
+        return true;
+    }
+}
+
+func freshWarehouse(): Warehouse {
+    let w = Warehouse();
+    safe {
+        for (i in 0..10) {
+            w.stock[i"sku{$ i $}"] = 50;
+        }
+    }
+    return w;
+}
+
+func strategy(edits w: Warehouse, label: string): void {
+    var ok = 0;
+    let t0 = monotonicNs();
+    safe {
+        for (i in 0..200) {
+            if (w.reserve(i"sku{$ i % 10 $}", 2)) {
+                ok = ok + 1;
+            }
+        }
+    }
+    println(i"  {$ label $}: {$ ok $} reservations, {$ (monotonicNs() - t0) // 1000 $} us");
+}
+
+println("buggy: one Warehouse shared by both strategies");
+let common = freshWarehouse();
+safe {
+    strategy(edits: common, "old");
+    strategy(edits: common, "new");
+}
+
+println("fixed: a fresh Warehouse per strategy");
+let forOld = freshWarehouse();
+let forNew = freshWarehouse();
+safe {
+    strategy(edits: forOld, "old");
+    strategy(edits: forNew, "new");
+}
+@@@END
+
+@@@ROW b00a7daf-60dc-5fe3-9468-6ddef7134dab
+@@@LOUP_TOPIC per-route profiler spans around web handlers
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic example of wrapping every route handler of a small web app (`/products`, `/cart`, `/checkout`) in a `debug.profiler` span named after the route, so one report at the end shows calls and time per route.
+@@@EXPLANATION
+`Profiler.time(name, action)` is the idiomatic wrapper: it opens a span with the route as its name, runs the handler and always closes the span. The dispatcher takes the profiler with the `edits` verb, because recording into it changes it, and is called inside `safe`. After 120 simulated requests, `report()` gives one line per route with the call count and total time, sorted by total time, which answers "which route costs the most overall" in one place. The handlers are deterministic so the call counts are exact.
+@@@CODE
+@mode(host.scripted)
+
+from debug.profiler import (Profiler);
+
+let handlers: dict[string, fn(int): int] = {"/products": func(n: int): int {
+    var s = 0;
+    for (i in 0..30) {
+        s = s + i * n;
+    }
+    return s;
+}, "/cart": func(n: int): int {
+    var s = 0;
+    for (i in 0..60) {
+        s = s + i;
+    }
+    return s;
+}, "/checkout": func(n: int): int {
+    var s = 0;
+    for (i in 0..150) {
+        s = s + i % 7;
+    }
+    return s;
+},};
+
+safe func dispatch(edits p: Profiler, route: string, n: int): void {
+    let h = handlers[route];
+    p.time(route, func(): void {
+        h(n);
+    });
+}
+
+let p = Profiler();
+let routes = ["/products", "/products", "/cart", "/products", "/checkout", "/cart"];
+safe {
+    for (n in 0..120) {
+        dispatch(edits: p, routes[n % routes.length()], n);
+    }
+}
+
+println(p.report());
+@@@END
+
+@@@ROW b4a5c3c0-5267-5546-8ac3-c08672dd5844
+@@@LOUP_TOPIC keeping the slowest request IDs while benchmarking
+@@@CHECK run
+@@@INSTRUCTION
+Tail latency on our busy API is hard to pin down. Maintainably, while benchmarking 300 requests, keep the IDs of the three slowest requests (not all timings) so they can be looked up in the logs afterwards.
+@@@EXPLANATION
+Averages say a tail exists; request IDs say which requests to investigate. The program keeps a small sorted list of at most three `(ns, requestId)` tuples, inserting a new sample only if it is slower than the current third-slowest, so memory stays constant however many requests run. A few requests carry an oversized payload, so they surface as the slowest, and their IDs are printed with their times. Keeping this logic in one small function makes it reusable in any benchmark that needs "top-N slowest".
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+func keepSlowest(edits top: list[(int, string)], ns: int, id: string, limit: int): void {
+    if (top.length() == limit and ns <= top[limit - 1].0) {
+        return;
+    }
+    top.push((ns, id));
+    top.sort(func(a: (int, string), b: (int, string)) => b.0 - a.0);
+    if (top.length() > limit) {
+        top.pop();
+    }
+}
+
+func handle(payload: int): int {
+    var acc = 0;
+    for (i in 0..payload) {
+        acc = (acc + i) % 1009;
+    }
+    return acc;
+}
+
+var slowest: list[(int, string)] = [];
+for (n in 0..300) {
+    let id = i"req-{$ 7000 + n $}";
+    let payload = if (n % 97 == 13) {
+        2000
+    } else {
+        40
+    };
+    let t0 = monotonicNs();
+    handle(payload);
+    keepSlowest(edits: slowest, monotonicNs() - t0, id, 3);
+}
+
+for ((ns, id) in slowest) {
+    println(i"{$ id $}: {$ ns // 1000 $} us");
+}
+@@@END
+
+@@@ROW c7d6eedc-c13c-5721-8d21-e20ad35e0fdb
+@@@LOUP_TOPIC chunked parallel CRC with a verified combine step
+@@@HOST_SIDE a benchmark harness that runs on the development host to measure the routine before it is ported
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative example of parallelizing the checksum of a 4 KiB firmware image across four workers on a device with very little memory, where each worker checks one 1 KiB chunk and the final value must match the serial checksum. The benchmark harness runs on the development host.
+@@@EXPLANATION
+The checksum is a simple sum of `byte * (position + 1)` modulo a prime, which splits cleanly: each chunk's contribution can be computed independently from its offset, and the chunk results are added. Each worker receives only its offset and computes its bytes from the same deterministic formula, so no worker holds more than its own 1 KiB and no image copy is passed around. The main script awaits the four tasks in order, sums their results, and compares with the serial checksum before printing either timing.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+let MOD = 1000003;
+
+func imageByte(pos: int): int {
+    return (pos * 131 + 17) % 256;
+}
+
+func chunkSum(offset: int, size: int): int {
+    var s = 0;
+    for (pos in offset..(offset + size)) {
+        s = (s + imageByte(pos) * (pos + 1)) % MOD;
+    }
+    return s;
+}
+
+let size = 4096;
+let s0 = monotonicNs();
+let serial = chunkSum(0, size);
+let serialNs = monotonicNs() - s0;
+let p0 = monotonicNs();
+var tasks: list[Task[int]] = [];
+for (k in 0..4) {
+    let offset = k * 1024;
+    tasks.push(spawnBlocking(func() => chunkSum(offset, 1024)));
+}
+
+var combined = 0;
+for (t in tasks) {
+    combined = (combined + await t) % MOD;
+}
+
+let parallelNs = monotonicNs() - p0;
+println(i"serial {$ serial $}, combined {$ combined $}, match {$ serial == combined $}");
+println(i"serial {$ serialNs // 1000 $} us, 4 workers {$ parallelNs // 1000 $} us");
+@@@END
+
+@@@ROW daf43d7d-3c26-5962-ab47-f89f1eb20526
+@@@LOUP_TOPIC orchestrating async stages with retries kept out of the timings
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust async benchmark for a document-ingest pipeline where the "fetch" stage fails transiently every few calls. Retries should happen, but the report must separate time spent in successful attempts from time wasted on failed ones.
+@@@EXPLANATION
+A transient failure that is retried still costs time, and folding it into the success timing makes the stage look slower without explaining why. The orchestrator wraps each fetch in a retry loop: every attempt is timed, a failed attempt (a `RuntimeError` from the simulated fetch) adds its time to a "wasted" total and increments a retry counter, and a successful one adds to the "useful" total. The program processes 12 documents, allowing up to three attempts each, and prints useful time, wasted time and the retry count. A document that fails three times would be reported as failed rather than retried forever.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+var calls = 0;
+
+async func fetchDoc(id: int): Task[string] {
+    calls = calls + 1;
+    var body = "";
+    for (i in 0..20) {
+        body = body + "x";
+    }
+    if (calls % 4 == 0) {
+        throw RuntimeError(i"connection reset while fetching doc {$ id $}");
+    }
+    return body;
+}
+
+var usefulNs = 0;
+var wastedNs = 0;
+var retries = 0;
+var failed = 0;
+for (id in 0..12) {
+    var done = false;
+    var tries = 0;
+    while (not done and tries < 3) {
+        tries = tries + 1;
+        let t0 = monotonicNs();
+        try {
+            await fetchDoc(id);
+            usefulNs = usefulNs + (monotonicNs() - t0);
+            done = true;
+        } catch (RuntimeError as e) {
+            wastedNs = wastedNs + (monotonicNs() - t0);
+            retries = retries + 1;
+        }
+    }
+    if (not done) {
+        failed = failed + 1;
+    }
+}
+
+println(i"useful fetch time {$ usefulNs // 1000 $} us, wasted on failures {$ wastedNs // 1000 $} us");
+println(i"{$ retries $} retries, {$ failed $} documents failed");
+@@@END
+
+@@@ROW e04f92db-c32b-50be-b7c9-292a757986fb
+@@@LOUP_TOPIC accuracy vs speed sweeps of lookup-table sizes
+@@@HOST_SIDE a benchmark harness that runs on the development host to measure the routine before it is ported
+@@@CHECK run
+@@@INSTRUCTION
+For an embedded motor controller, benchmark and compare sine lookup tables of 16, 64 and 256 entries with a 5th-order polynomial, reporting both the worst-case error and the time per evaluation, so we can pick a table size that scales to our accuracy needs. The benchmark harness runs on the development host.
+@@@EXPLANATION
+On embedded targets the table size is a memory-versus-accuracy decision, so the benchmark reports both axes. Each table holds sine values for one full turn and is indexed by the angle scaled to the table length, with no interpolation; the polynomial uses `x - x^3/6 + x^5/120` after reducing the angle to [-π, π]. The program measures the maximum absolute error against a 12-term Taylor reference (accurate to well below the errors being compared) over 200 angles and the time per evaluation for each method. Larger tables are just as fast to read but cost memory, and the error falls roughly in proportion to the table size.
+@@@CODE
+@mode(host.scripted)
+
+from core.math import (PI);
+from core.time import (timeIt);
+
+func buildTable(size: int): list[float] {
+    return [sin(2.0 * PI * (i as float) / (size as float)) for i in 0..size];
+}
+
+func tableSin(t: list[float], x: float): float {
+    let idx = ((x / (2.0 * PI)) * (t.length() as float)) as int;
+    return t[idx % t.length()];
+}
+
+func polySin(x: float): float {
+    let y = if (x > PI) {
+        x - 2.0 * PI
+    } else {
+        x
+    };
+    let y3 = y * y * y;
+    return y - y3 / 6.0 + y3 * y * y / 120.0;
+}
+
+## Reference sine: range-reduced Taylor series with 12 terms.
+func sin(x: float): float {
+    var y = x;
+    while (y > PI) {
+        y = y - 2.0 * PI;
+    }
+    while (y < -PI) {
+        y = y + 2.0 * PI;
+    }
+    var term = y;
+    var sum = y;
+    for (n in 1..12) {
+        term = -term * y * y / (((2 * n) * (2 * n + 1)) as float);
+        sum = sum + term;
+    }
+    return sum;
+}
+
+let angles = [2.0 * PI * (i as float) / 200.0 for i in 0..200];
+
+func report(label: string, f: fn(float): float): void {
+    var worst = 0.0;
+    for (a in angles) {
+        let e = f(a) - sin(a);
+        let abs = if (e < 0.0) {
+            -e
+        } else {
+            e
+        };
+        if (abs > worst) {
+            worst = abs;
+        }
+    }
+    let d = timeIt(func(): void {
+        for (a in angles) {
+            f(a);
+        }
+    });
+    println(i"{$ label $}: max error {$ worst $}, {$ d.totalNanoseconds() // angles.length() $} ns/eval");
+}
+
+for (n in [16, 64, 256]) {
+    let t = buildTable(n);
+    report(i"table {$ n $}", func(x: float): float {
+        return tableSin(t, x);
+    });
+}
+
+report("polynomial", polySin);
+@@@END
+
+@@@ROW ec6a7927-3842-5608-9dd4-84149f0d9a28
+@@@LOUP_TOPIC declarative load phases (ramp, steady, spike)
+@@@CHECK run
+@@@INSTRUCTION
+Describe a load test for a ticketing web server declaratively, as a list of phases (ramp-up 20 requests, steady 60, spike 120, each with a payload size), and an orchestrator that runs them in order and reports mean latency per phase.
+@@@EXPLANATION
+The scenario is data: each `Phase` struct has a name, a request count and a payload size, and the orchestrator is one loop that expands any list of phases into requests. Changing the scenario, for example adding a cool-down, means editing the list, not the code. Per-phase reporting matters because a server can look fine on average while degrading during the spike. The handler cost grows with payload size, so the spike phase is visibly slower per request.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+struct Phase {
+    name: string;
+    requests: int;
+    payload: int;
+}
+
+let scenario = [
+    Phase(name = "ramp-up", requests = 20, payload = 10),
+    Phase(name = "steady", requests = 60, payload = 20),
+    Phase(name = "spike", requests = 120, payload = 60),
+];
+
+func sellTicket(payload: int, n: int): int {
+    var seat = n;
+    for (i in 0..payload) {
+        seat = (seat * 7 + i) % 500;
+    }
+    return seat;
+}
+
+var served = 0;
+for (phase in scenario) {
+    let t0 = monotonicNs();
+    for (n in 0..phase.requests) {
+        sellTicket(phase.payload, n);
+        served = served + 1;
+    }
+    let mean = (monotonicNs() - t0) // phase.requests;
+    println(i"{$ phase.name $}: {$ phase.requests $} requests, mean {$ mean $} ns");
+}
+println(i"total served: {$ served $}");
+@@@END
+
+@@@ROW fdc7d337-47bb-537e-bab1-12224a35d93e
+@@@LOUP_TOPIC hoisting a lowercase conversion out of header matching
+@@@CHECK run
+@@@INSTRUCTION
+Concise example, please: our proxy matches each incoming header name against 8 known names case-insensitively by calling `toLowerCase()` on both sides inside the comparison loop. Show the optimization and a benchmark proving it's faster and still correct.
+@@@EXPLANATION
+Lower-casing the incoming name once, and the known names once at start-up, removes repeated conversions from the inner loop. The program builds a lower-cased copy of the known list at start-up, compares both versions on 200 header names (checking every lookup agrees), and prints the time per lookup for each.
+@@@CODE
+@mode(host.scripted)
+
+from core.time import (timeIt);
+
+let known = [
+    "Content-Type",
+    "Content-Length",
+    "Host",
+    "Accept",
+    "User-Agent",
+    "Cookie",
+    "Authorization",
+    "X-Request-Id",
+];
+let knownLower = [k.toLowerCase() for k in known];
+let incoming = [["HOST", "accept", "X-REQUEST-ID", "x-forwarded-for"][i % 4] for i in 0..200];
+
+func slowFind(name: string): int {
+    for (i in 0..known.length()) {
+        if (known[i].toLowerCase() == name.toLowerCase()) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+func fastFind(name: string): int {
+    let lower = name.toLowerCase();
+    for (i in 0..knownLower.length()) {
+        if (knownLower[i] == lower) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+println(i"all lookups agree: {$ incoming.all(func(h: string) => slowFind(h) == fastFind(h)) $}");
+println(i"slow: {$ timeIt(func(): void { for (h in incoming) { slowFind(h); } }).totalNanoseconds() // 200 $} "
+    + i"ns/lookup");
+println(i"fast: {$ timeIt(func(): void { for (h in incoming) { fastFind(h); } }).totalNanoseconds() // 200 $} "
+    + i"ns/lookup");
+@@@END
+
+@@@ROW 08d765a3-95da-5a11-a351-5d035aecae0a
+@@@LOUP_TOPIC unit tests for a pure merge of per-worker benchmark summaries
+@@@CHECK test
+@@@TEST_NAME merge_summaries
+@@@INSTRUCTION
+Write unit tests for `mergeSummaries`, the pure function that combines per-worker timing summaries (count, total, min, max) in our parallel benchmark harness. It must be order-independent, treat an empty summary as identity, and never need more memory than the summaries themselves.
+@@@EXPLANATION
+Because the parallel harness relies on workers returning summaries and the main thread folding them, the fold's correctness is what makes the whole design thread-safe and memory-light, so it deserves direct tests. The test file defines `Summary` as a struct and `mergeSummaries` as a pure function, then checks the identity element, commutativity (merging in either order gives the same fields; structs compare by value with `==`), associativity over three summaries, and that min and max come from the right inputs. Each test is an argument-less `test_…` function using `debug.assert`, so `loup test --strict` runs them.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+struct Summary {
+    count: int;
+    total: int;
+    lo: int;
+    hi: int;
+}
+
+let EMPTY = Summary(count = 0, total = 0, lo = 9223372036854775807, hi = 0);
+
+func mergeSummaries(a: Summary, b: Summary): Summary {
+    return Summary(
+        count = a.count + b.count,
+        total = a.total + b.total,
+        lo = if (a.lo < b.lo) { a.lo } else { b.lo },
+        hi = if (a.hi > b.hi) { a.hi } else { b.hi },
+    );
+}
+
+let w1 = Summary(count = 3, total = 300, lo = 80, hi = 120);
+let w2 = Summary(count = 2, total = 500, lo = 200, hi = 300);
+let w3 = Summary(count = 1, total = 50, lo = 50, hi = 50);
+
+func test_empty_is_identity(): void {
+    expect(mergeSummaries(EMPTY, w1) == w1, "EMPTY merged with w1 is w1");
+}
+
+func test_merge_is_commutative(): void {
+    expect(mergeSummaries(w1, w2) == mergeSummaries(w2, w1), "order of workers does not matter");
+}
+
+func test_merge_is_associative(): void {
+    let left = mergeSummaries(mergeSummaries(w1, w2), w3);
+    let right = mergeSummaries(w1, mergeSummaries(w2, w3));
+    expect(left == right, "grouping of merges does not matter");
+}
+
+func test_fields_are_combined(): void {
+    let all = mergeSummaries(mergeSummaries(w1, w2), w3);
+    expectEq(all.count, 6, "count");
+    expectEq(all.total, 850, "total");
+    expectEq(all.lo, 50, "min comes from w3");
+    expectEq(all.hi, 300, "max comes from w2");
+}
+@@@END
+
+@@@ROW 2ef9fe63-7dd7-5d1b-8618-a3d57a0c87a9
+@@@LOUP_TOPIC unit tests for a benchmark result formatter
+@@@CHECK test
+@@@TEST_NAME format_result
+@@@INSTRUCTION
+Our CLI benchmark prints results like `parse: 1.75 ms` or `lex: 830 ns`. Write concise unit tests for the `formatResult(name, ns)` serializer that picks ns, us or ms and keeps two decimals.
+@@@EXPLANATION
+The formatter is the part of the benchmark users actually read, and unit boundaries (999 ns versus 1,000 ns) are where such code goes wrong, so the tests pin those cases. `formatResult` uses integer arithmetic and `system.text.padStart` to render two decimal places without floating-point rounding surprises. The tests cover the nanosecond range, the exact microsecond boundary, a fractional microsecond value and a millisecond value, each with `expectEq` on the exact string.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from system.text import (padStart);
+
+func withUnit(value: int, scale: int, unit: string): string {
+    let whole = value // scale;
+    let hundredths = (value % scale) * 100 // scale;
+    return i"{$ whole $}.{$ padStart(str(hundredths), 2, "0") $} {$ unit $}";
+}
+
+func formatResult(name: string, ns: int): string {
+    if (ns < 1000) {
+        return i"{$ name $}: {$ ns $} ns";
+    }
+    if (ns < 1000000) {
+        return name + ": " + withUnit(ns, 1000, "us");
+    }
+    return name + ": " + withUnit(ns, 1000000, "ms");
+}
+
+func test_nanoseconds(): void {
+    expectEq(formatResult("lex", 830), "lex: 830 ns", "below 1 us");
+}
+
+func test_microsecond_boundary(): void {
+    expectEq(formatResult("hash", 1000), "hash: 1.00 us", "exactly 1 us");
+}
+
+func test_fractional_microseconds(): void {
+    expectEq(formatResult("hash", 2050), "hash: 2.05 us", "leading zero in hundredths");
+}
+
+func test_milliseconds(): void {
+    expectEq(formatResult("parse", 1750000), "parse: 1.75 ms", "milliseconds");
+}
+@@@END
+
+@@@ROW 3cc6fdc3-5700-54dc-b104-1723005e336a
+@@@LOUP_TOPIC unit tests for the split and combine steps of a parallel checksum
+@@@CHECK test
+@@@TEST_NAME parallel_checksum
+@@@INSTRUCTION
+In review, we're adding a parallel checksum for a benchmark: the input is split into ranges, each range is checksummed on its own `spawnBlocking` worker, and the partial results are combined. Write unit tests for the two parts reviewers worry about, the range splitting and the combine step, so that "parallel equals serial" is proven for even splits, uneven splits and an empty input.
+@@@EXPLANATION
+The thread-safety of the design rests on two pure functions: `chunkBounds` must cover every index exactly once with no overlap, and combining per-range checksums must equal the serial checksum. Both are plain functions, so they can be tested directly; test functions are ordinary synchronous functions, so the tests call the per-range function in a loop exactly as each worker would, rather than awaiting workers. The tests cover 1,000 items over 4 ranges, 1,003 items (the last range takes the remainder), the empty input, and the coverage property itself. The `spawnBlocking` wiring around these functions is then a thin layer with nothing left to get wrong.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+let MOD = 1000003;
+
+func rangeChecksum(xs: list[int], start: int, end: int): int {
+    var s = 0;
+    for (i in start..end) {
+        s = (s + xs[i] * 31) % MOD;
+    }
+    return s;
+}
+
+func chunkBounds(n: int, workers: int): list[(int, int)] {
+    let per = n // workers;
+    var bounds: list[(int, int)] = [];
+    for (w in 0..workers) {
+        let end = if (w == workers - 1) {
+            n
+        } else {
+            (w + 1) * per
+        };
+        bounds.push((w * per, end));
+    }
+    return bounds;
+}
+
+func combined(xs: list[int], workers: int): int {
+    var total = 0;
+    for ((start, end) in chunkBounds(xs.length(), workers)) {
+        total = (total + rangeChecksum(xs, start, end)) % MOD;
+    }
+    return total;
+}
+
+func test_even_split_matches_serial(): void {
+    let xs: list[int] = [(i * 7) % 1000 for i in 0..1000];
+    expectEq(combined(xs, 4), rangeChecksum(xs, 0, xs.length()), "1000 items over 4 ranges");
+}
+
+func test_uneven_split_matches_serial(): void {
+    let xs: list[int] = [(i * 13) % 997 for i in 0..1003];
+    expectEq(combined(xs, 4), rangeChecksum(xs, 0, xs.length()), "1003 items over 4 ranges");
+}
+
+func test_empty_input(): void {
+    let xs: list[int] = [];
+    expectEq(combined(xs, 4), 0, "empty input");
+}
+
+func test_ranges_cover_every_index_once(): void {
+    var seen = [0 for i in 0..1003];
+    for ((start, end) in chunkBounds(1003, 4)) {
+        for (i in start..end) {
+            seen[i] = seen[i] + 1;
+        }
+    }
+    expect(seen.all(func(c: int) => c == 1), "each index in exactly one range");
+}
+@@@END
+
+@@@ROW 799c89e6-f269-54e3-ba9a-afd27f26b0be
+@@@LOUP_TOPIC unit tests for a nearest-rank percentile helper
+@@@CHECK test
+@@@TEST_NAME percentile
+@@@INSTRUCTION
+Write short unit tests for the `percentile(samples, p)` helper our web load tester uses for p50/p95/p99 latency, including unsorted input and a single-sample list.
+@@@EXPLANATION
+Percentiles drive the performance goals of a web service, so the helper must be exact. This one uses the nearest-rank definition on a sorted copy (lists are values, so sorting the copy leaves the caller's samples alone, which a test also checks). The tests cover p50 and p95 on 1..100, unsorted input, a single sample (every percentile is that sample), and the "input not modified" property.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func percentile(samples: list[int], p: int): int {
+    var sorted = samples;
+    sorted.sort(func(a: int, b: int) => a - b);
+    let rank = (p * sorted.length() + 99) // 100;
+    let index = if (rank < 1) { 0 } else { rank - 1 };
+    return sorted[index];
+}
+
+func test_p50_and_p95_of_1_to_100(): void {
+    let xs = [i for i in 1..101];
+    expectEq(percentile(xs, 50), 50, "p50");
+    expectEq(percentile(xs, 95), 95, "p95");
+}
+
+func test_unsorted_input(): void {
+    expectEq(percentile([90, 10, 50, 30, 70], 50), 50, "median of unsorted list");
+}
+
+func test_single_sample(): void {
+    expectEq(percentile([42], 99), 42, "p99 of one sample");
+}
+
+func test_input_is_not_modified(): void {
+    let xs = [3, 1, 2];
+    percentile(xs, 50);
+    expectEq(xs.join(","), "3,1,2", "caller's order kept");
+}
+@@@END
+
+@@@ROW 7e701a8c-a840-593c-9eaa-a0700c06b56b
+@@@LOUP_TOPIC testing a benchmark CLI's argument validation
+@@@CHECK test
+@@@TEST_NAME bench_args
+@@@INSTRUCTION
+Our benchmark CLI accepts `--iterations N`; a bad value once caused a divide-by-zero crash in production. Write unit tests for `parseIterations` (which returns a `Result`) and for `requirePositive` (which throws `ValueError`) so the debugging fix stays fixed.
+@@@EXPLANATION
+The crash came from accepting `0`, so the tests pin every rejection path: missing value, non-numeric value, zero and negative values, plus the happy path. `parseIterations` returns `Result[int, string]` and the tests inspect it with `match` (directly, and through a small `rejected` helper); `requirePositive` is the throwing variant used deeper in the code, tested with `expectThrows`, which returns the caught exception so its message can be checked too. Keeping these as a `_test.lpscr` file means `loup test --strict` runs them in CI.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+from system.text import (parseInt);
+
+func requirePositive(n: int): int {
+    if (n <= 0) {
+        throw ValueError(i"iterations must be positive, got {$ n $}");
+    }
+    return n;
+}
+
+func parseIterations(argv: list[string]): Result[int, string] {
+    let at = argv.indexOf("--iterations");
+    if (at < 0) {
+        return Ok(100);
+    }
+    if (at + 1 >= argv.length()) {
+        return Err("--iterations needs a value");
+    }
+    let n = parseInt(argv[at + 1])?;
+    if (n <= 0) {
+        return Err(i"iterations must be positive, got {$ n $}");
+    }
+    return Ok(n);
+}
+
+func test_default_when_flag_absent(): void {
+    expectEq(parseIterations([]).unwrap(), 100, "default");
+}
+
+func test_valid_value(): void {
+    expectEq(parseIterations(["--iterations", "250"]).unwrap(), 250, "explicit value");
+}
+
+func rejected(r: Result[int, string]): bool {
+    return match r {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+}
+
+func test_rejects_zero_and_negative(): void {
+    expect(rejected(parseIterations(["--iterations", "0"])), "zero rejected");
+    expect(rejected(parseIterations(["--iterations", "-5"])), "negative rejected");
+}
+
+func test_rejects_missing_and_non_numeric(): void {
+    match parseIterations(["--iterations"]) {
+        Ok(_) => expect(false, "missing value must fail"),
+        Err(msg) => expectEq(msg, "--iterations needs a value", "message"),
+    }
+    expect(rejected(parseIterations(["--iterations", "lots"])), "non-numeric rejected");
+}
+
+func test_require_positive_throws(): void {
+    let e = expectThrows(func(): void {
+        requirePositive(0);
+    }, "requirePositive(0)");
+    expectEq(e.message, "iterations must be positive, got 0", "error message");
+}
+@@@END
+
+@@@ROW 8adb7bf4-22be-58e2-90bb-05eaa1dd77af
+@@@LOUP_TOPIC unit tests for a running-statistics class with expectNear
+@@@CHECK test
+@@@TEST_NAME running_stats
+@@@INSTRUCTION
+Our performance library ships a `RunningStats` class (Welford's algorithm) that benchmarks use for mean and standard deviation. Write unit tests that check it against hand-computed values, including the single-sample and constant-input cases.
+@@@EXPLANATION
+Floating-point results should be compared with a tolerance, which is what `debug.assert.expectNear(actual, expected, tolerance, context)` does. `RunningStats.add` is a `modifier`, so the tests call it inside `safe`. The cases are a textbook data set (2, 4, 4, 4, 5, 5, 7, 9: mean 5, sample standard deviation about 2.138), a single sample (standard deviation 0 by definition here), and constant input (mean equals the constant, deviation 0). Each test builds its own instance, so no state leaks between tests.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq, expectNear);
+from core.math import (sqrt);
+
+class RunningStats {
+    pub var count: int = 0;
+    pub var mean: float = 0.0;
+    var m2: float = 0.0;
+
+    pub modifier func add(x: float): void {
+        this.count = this.count + 1;
+        let delta = x - this.mean;
+        this.mean = this.mean + delta / (this.count as float);
+        this.m2 = this.m2 + delta * (x - this.mean);
+    }
+
+    pub func stddev(): float {
+        if (this.count < 2) {
+            return 0.0;
+        }
+        return sqrt(this.m2 / ((this.count - 1) as float));
+    }
+}
+
+func feed(xs: list[float]): RunningStats {
+    let s = RunningStats();
+    safe {
+        for (x in xs) {
+            s.add(x);
+        }
+    }
+    return s;
+}
+
+func test_textbook_values(): void {
+    let s = feed([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
+    expectEq(s.count, 8, "count");
+    expectNear(s.mean, 5.0, 0.000001, "mean");
+    expectNear(s.stddev(), 2.13809, 0.0001, "sample stddev");
+}
+
+func test_single_sample(): void {
+    let s = feed([1250.0]);
+    expectNear(s.mean, 1250.0, 0.000001, "mean of one");
+    expectNear(s.stddev(), 0.0, 0.000001, "stddev of one");
+}
+
+func test_constant_input(): void {
+    let s = feed([800.0, 800.0, 800.0, 800.0]);
+    expectNear(s.stddev(), 0.0, 0.000001, "no spread");
+}
+@@@END
+
+@@@ROW c7dd5bb3-a668-5bb3-8b4f-d6025e0ddcc7
+@@@LOUP_TOPIC unit tests for a regression-threshold check
+@@@CHECK test
+@@@TEST_NAME regression_check
+@@@INSTRUCTION
+Write concise tests for `isRegression(baselineNs, currentNs, tolerancePct)`, the function our review bot uses to flag slow PRs. Pin the boundary: exactly at the tolerance is not a regression, one nanosecond over is.
+@@@EXPLANATION
+Threshold checks fail at their boundaries, so the tests target them directly. The function compares with integer arithmetic (`current * 100 > baseline * (100 + tolerance)`) to avoid float rounding at the edge. The tests cover a faster run, a run exactly at +10%, a run one nanosecond over, and a zero tolerance.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect);
+
+func isRegression(baselineNs: int, currentNs: int, tolerancePct: int): bool {
+    return currentNs * 100 > baselineNs * (100 + tolerancePct);
+}
+
+func test_faster_is_fine(): void {
+    expect(not isRegression(1000, 900, 10), "faster run");
+}
+
+func test_exactly_at_tolerance_is_fine(): void {
+    expect(not isRegression(1000, 1100, 10), "exactly +10%");
+}
+
+func test_just_over_tolerance_regresses(): void {
+    expect(isRegression(1000, 1101, 10), "one ns over +10%");
+}
+
+func test_zero_tolerance(): void {
+    expect(isRegression(1000, 1001, 0), "any slowdown with 0% tolerance");
+}
+@@@END
+
+@@@ROW ce55dfe1-e5d4-5594-a06e-f87dc3c0ca47
+@@@LOUP_TOPIC unit tests for a fixed-bucket latency histogram class
+@@@CHECK test
+@@@TEST_NAME histogram
+@@@INSTRUCTION
+Write tests for the fixed-size `Histogram` our memory-constrained benchmark uses (bucket upper bounds 100, 1,000 and 10,000 ns plus an overflow bucket). Validate bucket placement at the bounds, the overflow bucket, and that its storage never grows no matter how many samples are added.
+@@@EXPLANATION
+A histogram's contract is "a constant number of counters, each sample in exactly one bucket", so the tests check placement at and just above each bound, that oversized samples land in the overflow bucket, and that `bucketCount()` stays 4 after 1,000 samples. `record` is a `modifier`, called inside `safe`. The bucket list is compared via `join`, which compares the contents explicitly. New bounds can be added by extending the bounds list, which the tests would then cover by the same pattern.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+class Histogram {
+    let bounds: list[int] = [100, 1000, 10000];
+    pub var counts: list[int] = [0, 0, 0, 0];
+
+    pub modifier func record(ns: int): void {
+        var b = 0;
+        while (b < this.bounds.length() and ns > this.bounds[b]) {
+            b = b + 1;
+        }
+        this.counts[b] = this.counts[b] + 1;
+    }
+
+    pub func bucketCount(): int {
+        return this.counts.length();
+    }
+}
+
+func test_bounds_are_inclusive(): void {
+    let h = Histogram();
+    safe {
+        h.record(100);
+        h.record(101);
+        h.record(1000);
+        h.record(10000);
+    }
+    expectEq(h.counts.join(","), "1,2,1,0", "bucket placement at bounds");
+}
+
+func test_overflow_bucket(): void {
+    let h = Histogram();
+    safe {
+        h.record(250000);
+    }
+    expectEq(h.counts[3], 1, "overflow bucket");
+}
+
+func test_storage_is_fixed(): void {
+    let h = Histogram();
+    safe {
+        for (i in 0..1000) {
+            h.record(i * 37);
+        }
+    }
+    expectEq(h.bucketCount(), 4, "still four counters");
+    expectEq(h.counts[0] + h.counts[1] + h.counts[2] + h.counts[3], 1000, "every sample counted once");
+}
+@@@END
+
+@@@ROW e2472d09-23e5-54bd-8b4d-12dde0b810f6
+@@@LOUP_TOPIC testing a boot-phase budget checker with Profiler.manual
+@@@HOST_SIDE a benchmark harness that runs on the development host to measure the routine before it is ported
+@@@CHECK test
+@@@TEST_NAME boot_budget
+@@@INSTRUCTION
+Write unit tests for the function that checks embedded boot phases against their cycle budgets. The phases are recorded with `debug.profiler`, and I need the tests to be exact and repeatable on any CI machine. The benchmark harness runs on the development host.
+@@@EXPLANATION
+`Profiler.manual()` starts its clock at zero and advances it only through `advanceClock(ns)`, so a test can stage exactly the phase durations it needs and the checker sees the same numbers on every machine. `overBudget(profiler, budgets)` walks `samples()` and returns the names whose total exceeds their budget, plus any phase with no budget at all. The tests cover all phases within budget, one phase over, and an unbudgeted phase.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from debug.profiler import (Profiler);
+
+func overBudget(p: Profiler, budgets: dict[string, int]): list[string] {
+    var bad: list[string] = [];
+    for (s in p.samples()) {
+        let limit = budgets.get(s.name) ?? -1;
+        if (limit < 0 or s.totalNanos > limit) {
+            bad.push(s.name);
+        }
+    }
+    return bad;
+}
+
+func staged(phases: list[(string, int)]): Profiler {
+    let p = Profiler.manual();
+    safe {
+        for ((name, cost) in phases) {
+            p.time(name, func(): void {
+                p.advanceClock(cost);
+            });
+        }
+    }
+    return p;
+}
+
+let budgets: dict[string, int] = {"clocks": 1000, "gpio": 500, "selftest": 5000};
+
+func test_all_within_budget(): void {
+    let p = staged([("clocks", 900), ("gpio", 500), ("selftest", 4000)]);
+    expectEq(overBudget(p, budgets).length(), 0, "no phase over budget");
+}
+
+func test_one_phase_over(): void {
+    let p = staged([("clocks", 900), ("gpio", 501), ("selftest", 4000)]);
+    expectEq(overBudget(p, budgets).join(","), "gpio", "gpio over by 1 ns");
+}
+
+func test_unbudgeted_phase_is_reported(): void {
+    let p = staged([("clocks", 10), ("radio", 10)]);
+    expectEq(overBudget(p, budgets).join(","), "radio", "radio has no budget");
+}
+@@@END
+
+@@@ROW fd70f138-0863-5f8c-8309-a610d7885661
+@@@LOUP_TOPIC unit tests for a fixed-window rolling average
+@@@CHECK test
+@@@TEST_NAME rolling_window
+@@@INSTRUCTION
+Write unit tests for `RollingWindow`, a memory-efficient rolling average of the last N latency samples used in our kernel-bypass network benchmarks. Test the partially filled window, wrap-around, and that old samples really fall out.
+@@@EXPLANATION
+The window keeps N slots, a write index and a running sum, so its correctness depends on subtracting exactly the sample being overwritten. The tests check the average before the window is full (divide by the number of samples seen, not by N), the average right after the first wrap-around, and that a large early sample has no influence once N newer samples have arrived. `push` is a `modifier`, called in `safe`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+class RollingWindow {
+    var slots: list[int];
+    var next: int = 0;
+    var filled: int = 0;
+    var sum: int = 0;
+
+    new(size: int) {
+        this.slots = [0 for i in 0..size];
+    }
+
+    pub modifier func push(ns: int): void {
+        this.sum = this.sum - this.slots[this.next] + ns;
+        this.slots[this.next] = ns;
+        this.next = (this.next + 1) % this.slots.length();
+        if (this.filled < this.slots.length()) {
+            this.filled = this.filled + 1;
+        }
+    }
+
+    pub func average(): int {
+        if (this.filled == 0) {
+            return 0;
+        }
+        return this.sum // this.filled;
+    }
+}
+
+func test_partial_window(): void {
+    let w = RollingWindow(4);
+    safe {
+        w.push(10);
+        w.push(20);
+    }
+    expectEq(w.average(), 15, "average of two samples");
+}
+
+func test_wrap_around(): void {
+    let w = RollingWindow(3);
+    safe {
+        for (ns in [10, 20, 30, 40]) {
+            w.push(ns);
+        }
+    }
+    expectEq(w.average(), 30, "average of 20, 30, 40");
+}
+
+func test_old_spike_falls_out(): void {
+    let w = RollingWindow(3);
+    safe {
+        for (ns in [9000, 5, 5, 5]) {
+            w.push(ns);
+        }
+    }
+    expectEq(w.average(), 5, "spike no longer in window");
+}
+@@@END
+
+@@@ROW 0345cfd7-2ba4-50be-b2e0-7a0a298e79f0
+@@@LOUP_TOPIC per-worker warm-up before timing in parallel benchmarks
+@@@CHECK run
+@@@INSTRUCTION
+Write a performant multi-threaded benchmark snippet for a JSON field extractor where each `spawnBlocking` worker warms up on its own before timing, instead of the current code that times the very first calls on every worker. Report each worker's first-call time next to its steady-state time.
+@@@EXPLANATION
+Every worker pays its own first-call costs, so timing from the first call inflates each worker's numbers; the refactor makes the warm-up part of the worker. Each worker runs the extractor untimed a few times, then times a batch and returns `(firstCallNs, steadyNsPerCall)`. Reporting the first-call time alongside shows how much the warm-up removed. Workers capture only their input string, a value, so they share nothing.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+func extract(doc: string, field: string): string {
+    let key = "\"" + field + "\":";
+    let at = doc.indexOf(key);
+    if (at < 0) {
+        return "";
+    }
+    let rest = doc.substring(at + key.length(), doc.length());
+    let end = rest.indexOf(",");
+    return if (end < 0) {
+        rest
+    } else {
+        rest.substring(0, end)
+    };
+}
+
+func worker(doc: string): (int, int) {
+    let f0 = monotonicNs();
+    extract(doc, "total");
+    let first = monotonicNs() - f0;
+    for (i in 0..5) {
+        extract(doc, "total");
+    }
+    let n = 100;
+    let t0 = monotonicNs();
+    for (i in 0..n) {
+        extract(doc, "total");
+    }
+    return (first, (monotonicNs() - t0) // n);
+}
+
+let docs = ["{\"id\":" + str(w) + ",\"total\":" + str(w * 100) + ",\"ok\":true}" for w in 0..4];
+var tasks: list[Task[(int, int)]] = [];
+for (d in docs) {
+    tasks.push(spawnBlocking(func() => worker(d)));
+}
+
+var w = 0;
+for (t in tasks) {
+    let (first, steady) = await t;
+    println(i"worker {$ w $}: first call {$ first $} ns, steady {$ steady $} ns/call");
+    w = w + 1;
+}
+@@@END
+
+@@@ROW 1d521538-514f-5b93-bb3b-0386f9e58570
+@@@LOUP_TOPIC validating a benchmark report's JSON shape
+@@@CHECK run
+@@@INSTRUCTION
+Write a maintainable snippet for our CLI's `bench --check-report` mode: given a JSON benchmark report, validate that it has a `results` array whose entries each have a string `case` and a positive integer `ns`, and print every problem found rather than stopping at the first.
+@@@EXPLANATION
+Reports feed dashboards and regression bots, so a malformed one should be caught where it is produced. `system.json.parse` returns a `Result` holding an `Any`; the validator narrows step by step with `as?` (to `dict[string, Any]`, `list[Any]`, `string`, `int`), handling each `Option` with `match` or `??`, and records a message for each failure, so the output lists every problem at once. The program validates a good report and a bad one with three different defects. Collecting problems into a list keeps the validator easy to extend with new rules.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (parse);
+
+func validateReport(text: string): list[string] {
+    var problems: list[string] = [];
+    let doc = match parse(text) {
+        Ok(v) => v,
+        Err(e) => {
+            return [i"not JSON: {$ e $}"];
+        },
+    };
+    let top = match doc as? dict[string, Any] {
+        Some(t) => t,
+        None => {
+            return ["top level must be an object"];
+        },
+    };
+    let entries = match (top.get("results") ?? "missing") as? list[Any] {
+        Some(e) => e,
+        None => {
+            return ["'results' must be an array"];
+        },
+    };
+    let noFields: dict[string, Any] = {};
+    var i = 0;
+    for (entry in entries) {
+        let obj = (entry as? dict[string, Any]) ?? noFields;
+        if (((obj.get("case") ?? 0) as? string) == None) {
+            problems.push(i"results[{$ i $}]: 'case' must be a string");
+        }
+        let ns = ((obj.get("ns") ?? "x") as? int) ?? -1;
+        if (ns <= 0) {
+            problems.push(i"results[{$ i $}]: 'ns' must be a positive integer");
+        }
+        i = i + 1;
+    }
+    return problems;
+}
+
+let good = "{\"results\": [{\"case\": \"parse\", \"ns\": 1200}, {\"case\": \"emit\", \"ns\": 300}]}";
+let bad = "{\"results\": [{\"case\": 7, \"ns\": 1200}, {\"case\": \"emit\", \"ns\": 0}, {\"ns\": \"fast\"}]}";
+for ((label, text) in [("good", good), ("bad", bad)]) {
+    let problems = validateReport(text);
+    println(i"{$ label $} report: {$ problems.length() $} problem(s)");
+    for (p in problems) {
+        println(i"  {$ p $}");
+    }
+}
+@@@END
+
+@@@ROW 1efa7d63-18d0-5010-b9fd-893d41bde375
+@@@LOUP_TOPIC an explicit opt-in guard before running load benchmarks
+@@@CHECK run
+@@@INSTRUCTION
+Write a snippet for a load-benchmark script that could hurt a production database if run by accident. Design it so it refuses to run against a production target unless `BENCH_ALLOW_PRODUCTION=yes` is set, and caps the request count regardless.
+@@@EXPLANATION
+Safety here is a design choice made before any request is sent: the script reads its target and the opt-in flag from the environment with the prelude's `env(name)`, which returns an `Option`, and decides with a pure function that returns `Result[int, string]`, either the request count it may send or the reason it refuses. Keeping the decision pure makes it easy to test, and the program exercises it with several combinations as well as the real environment. The cap applies even when production is allowed, so a typo in the count cannot become a flood.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let HARD_CAP = 500;
+
+func plan(target: string, allowProd: string, requested: string): Result[int, string] {
+    let n = match parseInt(requested) {
+        Ok(v) => v,
+        Err(_) => { return Err(i"request count '{$ requested $}' is not a number"); },
+    };
+    if (target.startsWith("prod") and allowProd != "yes") {
+        return Err(i"target '{$ target $}' is production; set BENCH_ALLOW_PRODUCTION=yes to proceed");
+    }
+    return Ok(if (n > HARD_CAP) { HARD_CAP } else { n });
+}
+
+func show(target: string, allow: string, requested: string): void {
+    match plan(target, allow, requested) {
+        Ok(n) => println(i"{$ target $}: will send {$ n $} requests"),
+        Err(why) => println(i"{$ target $}: refused ({$ why $})"),
+    }
+}
+
+show(env("BENCH_TARGET") ?? "staging-db", env("BENCH_ALLOW_PRODUCTION") ?? "no", env("BENCH_REQUESTS") ?? "200");
+show("prod-db-eu", "no", "200");
+show("prod-db-eu", "yes", "100000");
+show("staging-db", "no", "many");
+@@@END
+
+@@@ROW 294b95a1-19ee-5b35-9c0d-a70c84253ddc
+@@@LOUP_TOPIC trimmed-mean summaries for noisy production timings
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust snippet that summarizes production timing samples with a trimmed mean (drop the fastest and slowest 10%) and compare it with the plain mean on samples from a search-indexing step, including a couple of extreme outliers.
+@@@EXPLANATION
+The trimmed mean keeps most of the averaging power of the mean while discarding the tails where interference lives, which makes it a robust single number to track over time. The function sorts a copy of the samples, drops `n // 10` values from each end, and averages the rest; it falls back to the plain mean when there are fewer than 10 samples, so tiny inputs never end up empty. The program measures the indexing step 20 times, appends two artificial outliers, and prints both summaries before and after.
+@@@CODE
+@mode(host.scripted)
+
+from core.time import (timeIt);
+
+func mean(xs: list[int]): int {
+    var s = 0;
+    for (x in xs) {
+        s = s + x;
+    }
+    return s // xs.length();
+}
+
+func trimmedMean(xs: list[int]): int {
+    if (xs.length() < 10) {
+        return mean(xs);
+    }
+    var sorted = xs;
+    sorted.sort(func(a: int, b: int) => a - b);
+    let cut = xs.length() // 10;
+    return mean(sorted[cut:xs.length() - cut]);
+}
+
+func indexDocs(): int {
+    var terms: dict[string, int] = {};
+    for (i in 0..60) {
+        let t = i"term{$ i % 17 $}";
+        terms[t] = (terms.get(t) ?? 0) + 1;
+    }
+    return terms.length();
+}
+
+var samples: list[int] = [];
+for (i in 0..20) {
+    samples.push(timeIt(func(): void {
+        indexDocs();
+    }).totalNanoseconds());
+}
+
+println(i"clean:     mean {$ mean(samples) $} ns, trimmed {$ trimmedMean(samples) $} ns");
+let noisy = samples + [samples[0] * 20, samples[1] * 30];
+println(i"+outliers: mean {$ mean(noisy) $} ns, trimmed {$ trimmedMean(noisy) $} ns");
+@@@END

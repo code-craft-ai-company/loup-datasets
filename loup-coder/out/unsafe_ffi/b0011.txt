@@ -1,0 +1,1421 @@
+@@@ROW 700e7227-ade4-5611-9ed2-0f7b0c39c1de
+@@@LOUP_TOPIC del and ARC ruling out double free
+@@@CHECK run
+@@@INSTRUCTION
+Concisely, how does Loup's `del` relate to the C bugs "double free" and "use after free" in a systems daemon that manages connection objects? What exactly happens when I `del` one binding while another binding still refers to the same connection?
+@@@EXPLANATION
+`del x` calls the object's `finalize()` immediately and makes the binding `x` uninitialized, so using or deleting `x` again is a compile error (`E_USE_AFTER_DEL`, §1-6.11): the "same pointer freed twice" bug cannot be written through one binding. Other bindings to the same object are not affected by the compiler check and still refer to a live object (memory is never freed under them), but the object has been finalized, and a second `del` through another binding calls `finalize()` again. The spec therefore makes `finalize()` the implementer's responsibility to keep idempotent. The program deletes a connection through one binding, keeps using the other binding, and shows an idempotent `finalize()` closing the socket only once.
+@@@CODE
+@mode(host.scripted)
+
+var socketCloses: int = 0;
+
+class Conn {
+    pub let peer: string;
+    var closed: bool = false;
+
+    new(peer: string) {
+        this.peer = peer;
+    }
+
+    pub func isClosed(): bool {
+        return this.closed;
+    }
+
+    modifier func finalize(): void {
+        if (this.closed) {
+            return;
+        } # idempotent: a second del is harmless
+        this.closed = true;
+        socketCloses = socketCloses + 1;
+    }
+}
+
+let primary = Conn("10.0.0.5:5432");
+let poolRef = primary;
+del primary;
+# del primary;                         // E_USE_AFTER_DEL
+let poolClosed = poolRef.isClosed();
+println(i"after del primary: pool sees {$ poolRef.peer $}, closed={$ poolClosed $}, socket closes {$ socketCloses $}");
+del poolRef;
+println(i"after del poolRef: socket closes {$ socketCloses $}");
+@@@END
+
+@@@ROW 814b9718-2898-5848-b75d-013ef30f68dc
+@@@LOUP_TOPIC power-of-two ring indexing within fixed buffers
+@@@CHECK run
+@@@INSTRUCTION
+On a battery-powered sensor tag, how do freestanding Loup's fixed-size buffers relate to memory safety without paying for run-time bounds checks? Optimize a 16-entry sample ring so every index is in range by construction.
+@@@EXPLANATION
+Freestanding Loup checks constant indices at compile time (`E_BUFFER_INDEX_RANGE`) and leaves run-time indices unchecked unless the package opts into `bounds = "trap"` (§3-3.17b), so performance and safety are a design choice. A ring whose size is a power of two can make every computed index provably in range by masking with `N - 1`, which costs one AND instead of a branch; the buffer size and the mask are both derived from one constant, so they cannot drift apart. The program's `main`, run on the host as the compile check, writes 40 samples into a 16-entry ring and reads back the last four.
+@@@CODE
+@mode(freestanding)
+
+const N = 16
+const MASK = N - 1
+
+func main(): void {
+    onstack var ring: buffer[int, 16];
+    var head = 0
+    for (var s = 0; s < 40; s = s + 1) {
+        ring[head & MASK] = 1000 + s
+        head = head + 1
+    }
+    for (var k = 4; k >= 1; k = k - 1) {
+        println(ring[(head - k) & MASK])
+    }
+}
+@@@END
+
+@@@ROW a37bcb68-aa33-5c4d-8000-6c533e27eb25
+@@@LOUP_TOPIC static message-slot pools with occupancy bitmaps
+@@@CHECK run
+@@@INSTRUCTION
+A mesh-network node in freestanding Loup has no heap at all. How does that relate to memory safety, and how do I manage a scalable pool of 32 message slots with a single `uint32` occupancy bitmap, handing out slot numbers instead of pointers?
+@@@EXPLANATION
+With no heap, every byte the firmware uses is either a fixed module-level variable or an `onstack` frame allocation, so total memory is known at build time and allocation can never fail at run time in a surprising place. A slot pool turns "allocate a message" into finding a zero bit in a 32-bit mask: the slot number is an index, never a pointer, and releasing a slot that is not taken is detectable. The program's `main`, run on the host as the compile check, allocates five slots, frees two, reallocates, and shows the bitmap after each step.
+@@@CODE
+@mode(freestanding)
+
+var used: uint32 = 0u32
+
+func allocSlot(): int {
+    for (var i = 0; i < 32; i = i + 1) {
+        let bit = 1u32 << (i as uint32)
+        if ((used & bit) == 0u32) {
+            used = used | bit
+            return i
+        }
+    }
+    return -1
+}
+
+func freeSlot(i: int): bool {
+    let bit = 1u32 << (i as uint32)
+    if ((used & bit) == 0u32) {
+        return false
+    }
+    used = used & (bit ^ 0xFFFFFFFFu32)
+    return true
+}
+
+func main(): void {
+    for (var k = 0; k < 5; k = k + 1) {
+        allocSlot()
+    }
+    println(used)
+    freeSlot(1)
+    freeSlot(3)
+    println(used)
+    println(allocSlot())
+    println(freeSlot(9))
+    println(used)
+}
+@@@END
+
+@@@ROW b78cdf50-f7bd-557a-9158-91eecfdc70f8
+@@@LOUP_TOPIC synchronized sinks for ordered output from threads
+@@@CHECK run
+@@@INSTRUCTION
+Our backup CLI's worker threads each produce manifest lines, and the C version appended them to one shared `char *` buffer with a mutex around `strcat`. How do Loup's memory-safety rules relate to that design, and how should a thread-safe manifest writer serialize lines?
+@@@EXPLANATION
+Loup offers no shared raw buffer to append into; shared mutable state must be a `Mutex`, `RwLock`, `Atomic` or a `synchronized class`, so the safe version of "append under a lock" is a synchronized writer object whose `modifier` methods run under its lock (§3-2.4.13). Each append is atomic with respect to the others, so lines never interleave mid-line. Because arrival order across threads is not deterministic in general, the writer sorts by path when producing the final manifest. The program has three workers append file entries and prints the sorted manifest.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Manifest implements Sendable {
+    var lines: list[string] = [];
+
+    pub modifier func append(path: string, size: int): void {
+        this.lines.push(path + "\t" + i"{$ size $}");
+    }
+
+    pub modifier func render(): string {
+        var sorted = this.lines;
+        sorted.sort(func(a: string, b: string) => a.compareTo(b));
+        return sorted.join("\n");
+    }
+}
+
+func worker(m: Manifest, dir: string, files: list[string]): int {
+    for (f in files) {
+        safe {
+            m.append(dir + "/" + f, f.length() * 512);
+        }
+    }
+    return files.length();
+}
+
+let m = Manifest();
+let jobs = [("/etc", ["hosts", "fstab"]), ("/home/ana", ["notes.md"]), ("/var/www", ["index.html", "app.js"])];
+var hs: list[ThreadHandle[int]] = [];
+for (j in jobs) {
+    hs.push(Thread.spawnWith(func() => worker(m, j.0, j.1)));
+}
+
+var n = 0;
+for (h in hs) {
+    n = n + h.join();
+}
+
+safe {
+    println(m.render());
+}
+
+println(i"{$ n $} entries");
+@@@END
+
+@@@ROW c6cb4c15-f5af-5858-8ab9-f4ed2115c1f6
+@@@LOUP_TOPIC block-parallel transforms returning fresh results
+@@@CHECK run
+@@@INSTRUCTION
+For an image tool, implement a parallel 8×8 matrix transpose split into four row blocks across threads. In C, workers wrote straight into the destination array through pointers. How does Loup's no-shared-memory rule relate to performance and safety here?
+@@@EXPLANATION
+Each worker reads the shared, immutable source matrix and returns the transposed rows it is responsible for; the main thread concatenates them. No worker writes memory another worker can see, so there is nothing to race on and nothing to lock, which is the property that lets the work scale. The cost is assembling the result from returned pieces, which is linear and small compared with the work. The program transposes an 8×8 matrix in four blocks and checks a few cells against the definition.
+@@@CODE
+@mode(host.scripted)
+
+const N: int = 8;
+
+func source(): list[list[int]] {
+    var m: list[list[int]] = [];
+    for (r in 0..N) {
+        var row: list[int] = [];
+        for (c in 0..N) {
+            row.push(r * 10 + c);
+        }
+        m.push(row);
+    }
+    return m;
+}
+
+let SRC = source();
+
+func transposeRows(lo: int, hi: int): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (r in lo..hi) {
+        var row: list[int] = [];
+        for (c in 0..N) {
+            row.push(SRC[c][r]);
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+var hs: list[ThreadHandle[list[list[int]]]] = [];
+for (b in 0..4) {
+    hs.push(Thread.spawnWith(func() => transposeRows(b * 2, b * 2 + 2)));
+}
+
+var t: list[list[int]] = [];
+for (h in hs) {
+    for (row in h.join()) {
+        t.push(row);
+    }
+}
+
+println(i"t[0] = {$ t[0] $}");
+println(i"t[3][5] = {$ t[3][5] $} (src[5][3] = {$ SRC[5][3] $})");
+println(i"rows assembled: {$ t.length() $}");
+@@@END
+
+@@@ROW f64ea164-f083-513f-8c0a-91c84da62f1a
+@@@LOUP_TOPIC with-scoped read leases on shared entries
+@@@CHECK run
+@@@INSTRUCTION
+During review of our feature-flag service, we want to implement a high-level "lease" API: callers get temporary read access to a flag set, and the service can count active readers and refuse a reload while any lease is open, similar to how C code tracked who still held a pointer. How does Loup's `with` statement relate to making that safe?
+@@@EXPLANATION
+In C the service cannot know when a reader stops using a pointer. A lease object that registers in its constructor and unregisters in `close()`, used through `with (lease = …) { … }`, ties the access to a block: `close()` runs on every exit path, so the active-reader count is always accurate, even when the reader throws (§1-6.6). The reload path checks the count and refuses while leases are open. The program opens two nested leases, attempts a reload inside them (refused), and reloads after both blocks end.
+@@@CODE
+@mode(host.scripted)
+
+class ReloadRefused : Exception {}
+var activeLeases: int = 0;
+var flags: dict[string, bool] = {"newCheckout": false, "darkMode": true};
+
+class FlagLease implements Closeable {
+    new() {
+        activeLeases = activeLeases + 1;
+    }
+
+    pub func get(name: string): bool {
+        return flags.get(name) ?? false;
+    }
+
+    pub func close(): void {
+        activeLeases = activeLeases - 1;
+    }
+}
+
+func reload(next: dict[string, bool]): void {
+    if (activeLeases > 0) {
+        throw ReloadRefused(i"{$ activeLeases $} lease(s) still open");
+    }
+    flags = next;
+}
+
+with (a = FlagLease()) {
+    with (b = FlagLease()) {
+        println(i"checkout={$ a.get("newCheckout") $} dark={$ b.get("darkMode") $}");
+        try {
+            reload({"newCheckout": true});
+        } catch (ReloadRefused as e) {
+            println(i"reload refused: {$ e.message $}");
+        }
+    }
+}
+
+reload({"newCheckout": true, "darkMode": true});
+with (c = FlagLease()) {
+    println(i"after reload: checkout={$ c.get("newCheckout") $}, leases open {$ activeLeases $}");
+}
+@@@END
+
+@@@ROW f8805fc4-25a6-5723-a7a8-d7439efe2105
+@@@LOUP_TOPIC compare-and-swap loops on Atomic values
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: several threads in our latency monitor update a shared "maximum seen" value. How do Loup atomics relate to memory safety here compared with a C `int *max` updated without a lock, and how is a lock-free maximum written?
+@@@EXPLANATION
+Updating a maximum is read-compare-write; done through a plain shared variable, two threads can both read the old maximum and the smaller write can win. With `Atomic[int]`, a compare-and-swap loop makes the update safe without a lock: read the current value, stop if it is already larger, otherwise `compareExchange(current, candidate)`, and retry if another thread changed it in between (§2-1.8.2). The bound `compareExchange` returns a `(succeeded, previous)` tuple (§2-1.8.2), so the success flag is `.0`. The program records latencies from four threads and prints the maximum.
+@@@CODE
+@mode(host.scripted)
+
+let MAX_MS: Atomic[int] = Atomic.new(0);
+
+func observe(ms: int): void {
+    while (true) {
+        let current = MAX_MS.load();
+        if (ms <= current) {
+            return;
+        }
+        if (MAX_MS.compareExchange(current, ms).0) {
+            return;
+        }
+    }
+}
+
+func worker(samples: list[int]): int {
+    for (s in samples) {
+        observe(s);
+    }
+    return samples.length();
+}
+
+let batches = [[12, 40, 7], [95, 3], [18, 61, 22, 9], [88]];
+var hs: list[ThreadHandle[int]] = [];
+for (b in batches) {
+    hs.push(Thread.spawnWith(func() => worker(b)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+println(i"max latency: {$ MAX_MS.load() $} ms");
+@@@END
+
+@@@ROW 001b1e09-6c23-5406-8652-914b36336d3b
+@@@LOUP_TOPIC typed id structs instead of interchangeable raw references
+@@@CHECK run
+@@@INSTRUCTION
+Zero-cost typed ids for a production billing system: customer ids and invoice ids are both integers (in C, both were `void *` handles) and got mixed up in a refund bug. Make mixing them a compile error.
+@@@EXPLANATION
+Wrapping each kind of id in its own single-field struct (`CustomerId`, `InvoiceId`) gives them distinct types: a function that takes an `InvoiceId` will not accept a `CustomerId`, so the refund bug becomes a type error. A one-field struct holds just its integer, and structs are values, so the wrapper costs nothing beyond the integer itself. Equality works field by field, so ids can still be compared and used as lookups after unwrapping. The program issues a refund with correctly typed ids; the mixed-up call is shown as a comment.
+@@@CODE
+@mode(host.scripted)
+
+struct CustomerId {
+    var v: int = 0;
+}
+
+struct InvoiceId {
+    var v: int = 0;
+}
+
+let INVOICES: dict[int, tuple[int, int]] = {9001: (17, 4999), 9002: (42, 12000)}; # invoice -> (customer, cents)
+
+func refund(invoice: InvoiceId, customer: CustomerId): string {
+    let rec = match INVOICES.get(invoice.v) {
+        Some(r) => r,
+        None => {
+            return i"no invoice {$ invoice.v $}";
+        },
+    };
+    if (rec.0 != customer.v) {
+        return i"invoice {$ invoice.v $} does not belong to customer {$ customer.v $}";
+    }
+    return i"refunded {$ rec.1 $} cents on invoice {$ invoice.v $}";
+}
+
+let cust = CustomerId(v = 42);
+let inv = InvoiceId(v = 9002);
+println(refund(inv, cust));
+# refund(cust, inv);    // type error: expected 'InvoiceId', found 'CustomerId'
+println(refund(InvoiceId(v = 9001), cust));
+println(i"same id value, same type: {$ CustomerId(v = 42) == cust $}");
+@@@END
+
+@@@ROW 07d1593c-52e0-50d6-944e-a53cc0032aeb
+@@@LOUP_TOPIC fire-and-forget threads with an Atomic completion count
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise example of managing fire-and-forget worker threads (`Thread.spawn`, no result) for a cache warmer: each worker warms one region and bumps a shared completion counter, and the main thread joins them all before reporting.
+@@@EXPLANATION
+`Thread.spawn(body)` starts a thread whose closure returns nothing; its handle still has `join()`, which the manager calls once per handle so no thread outlives the report. Shared progress goes into an `Atomic[int]`, which all threads may update without a lock; captured values are plain strings, which are `Sendable`. The program warms four regions and prints the counter after joining.
+@@@CODE
+@mode(host.scripted)
+
+let WARMED: Atomic[int] = Atomic.new(0);
+
+func warm(region: string): void {
+    let keys = region.length(); # one cache key per character, for the demo
+    WARMED.fetchAdd(keys);
+}
+
+var hs: list[ThreadHandle[void]] = [];
+for (r in ["eu-north", "eu-west", "us-east", "ap-south"]) {
+    hs.push(Thread.spawn(func() {
+        warm(r);
+    }));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+println(i"keys warmed: {$ WARMED.load() $} across {$ hs.length() $} regions");
+@@@END
+
+@@@ROW 09ace87f-5ba4-5d0a-a315-e9f587f6c1a5
+@@@LOUP_TOPIC leak detection for checked-out ids at shutdown
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative example for a production job runner: database connection ids are checked out from a free list and returned when a job ends. At shutdown, report every connection that was never returned, along with the job that took it, the way we used to hunt leaked C handles.
+@@@EXPLANATION
+Leak detection needs one extra record per checkout: who took which id. The manager keeps the free list and a dictionary from id to owner; returning an id removes its entry, so at shutdown the dictionary is exactly the set of leaks, with owners. Ids are integers, so recording and printing them is trivial, which is harder with opaque C pointers. The program runs four jobs, one of which forgets to return its connection, and prints the leak report.
+@@@CODE
+@mode(host.scripted)
+
+class ConnManager {
+    var free: list[int] = [1, 2, 3, 4];
+    var owners: dict[int, string] = {};
+
+    pub modifier func take(job: string): int {
+        let id = this.free[this.free.length() - 1];
+        this.free = this.free.slice(0, this.free.length() - 1);
+        this.owners[id] = job;
+        return id;
+    }
+
+    pub modifier func giveBack(id: int): void {
+        this.owners.remove(id);
+        this.free.push(id);
+    }
+
+    pub func leaks(): list[string] {
+        var out: list[string] = [];
+        for (id in this.owners.keys()) {
+            out.push(i"conn {$ id $} held by {$ this.owners[id] $}");
+        }
+        return out;
+    }
+}
+
+let mgr = ConnManager();
+safe {
+    for (job in ["nightly-report", "invoice-sync", "cleanup", "export"]) {
+        let id = mgr.take(job);
+        if (job != "invoice-sync") {
+            mgr.giveBack(id);
+        } # invoice-sync forgets
+    }
+}
+
+let report = mgr.leaks();
+println(i"leaked connections: {$ report.length() $}");
+for (l in report) {
+    println("  " + l);
+}
+@@@END
+
+@@@ROW 1a2de9d0-22e2-587a-8a5c-9584566ade09
+@@@LOUP_TOPIC parallel search with an Atomic early-exit flag
+@@@CHECK run
+@@@INSTRUCTION
+Show an example from a genomics package: search for the first occurrence of a motif across four chunks of a sequence in parallel, and let workers stop early once any worker has found a match, without sharing anything except a flag.
+@@@EXPLANATION
+Workers search their own index range of an immutable module-level sequence, so memory stays at one copy of the data. An `Atomic[int]` holding the best position found so far serves as the early-exit flag: each worker checks it periodically and stops when another worker already found a match earlier in the sequence, and records its own match with a compare-and-swap so only a smaller position can win. The result is the true first occurrence. The program searches a generated sequence whose first match lies in the second chunk and reports the position and how many bases were scanned in total (that count depends on how the threads interleave; here the later chunks stop at once).
+@@@CODE
+@mode(host.scripted)
+
+const NONE: int = 1000000000;
+
+func makeSeq(): string {
+    let bases = ["A", "C", "G", "T"];
+    var parts: list[string] = [];
+    var x = 7;
+    for (i in 0..4000) {
+        x = (x * 1103515245 + 12345) % 2147483648; # deterministic pseudo-random bases
+        parts.push(bases[(x >> 16) % 4]);
+    }
+    return parts.join("");
+}
+
+let SEQ = makeSeq();
+let BEST: Atomic[int] = Atomic.new(NONE);
+let SCANNED: Atomic[int] = Atomic.new(0);
+
+func search(lo: int, hi: int, motif: string): int {
+    for (i in lo..hi) {
+        if (BEST.load() < lo) {
+            return -1;
+        } # someone found an earlier match
+        SCANNED.fetchAdd(1);
+        if (SEQ.substring(i, i + motif.length()) == motif) {
+            var cur = BEST.load();
+            while (i < cur and not BEST.compareExchange(cur, i).0) {
+                cur = BEST.load();
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+let motif = "GGCGGAT";
+let lastStart = SEQ.length() - motif.length() + 1;
+var hs: list[ThreadHandle[int]] = [];
+for (w in 0..4) {
+    let hi = if (w == 3) {
+        lastStart
+    } else {
+        (w + 1) * 1000
+    };
+    hs.push(Thread.spawnWith(func() => search(w * 1000, hi, motif)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+let pos = BEST.load();
+println(if (pos == NONE) {
+    "motif not found"
+} else {
+    i"first {$ motif $} at {$ pos $}"
+});
+println(i"bases scanned: {$ SCANNED.load() $} of {$ SEQ.length() $}");
+@@@END
+
+@@@ROW 1d9a05ae-a86e-5650-849c-7f24b06ac3cd
+@@@LOUP_TOPIC double buffering with an Atomic front index
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate a zero-cost double-buffer design for a telemetry dashboard: a producer thread fills the back buffer while readers use the front one, and a single atomic index swap publishes a new frame, replacing a C design that swapped two pointers.
+@@@EXPLANATION
+Two fixed buffers and an `Atomic[int]` naming the front one (0 or 1) are the whole mechanism: the producer writes only to the back buffer (`1 - front`), then publishes with `FRONT.store(back)`; readers load the index and read that buffer. No reader ever sees a half-written frame, and no lock is needed, because the only shared mutable value is the atomic index. Swapping an integer is the Loup counterpart of swapping two pointers. The program publishes three frames and reads after each publication.
+@@@CODE
+@mode(host.scripted)
+
+let FRONT: Atomic[int] = Atomic.new(0);
+var frames: list[list[int]] = [[0, 0, 0], [0, 0, 0]];
+
+func produce(seq: int): void {
+    let back = 1 - FRONT.load();
+    for (k in 0..3) {
+        frames[back][k] = seq * 100 + k;
+    }
+    FRONT.store(back); # publish in one atomic step
+}
+
+func readFrame(): list[int] {
+    return frames[FRONT.load()];
+}
+
+for (seq in 1..4) {
+    Thread.spawnWith(func() {
+        produce(seq);
+        return 0;
+    }).join();
+    let shown = Thread.spawnWith(func() => readFrame()).join();
+    println(i"published frame {$ seq $} in buffer {$ FRONT.load() $}: {$ shown $}");
+}
+@@@END
+
+@@@ROW 27fb6cd3-fcdc-5f48-911d-cb0c5373e6f4
+@@@LOUP_TOPIC opaque session tokens mapped to server-side objects
+@@@CHECK run
+@@@INSTRUCTION
+Show an example for a high-concurrency web server: clients receive opaque session tokens (never internal references), the server maps tokens to session objects, sessions expire, and storage backends are pluggable through an interface.
+@@@EXPLANATION
+A token is the web-facing version of an opaque handle: the client can only present it back, and the server resolves it through its own table, so an expired or forged token simply fails to resolve instead of reaching freed or foreign data. The store is an interface so that an in-memory backend and, say, a Redis backend are interchangeable; the program implements the in-memory one with expiry by logical time. It creates two sessions, advances the clock past one session's lifetime, and resolves both tokens plus a forged one.
+@@@CODE
+@mode(host.scripted)
+
+struct Session {
+    var user: string = "";
+    var expiresAt: int = 0;
+}
+
+interface SessionStore {
+    func put(token: string, s: Session): void;
+    func resolve(token: string, now: int): Option[Session];
+}
+
+class MemoryStore implements SessionStore {
+    var map: dict[string, Session] = {};
+
+    pub modifier func put(token: string, s: Session): void {
+        this.map[token] = s;
+    }
+
+    pub modifier func resolve(token: string, now: int): Option[Session] {
+        match this.map.get(token) {
+            None => {
+                return None;
+            },
+            Some(s) => {
+                if (s.expiresAt <= now) {
+                    this.map.remove(token);
+                    return None;
+                }
+                return Some(s);
+            },
+        }
+    }
+}
+
+var counter: int = 0;
+
+func newToken(): string {
+    counter = counter + 1;
+    return i"tk_{$ (counter * 2654435761) % 4294967296 $}";
+}
+
+let store: SessionStore = MemoryStore();
+let a = newToken();
+let b = newToken();
+store.put(a, Session(user = "ines", expiresAt = 100));
+store.put(b, Session(user = "omar", expiresAt = 30));
+for (tok in [a, b, "tk_forged"]) {
+    let line = match store.resolve(tok, 50) {
+        Some(s) => i"{$ tok $} -> {$ s.user $}",
+        None => i"{$ tok $} -> 401",
+    };
+    println(line);
+}
+@@@END
+
+@@@ROW 323c2094-2afc-5240-96af-74526b02e0c8
+@@@LOUP_TOPIC per-channel buffers indexed by named constants
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable freestanding example for a 3-channel power monitor: instead of C's array of per-channel structs walked with a pointer, keep one fixed buffer per quantity and address channels by named constants, then compute per-channel power.
+@@@EXPLANATION
+Struct-of-buffers keeps each quantity contiguous (all voltages, all currents), which suits the measurement loop and avoids per-channel pointers entirely: a channel is just an index, and named constants (`CH_SOLAR`, `CH_BATTERY`, `CH_LOAD`) make every access self-describing. All storage is fixed-size and `onstack`, so the memory use is visible in the declarations. Power is computed in integer milliwatts from millivolts and milliamps. The program's `main`, run on the host as the compile check, fills three channels and prints each channel's power.
+@@@CODE
+@mode(freestanding)
+
+const CH_SOLAR = 0
+const CH_BATTERY = 1
+const CH_LOAD = 2
+const CHANNELS = 3
+
+func powerMw(mv: buffer[int, 3], ma: buffer[int, 3], ch: int): int {
+    return mv[ch] * ma[ch] / 1000
+}
+
+func main(): void {
+    onstack var millivolts: buffer[int, 3];
+    onstack var milliamps: buffer[int, 3];
+    millivolts[CH_SOLAR] = 18200
+    milliamps[CH_SOLAR] = 640
+    millivolts[CH_BATTERY] = 12800
+    milliamps[CH_BATTERY] = 310
+    millivolts[CH_LOAD] = 12100
+    milliamps[CH_LOAD] = 925
+    for (var ch = 0; ch < CHANNELS; ch = ch + 1) {
+        println(powerMw(millivolts, milliamps, ch))
+    }
+}
+@@@END
+
+@@@ROW 33bfb334-201a-5c69-8434-1f93cced9a95
+@@@LOUP_TOPIC shared mutable references leaking state between requests
+@@@CHECK run
+@@@INSTRUCTION
+Bug report from a high-concurrency web handler: one user's cart sometimes shows up in another user's response. The handler reuses a module-level `Response` object across requests, much like a C global buffer. Reproduce the bug and fix it.
+@@@EXPLANATION
+A class instance is a shared reference: every request that uses the module-level `Response` object writes into the same object, so data from one request leaks into the next when a field is not reset, the same failure mode as a reused C global buffer. Memory safety is intact (nothing is freed), but correctness is not. The fix is per-request state: build a fresh value per request (here a struct, which is copied by value) and never keep request data in module state. The program shows the leaked field with the shared object and the clean responses after the fix.
+@@@CODE
+@mode(host.scripted)
+
+class SharedResponse {
+    pub var user: string = "";
+    pub var promo: string = "";
+}
+
+let RESPONSE = SharedResponse();
+
+func handleBuggy(user: string, promo: string): string {
+    safe {
+        RESPONSE.user = user;
+        if (promo != "") {
+            RESPONSE.promo = promo;
+        } # never cleared
+    }
+    return i"{$ RESPONSE.user $} promo={$ RESPONSE.promo $}";
+}
+
+struct Response {
+    var user: string = "";
+    var promo: string = "";
+}
+
+func handleFixed(user: string, promo: string): string {
+    var r = Response(user = user);
+    if (promo != "") {
+        r.promo = promo;
+    }
+    return i"{$ r.user $} promo={$ r.promo $}";
+}
+
+println(handleBuggy("ana", "VIP50"));
+println(handleBuggy("ben", "")); # ben sees ana's promo
+println(handleFixed("ana", "VIP50"));
+println(handleFixed("ben", ""));
+@@@END
+
+@@@ROW 37d5984b-901e-5e4f-8220-3bb7b8d58c35
+@@@LOUP_TOPIC read-only view classes over owned collections
+@@@CHECK run
+@@@INSTRUCTION
+For code review: show an example of wrapping an internal price table so plugins get read-only access, the Loup equivalent of handing out a `const` pointer, and plugin code physically cannot modify the table.
+@@@EXPLANATION
+Expose a small view class that holds the table privately and offers only reading methods (`get`, `count`, `names`); there is no method that mutates and no way to reach the underlying list, so the guarantee is structural rather than a convention. Unlike a C `const` pointer, it cannot be cast away. Because the view wraps the owner's table by reference, plugins see updates the owner makes, which is what a `const` pointer gave too. The program gives a plugin a view, the owner updates a price, and the plugin reads the new value.
+@@@CODE
+@mode(host.scripted)
+
+class PriceTable {
+    var prices: dict[string, int] = {"espresso": 280, "latte": 390};
+
+    pub modifier func set(item: string, cents: int): void {
+        this.prices[item] = cents;
+    }
+
+    pub func view(): PriceView {
+        return PriceView(this);
+    }
+
+    pub func lookup(item: string): Option[int] {
+        return this.prices.get(item);
+    }
+
+    pub func size(): int {
+        return this.prices.length();
+    }
+}
+
+class PriceView {
+    let table: PriceTable;
+
+    new(table: PriceTable) {
+        this.table = table;
+    }
+
+    pub func get(item: string): int {
+        return this.table.lookup(item) ?? -1;
+    }
+
+    pub func count(): int {
+        return this.table.size();
+    }
+}
+
+func plugin(v: PriceView): string {
+    return i"latte costs {$ v.get("latte") $} of {$ v.count() $} items";
+}
+
+let table = PriceTable();
+let v = table.view();
+println(plugin(v));
+safe {
+    table.set("latte", 420);
+}
+
+println(plugin(v));
+@@@END
+
+@@@ROW 443e258c-95d8-5112-8363-b7104a82cf16
+@@@LOUP_TOPIC inline fixed-capacity strings in buffer fields
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Show an example for a symbol-table library: store short identifiers (up to 15 bytes) inline in a struct with a `buffer[uint8, 15]` field and a length, instead of a pointer to a separately allocated string, and implement equality and conversion back to `string`.
+@@@EXPLANATION
+In host.native code a struct may own a `buffer[T, N]` field, which is stored inside each struct value; copying the struct copies the bytes, so there is no separate allocation and no pointer to manage. A declared-but-uninitialized struct variable (`var n: InlineName;`) starts zero-filled, which is a valid empty name. The constructor function rejects names longer than 15 bytes, equality compares the length and the bytes, and conversion builds a `string` only when needed. The program stores three identifiers and compares two of them.
+@@@CODE
+@mode(host.native)
+
+struct InlineName {
+    var data: buffer[uint8, 15];
+    var len: int = 0;
+}
+
+func make(s: string): InlineName {
+    var n: InlineName;
+    if (s.byteLength() > 15) {
+        return n;
+    }
+    for (i in 0..s.byteLength()) {
+        n.data[i] = s.byteAt(i) as uint8;
+    }
+    n.len = s.byteLength();
+    return n;
+}
+
+func same(a: InlineName, b: InlineName): bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    for (i in 0..a.len) {
+        if (a.data[i] != b.data[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func text(n: InlineName): string {
+    var out: list[int] = [];
+    for (i in 0..n.len) {
+        out.push(n.data[i] as int);
+    }
+    return bytesFromInts(out).toString();
+}
+
+func main(): void {
+    let a = make("parse_expr");
+    let b = make("emit_ir");
+    let c = make("parse_expr");
+    let tooLong = make("this_name_is_way_too_long");
+    println(i"{$ text(a) $} == {$ text(c) $}: {$ same(a, c) $}; {$ text(a) $} == {$ text(b) $}: {$ same(a, b) $}");
+    println(i"rejected long name, len {$ tooLong.len $}; inline storage {$ size_of[uint8]() as int * 15 $} bytes");
+}
+@@@END
+
+@@@ROW 4bdd00a5-75d5-579f-b8b2-b13240a07f60
+@@@LOUP_TOPIC edits parameters carrying a buffer object across awaits
+@@@CHECK run
+@@@INSTRUCTION
+Show a zero-cost async serialization example: an async exporter writes several records into one caller-owned output object (passed with `edits`) across `await`s, instead of each step allocating and returning a new buffer.
+@@@EXPLANATION
+Passing the output object as an `edits` parameter lets each async step append to the caller's object in place; the call site writes `edits:`, so the mutation is visible where it happens, and no intermediate buffers are allocated or concatenated. The object stays alive across the `await`s because the caller holds a reference. The program serializes three records with an awaited fetch per record into one `Output` object and prints the final size and content.
+@@@CODE
+@mode(host.scripted)
+
+class Output {
+    pub var parts: list[string] = [];
+    pub var bytes: int = 0;
+
+    pub modifier func write(s: string): void {
+        this.parts.push(s);
+        this.bytes = this.bytes + s.length();
+    }
+}
+
+async func fetchRecord(id: int): Task[string] {
+    return i"{$ id $},sensor-{$ id % 3 $},{$ 20 + id $}";
+}
+
+async func exportOne(edits out: Output, id: int): Task[void] {
+    let rec = await fetchRecord(id);
+    safe {
+        out.write(rec + "\n");
+    }
+}
+
+async func exportAll(edits out: Output, ids: list[int]): Task[void] {
+    for (id in ids) {
+        await exportOne(edits: out, id);
+    }
+}
+
+let out = Output();
+await exportAll(edits: out, [7, 8, 9]);
+print(out.parts.join(""));
+println(i"{$ out.bytes $} bytes written into one output object");
+@@@END
+
+@@@ROW 58e0b564-1bed-5993-8252-e5381cc90b0e
+@@@LOUP_TOPIC referential-integrity checks for id-based graphs
+@@@CHECK run
+@@@INSTRUCTION
+Validate a production dependency graph stored with integer ids (the replacement for C pointers between nodes): every edge must point at an existing node, and no node may depend on itself.
+@@@EXPLANATION
+With ids instead of pointers, a "dangling reference" becomes an id that names no node; it cannot crash anything, but it is still a data error, and it is easy to detect by checking every edge against the node table before using the graph. Self-dependencies are checked in the same pass. Reporting all problems at once, with the edge that caused each, makes the validator useful for operators. The program validates a six-edge graph with two problems.
+@@@CODE
+@mode(host.scripted)
+
+func validate(nodes: dict[int, string], edges: list[tuple[int, int]]): list[string] {
+    var problems: list[string] = [];
+    for (e in edges) {
+        if (not nodes.contains(e.0)) {
+            problems.push(i"edge {$ e.0 $}->{$ e.1 $}: unknown source {$ e.0 $}");
+        }
+        if (not nodes.contains(e.1)) {
+            problems.push(i"edge {$ e.0 $}->{$ e.1 $}: unknown target {$ e.1 $}");
+        }
+        if (e.0 == e.1) {
+            problems.push(i"edge {$ e.0 $}->{$ e.1 $}: {$ nodes.get(e.0) ?? "?" $} depends on itself");
+        }
+    }
+    return problems;
+}
+
+let nodes: dict[int, string] = {1: "api", 2: "auth", 3: "db", 4: "cache"};
+let edges = [(1, 2), (1, 3), (2, 3), (1, 4), (4, 9), (3, 3)];
+let problems = validate(nodes, edges);
+println(i"{$ edges.length() $} edges checked, {$ problems.length() $} problem(s)");
+for (p in problems) {
+    println("  " + p);
+}
+@@@END
+
+@@@ROW 5b9fc480-ed43-5282-bb96-cc19e05a02e3
+@@@LOUP_TOPIC parallel run-length encoding with boundary merging
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic example for a memory-constrained logger: run-length encode a long status stream in parallel chunks (each thread encodes its own index range of the shared stream) and merge runs that span chunk boundaries.
+@@@EXPLANATION
+Each thread reads its own range of an immutable module-level stream and returns a list of `(value, count)` runs; nothing is copied into the threads but two integers each, so memory stays at the stream plus the much smaller run lists. A run may be split at a chunk boundary, so the merge step joins the last run of one chunk with the first run of the next when their values match. The result equals a sequential encoding, which the program checks.
+@@@CODE
+@mode(host.scripted)
+
+func makeStream(): list[int] {
+    var s: list[int] = [];
+    for (i in 0..120) {
+        s.push(if ((i / 25) % 2 == 0) {
+            1
+        } else {
+            0
+        });
+    }
+    return s;
+}
+
+let STREAM = makeStream();
+
+func encode(lo: int, hi: int): list[tuple[int, int]] {
+    var runs: list[tuple[int, int]] = [];
+    for (i in lo..hi) {
+        let v = STREAM[i];
+        if (runs.length() > 0 and runs[runs.length() - 1].0 == v) {
+            let last = runs[runs.length() - 1];
+            runs[runs.length() - 1] = (v, last.1 + 1);
+        } else {
+            runs.push((v, 1));
+        }
+    }
+    return runs;
+}
+
+var hs: list[ThreadHandle[list[tuple[int, int]]]] = [];
+for (c in 0..4) {
+    hs.push(Thread.spawnWith(func() => encode(c * 30, (c + 1) * 30)));
+}
+
+var merged: list[tuple[int, int]] = [];
+for (h in hs) {
+    for (r in h.join()) {
+        if (merged.length() > 0 and merged[merged.length() - 1].0 == r.0) {
+            let last = merged[merged.length() - 1];
+            merged[merged.length() - 1] = (r.0, last.1 + r.1);
+        } else {
+            merged.push(r);
+        }
+    }
+}
+
+println(i"runs: {$ merged $}");
+let seqRuns = encode(0, 120);
+let same = i"{$ merged $}" == i"{$ seqRuns $}";
+println(i"equals sequential encoding: {$ same $}");
+@@@END
+
+@@@ROW 5f4d6682-49f1-52ab-96ad-a8ed36982a61
+@@@LOUP_TOPIC Option-returning safe accessors over lists
+@@@CHECK run
+@@@INSTRUCTION
+Code review asked us to wrap list indexing in our config loader so "missing" is a value, not an exception or a sentinel. Show a concise `at(xs, i)` helper returning `Option` and how callers use it.
+@@@EXPLANATION
+Indexing a Loup list with `xs[i]` throws `IndexError` for an out-of-range index, which is right for bugs but wrong for "this optional field may be absent". A tiny helper that checks the range and returns `Option[T]` turns absence into a value the caller handles with `??` or `match`, with no sentinel like `-1` or NULL in sight. Being generic, one helper serves every element type. The program reads optional positional fields from two config lines.
+@@@CODE
+@mode(host.scripted)
+
+func at[T](xs: list[T], i: int): Option[T] {
+    if (i < 0 or i >= xs.length()) {
+        return None;
+    }
+    return Some(xs[i]);
+}
+
+for (line in ["db.internal:5432:replica", "cache.internal"]) {
+    let parts = line.split(":");
+    let host = at(parts, 0) ?? "localhost";
+    let port = at(parts, 1) ?? "default";
+    let role = at(parts, 2) ?? "primary";
+    println(i"host={$ host $} port={$ port $} role={$ role $}");
+}
+@@@END
+
+@@@ROW 670d6a2f-a202-545d-b124-ab054b499fcb
+@@@LOUP_TOPIC lost updates from split read-modify-write versus fetchAdd
+@@@CHECK run
+@@@INSTRUCTION
+Show an example that debugs a lost-update bug in a systems metrics collector: two threads increment a shared counter with "read, add, write", like C code updating `*count` without atomics. Make the bad interleaving visible deterministically, then fix it.
+@@@EXPLANATION
+A read-modify-write split into separate steps can interleave: both threads read 10, both write 11, and one increment is lost. Real interleavings are timing-dependent, so the program replays the bad schedule explicitly (read A, read B, write A, write B) to make the loss deterministic. The fix is an `Atomic[int]` with `fetchAdd(1)`, which performs the read and the write as one indivisible step, so no schedule can lose an update. The program shows 11 for the replayed race and 12 with the atomic version run from two threads.
+@@@CODE
+@mode(host.scripted)
+
+var counter: int = 10;
+let ATOMIC_COUNTER: Atomic[int] = Atomic.new(10);
+
+func replayRace(): int {
+    let readA = counter;            # thread A reads
+    let readB = counter;            # thread B reads before A writes
+    counter = readA + 1;            # A writes 11
+    counter = readB + 1;            # B writes 11: A's increment is lost
+    return counter;
+}
+
+println(i"split read-modify-write: {$ replayRace() $} (expected 12)");
+let a = Thread.spawnWith(func() => ATOMIC_COUNTER.fetchAdd(1));
+let b = Thread.spawnWith(func() => ATOMIC_COUNTER.fetchAdd(1));
+a.join();
+b.join();
+println(i"fetchAdd from two threads: {$ ATOMIC_COUNTER.load() $}");
+@@@END
+
+@@@ROW 69cf71b9-bddb-59de-9bfd-0ac231d210f1
+@@@LOUP_TOPIC bit-level accessors over an owned byte buffer
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level example of wrapping a 256-bit allocation bitmap (in C: `uint8_t *bitmap` with macros) in a Loup class that owns a `buffer[uint8, 32]` and exposes `set`, `clear`, `test` and `countSet`, rejecting out-of-range bit numbers.
+@@@EXPLANATION
+The class owns the 32-byte buffer, so there is no pointer that could be aliased or freed; bit `n` lives in byte `n / 8` at position `n % 8`, and each method validates `n` first, so a wrong bit number becomes an exception instead of a write into a neighbouring structure. Masking before narrowing keeps conversions within `uint8`. The program sets a few bits, clears one, and counts the set bits.
+@@@CODE
+@mode(host.scripted)
+
+class BitmapRange : Exception {}
+
+class Bitmap {
+    var bytes: buffer[uint8, 32];
+
+    func check(n: int): void {
+        if (n < 0 or n >= 256) {
+            throw BitmapRange(i"bit {$ n $} outside 0..255");
+        }
+    }
+
+    pub modifier func set(n: int): void {
+        this.check(n);
+        this.bytes[n / 8] = (((this.bytes[n / 8] as int) | (1 << (n % 8))) & 0xFF) as uint8;
+    }
+
+    pub modifier func clear(n: int): void {
+        this.check(n);
+        this.bytes[n / 8] = (((this.bytes[n / 8] as int) & (0xFF ^ (1 << (n % 8)))) & 0xFF) as uint8;
+    }
+
+    pub func test(n: int): bool {
+        this.check(n);
+        return ((this.bytes[n / 8] as int) & (1 << (n % 8))) != 0;
+    }
+
+    pub func countSet(): int {
+        var c = 0;
+        for (i in 0..256) {
+            if (this.test(i)) {
+                c = c + 1;
+            }
+        }
+        return c;
+    }
+}
+
+let bm = Bitmap();
+safe {
+    for (n in [0, 7, 8, 100, 255]) {
+        bm.set(n);
+    }
+    bm.clear(7);
+    println(i"bit 7 {$ bm.test(7) $}, bit 100 {$ bm.test(100) $}, set bits {$ bm.countSet() $}");
+    try {
+        bm.set(256);
+    } catch (BitmapRange as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW 6f785052-b188-5dda-9822-167f1f6ee7e7
+@@@LOUP_TOPIC delta and zigzag varint encoding of timestamps
+@@@CHECK run
+@@@INSTRUCTION
+Show a performant serialization example for a memory-starved tracker: encode a list of millisecond timestamps as zigzag-encoded deltas in LEB128 varints, which is far smaller than 8 bytes per timestamp, and decode it back.
+@@@EXPLANATION
+Consecutive timestamps differ by small amounts, so storing deltas instead of absolute values makes most numbers small; zigzag mapping (`(d << 1) ^ (d >> 63)`) turns small negative deltas into small positive numbers too, and LEB128 writes 7 bits per byte so a small number takes one byte. Encoding and decoding are a few shifts per value. The program encodes eight timestamps (including one that goes backwards), prints the byte count against the 64-byte raw size, and checks the round trip.
+@@@CODE
+@mode(host.scripted)
+
+func zig(d: int): int {
+    return if (d >= 0) {
+        d * 2
+    } else {
+        -d * 2 - 1
+    };
+}
+
+func unzig(z: int): int {
+    return if (z % 2 == 0) {
+        z / 2
+    } else {
+        -(z + 1) / 2
+    };
+}
+
+func encode(ts: list[int]): bytes {
+    var out: list[int] = [];
+    var prev = 0;
+    for (t in ts) {
+        var z = zig(t - prev);
+        prev = t;
+        while (z >= 0x80) {
+            out.push((z & 0x7F) | 0x80);
+            z = z >> 7;
+        }
+        out.push(z);
+    }
+    return bytesFromInts(out);
+}
+
+func decode(b: bytes): list[int] {
+    var ts: list[int] = [];
+    var prev = 0;
+    var cur = 0;
+    var shift = 0;
+    for (i in 0..b.length()) {
+        let v = b[i] as int;
+        cur = cur | ((v & 0x7F) << shift);
+        if ((v & 0x80) == 0) {
+            prev = prev + unzig(cur);
+            ts.push(prev);
+            cur = 0;
+            shift = 0;
+        } else {
+            shift = shift + 7;
+        }
+    }
+    return ts;
+}
+
+let ts = [
+    1731900000000,
+    1731900000250,
+    1731900000500,
+    1731900000740,
+    1731900000700,
+    1731900001000,
+    1731900001250,
+    1731900001500,
+];
+let enc = encode(ts);
+println(i"{$ ts.length() $} timestamps: {$ enc.length() $} bytes instead of {$ ts.length() * 8 $}");
+let back = decode(enc);
+let same = i"{$ back $}" == i"{$ ts $}";
+println(i"round trip ok: {$ same $}");
+@@@END
+
+@@@ROW 859a5d86-a9e5-5cd3-920d-d3ace3d7a5ae
+@@@LOUP_TOPIC request-scoped object arenas released at request end
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example for a web server: every request allocates many small helper objects (parsed headers, query params, template fragments). Implement a request-scoped arena object that owns them all and is deleted at the end of the request, so nothing outlives the request.
+@@@EXPLANATION
+In C, request-scoped arenas avoid freeing objects one by one but make it easy to keep a pointer into the arena after it is reset. In Loup, a `RequestArena` object that holds references to every per-request object makes their lifetime the arena's: `del arena` at the end of the request drops the last references, and the objects' `finalize()` methods run. Code that kept one of the objects would simply keep it alive (no dangling), which is a leak to find, not a crash. The program serves two requests, counting live helper objects after each.
+@@@CODE
+@mode(host.scripted)
+
+var live: int = 0;
+
+class Helper {
+    pub let kind: string;
+
+    new(kind: string) {
+        this.kind = kind;
+        live = live + 1;
+    }
+
+    func finalize(): void {
+        live = live - 1;
+    }
+}
+
+class RequestArena {
+    var objects: list[Helper] = [];
+
+    pub modifier func make(kind: string): Helper {
+        let h = Helper(kind);
+        this.objects.push(h);
+        return h;
+    }
+
+    pub modifier func release(): void {
+        while (this.objects.length() > 0) {
+            let h = this.objects[this.objects.length() - 1];
+            this.objects = this.objects.slice(0, this.objects.length() - 1);
+            del h;
+        }
+    }
+}
+
+func serve(path: string): string {
+    let arena = RequestArena();
+    var body = "";
+    safe {
+        for (part in path.split("/")) {
+            if (part != "") {
+                body = body + arena.make("segment").kind + ":" + part + " ";
+            }
+        }
+        arena.make("headers");
+        arena.make("template");
+        println(i"  during {$ path $}: {$ live $} helpers live");
+        arena.release();
+    }
+    return body;
+}
+
+println(serve("/shop/cart"));
+println(i"after request 1: {$ live $} helpers live");
+println(serve("/api/v2/orders/77"));
+println(i"after request 2: {$ live $} helpers live");
+@@@END
+
+@@@ROW 88f7206e-0df2-5059-af27-391e0e33056a
+@@@LOUP_TOPIC Result-returning range validation helpers
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise validation helper for a compression library's public API: `checkedRange(total, offset, count)` returns `Ok((offset, end))` or an `Err` message, and every API that takes an offset/count pair (the C API's pointer-plus-length) calls it first.
+@@@EXPLANATION
+Centralizing range validation in one `Result`-returning function gives every API the same checks (negative values, end past total) and the same error wording, and callers can use `?` to propagate the error from a `Result`-returning wrapper. The check is written so the addition cannot produce a misleading result. The program validates three ranges against a 1,000-byte input through an API function that uses `?`.
+@@@CODE
+@mode(host.scripted)
+
+func checkedRange(total: int, offset: int, count: int): Result[tuple[int, int], string] {
+    if (offset < 0 or count < 0) {
+        return Err(i"negative offset/count ({$ offset $}, {$ count $})");
+    }
+    if (count > total - offset) {
+        return Err(i"range {$ offset $}+{$ count $} exceeds {$ total $} bytes");
+    }
+    return Ok((offset, offset + count));
+}
+
+func compressRange(total: int, offset: int, count: int): Result[string, string] {
+    let r = checkedRange(total, offset, count)?;
+    return Ok(i"compressing bytes [{$ r.0 $}, {$ r.1 $})");
+}
+
+for (req in [(0, 512), (900, 200), (-4, 10)]) {
+    match compressRange(1000, req.0, req.1) {
+        Ok(msg) => {
+            println(msg);
+        }
+        Err(e) => {
+            println(i"rejected: {$ e $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 9b1acccf-8779-57ed-ae26-bf258a949268
+@@@LOUP_TOPIC wraparound event logs in fixed freestanding buffers
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative freestanding example of a crash log for a drone flight controller: a fixed 8-entry circular log that keeps the most recent events and, on demand, prints them oldest to newest, without pointers.
+@@@EXPLANATION
+A circular log needs a fixed buffer, a write index and a count of valid entries; the oldest entry sits at `(next - count) mod N`. Reading oldest to newest is then a loop over `count` positions with modular arithmetic, entirely by index. The storage size is a compile-time constant, so the log can never grow, and everything lives in one `onstack` buffer inside the controller's main function. The program's `main`, run on the host as the compile check, logs 11 events into the 8-entry log and prints the surviving 8 in order.
+@@@CODE
+@mode(freestanding)
+
+const LOG = 8
+
+func record(log: buffer[int, 8], next: int, code: int): int {
+    log[next % LOG] = code
+    return next + 1
+}
+
+func main(): void {
+    onstack var log: buffer[int, 8];
+    var next = 0
+    for (var e = 1; e <= 11; e = e + 1) {
+        next = record(log, next, 100 + e)
+    }
+    let count = if (next < LOG) { next } else { LOG }
+    for (var k = next - count; k < next; k = k + 1) {
+        println(log[k % LOG])
+    }
+}
+@@@END
+
+@@@ROW a215d5e0-8057-56aa-b0ac-60026f5cbfd3
+@@@LOUP_TOPIC synchronized owners of shared fixed buffers
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level example of wrapping a 64-slot shared sample buffer that several acquisition threads write into (each at its own slot range), where the C code handed every thread the same raw pointer. Make the buffer owned by one synchronized object.
+@@@EXPLANATION
+A `synchronized class` that owns a `buffer[int, 64]` field is the only path to the storage: threads call its `modifier` methods (`writeRange`, `sum`), which run under the object's lock, and the class validates each requested range, so a thread cannot write outside its slots or interleave with another writer. The buffer is allocated once inside the object, with no pointer handed to anyone. The program has four threads fill 16 slots each and then sums the buffer.
+@@@CODE
+@mode(host.scripted)
+
+class SlotRangeError : Exception {}
+
+synchronized class SampleBuffer implements Sendable {
+    var slots: buffer[int, 64];
+    var writes: int = 0;
+
+    pub modifier func writeRange(first: int, values: list[int]): void {
+        if (first < 0 or first + values.length() > 64) {
+            throw SlotRangeError(i"range {$ first $}+{$ values.length() $} outside 64 slots");
+        }
+        for (i in 0..values.length()) {
+            this.slots[first + i] = values[i];
+        }
+        this.writes = this.writes + 1;
+    }
+
+    pub modifier func sum(): int {
+        var s = 0;
+        for (i in 0..64) {
+            s = s + this.slots[i];
+        }
+        return s;
+    }
+}
+
+func acquire(buf: SampleBuffer, channel: int): int {
+    var vals: list[int] = [];
+    for (k in 0..16) {
+        vals.push(channel * 100 + k);
+    }
+    safe {
+        buf.writeRange(channel * 16, vals);
+    }
+    return 16;
+}
+
+let buf = SampleBuffer();
+var hs: list[ThreadHandle[int]] = [];
+for (ch in 0..4) {
+    hs.push(Thread.spawnWith(func() => acquire(buf, ch)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+safe {
+    println(i"sum of all slots: {$ buf.sum() $}");
+    try {
+        buf.writeRange(60, [1, 2, 3, 4, 5]);
+    } catch (SlotRangeError as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW a40d8466-cca1-5442-b5e2-0ed5eb7d3c98
+@@@LOUP_TOPIC parallel dot products over shared immutable arrays
+@@@CHECK run
+@@@INSTRUCTION
+Show a zero-cost parallel example for a recommendation engine: compute the dot product of two 10,000-element embedding vectors split across four threads, where threads receive only index ranges and the vectors are never copied.
+@@@EXPLANATION
+The two vectors are module-level immutable lists, so threads read them directly without capturing (and therefore without copying) them; each closure captures only two integers. Each thread returns its partial sum and the main thread adds the four partials, the classic map-reduce shape with no shared mutable state. The program checks the parallel result against a single-threaded computation.
+@@@CODE
+@mode(host.scripted)
+
+func vec(seed: int): list[int] {
+    var v: list[int] = [];
+    for (i in 0..10000) {
+        v.push(((i * seed) % 201) - 100);
+    }
+    return v;
+}
+
+let A = vec(31);
+let B = vec(17);
+
+func partialDot(lo: int, hi: int): int {
+    var s = 0;
+    for (i in lo..hi) {
+        s = s + A[i] * B[i];
+    }
+    return s;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (t in 0..4) {
+    hs.push(Thread.spawnWith(func() => partialDot(t * 2500, (t + 1) * 2500)));
+}
+
+var total = 0;
+for (h in hs) {
+    total = total + h.join();
+}
+
+println(i"parallel dot: {$ total $}");
+println(i"matches single-threaded: {$ total == partialDot(0, 10000) $}");
+@@@END
+
+@@@ROW a669abb7-386f-5ff6-a014-7d61363ef995
+@@@LOUP_TOPIC two-index in-place swaps through edits parameters
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our audio library, a reverse-in-place routine was ported from C's two-pointer swap. Show the performant Loup implementation of in-place reversal and rotation using two indices and an `edits` parameter, with no temporary list.
+@@@EXPLANATION
+Two converging indices replace the two pointers: swap `v[i]` and `v[j]`, move both inward, stop when they meet. Declaring the parameter `edits` makes the function work on the caller's list in place (the call site says `edits:`), so no copy is made, and every index is checked. Rotation by `k` is three reversals of index ranges, a classic that needs no extra buffer. The program reverses and rotates sample lists.
+@@@CODE
+@mode(host.scripted)
+
+func reverseRange(edits v: list[int], lo: int, hi: int): void {
+    var i = lo;
+    var j = hi - 1;
+    while (i < j) {
+        let t = v[i];
+        v[i] = v[j];
+        v[j] = t;
+        i = i + 1;
+        j = j - 1;
+    }
+}
+
+func rotateLeft(edits v: list[int], k: int): void {
+    let n = v.length();
+    let s = k % n;
+    reverseRange(edits: v, 0, s);
+    reverseRange(edits: v, s, n);
+    reverseRange(edits: v, 0, n);
+}
+
+var samples = [1, 2, 3, 4, 5, 6, 7];
+reverseRange(edits: samples, 0, samples.length());
+println(i"reversed: {$ samples $}");
+var ring = [10, 20, 30, 40, 50, 60];
+rotateLeft(edits: ring, 2);
+println(i"rotated by 2: {$ ring $}");
+@@@END

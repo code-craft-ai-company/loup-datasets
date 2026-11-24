@@ -1,0 +1,1504 @@
+@@@ROW 980d4b2a-fc48-5e1f-9dc1-a51eb100fae9
+@@@LOUP_TOPIC buffer recycling between async stages with takes
+@@@CHECK run
+@@@INSTRUCTION
+Refactor a low-level async audio pipeline where a decoder task and an encoder task share one mutable frame buffer object (in C, both held the same pointer). Make the buffer move back and forth by ownership instead, so only one task can touch it at a time.
+@@@EXPLANATION
+With `takes` parameters the buffer is handed over, not shared: the decoder fills the frame and passes it to the encoder with `takes:`, the encoder processes it and returns it, and the caller passes it back to the decoder for the next frame. At every moment exactly one function owns the frame, and the compiler rejects using a binding after it was taken (`E_USE_AFTER_TAKE`), so the "two tasks write one buffer" race cannot be expressed. No copies are made and the buffer is allocated once. The program cycles one frame object through four decode/encode rounds.
+@@@CODE
+@mode(host.scripted)
+
+class Frame {
+    pub var samples: list[int] = [];
+    pub var seq: int = 0;
+}
+
+async func decodeInto(takes f: Frame, seq: int): Task[Frame] {
+    var frame = f;
+    safe {
+        frame.seq = seq;
+        frame.samples = [];
+        for (i in 0..4) {
+            frame.samples.push(seq * 10 + i);
+        }
+    }
+    return frame;
+}
+
+async func encode(takes f: Frame): Task[tuple[Frame, int]] {
+    var sum = 0;
+    for (s in f.samples) {
+        sum = sum + s;
+    }
+    return (f, sum);
+}
+
+var frame = Frame();
+for (seq in 1..5) {
+    let filled = await decodeInto(takes: frame, seq);
+    let done = await encode(takes: filled);
+    println(i"frame {$ done.0.seq $}: encoded checksum {$ done.1 $}");
+    frame = done.0; # the same object comes back for reuse
+}
+@@@END
+
+@@@ROW 9ae6c212-8b0d-5a30-b771-4d382d99b9ff
+@@@LOUP_TOPIC batched async loading with id de-duplication
+@@@CHECK run
+@@@INSTRUCTION
+Write a scalable async snippet in the "data loader" style: many async resolvers ask for user records by id during one request; collect the ids, load each distinct id once in a single batched call, and give every caller its record.
+@@@EXPLANATION
+Instead of each resolver holding a reference into a shared result buffer (the C approach), resolvers register the id they need and later read the result by id from a dictionary the loader fills. One batched call loads the distinct ids, so 8 requests for 3 users cost one round trip and three lookups. Ids are plain values, so nothing dangles if a resolver finishes early. The program resolves eight fields that reference three users.
+@@@CODE
+@mode(host.scripted)
+
+var batchCalls: int = 0;
+
+func loadUsersBlocking(ids: list[int]): dict[int, string] {
+    batchCalls = batchCalls + 1;
+    var out: dict[int, string] = {};
+    for (id in ids) {
+        out[id] = i"user-{$ id $}";
+    }
+    return out;
+}
+
+async func resolveAll(wanted: list[int]): Task[list[string]] {
+    var distinct: list[int] = [];
+    for (id in wanted) {
+        if (not distinct.contains(id)) {
+            distinct.push(id);
+        }
+    }
+    let loaded = await spawnBlocking(func() => loadUsersBlocking(distinct));
+    var answers: list[string] = [];
+    for (id in wanted) {
+        answers.push(loaded.get(id) ?? "missing");
+    }
+    return answers;
+}
+
+let fields = [7, 3, 7, 9, 3, 7, 9, 3];
+let names = await resolveAll(fields);
+println(names);
+println(i"batched calls: {$ batchCalls $} for {$ fields.length() $} lookups");
+@@@END
+
+@@@ROW 9b1d8496-f3cc-55c8-80cc-de5749c0d351
+@@@LOUP_TOPIC per-request header index built once
+@@@CHECK run
+@@@INSTRUCTION
+Write an imperative optimization for a web server whose middlewares each scan the raw header list (case-insensitively) for the headers they need: build a lowercase-name → value index once per request and let every middleware use it.
+@@@EXPLANATION
+Each middleware scanning all headers costs headers × middlewares comparisons, plus repeated lowercasing. Building a `dict[string, string]` keyed by the lowercase name once per request turns every later lookup into one hash lookup; the index holds the header values themselves, so nothing points back into the raw request. The program counts comparisons for six middlewares over eight headers both ways.
+@@@CODE
+@mode(host.scripted)
+
+var comparisons: int = 0;
+
+func scan(headers: list[tuple[string, string]], name: string): string {
+    for (h in headers) {
+        comparisons = comparisons + 1;
+        if (h.0.toLowerCase() == name) {
+            return h.1;
+        }
+    }
+    return "";
+}
+
+let headers = [
+    ("Host", "shop.test"),
+    ("User-Agent", "curl/8"),
+    ("Accept", "*/*"),
+    ("Cookie", "sid=9"),
+    ("X-Request-Id", "r-1"),
+    ("Content-Type", "json"),
+    ("Content-Length", "42"),
+    ("Authorization", "Bearer t"),
+];
+let wanted = ["authorization", "cookie", "x-request-id", "content-type", "content-length", "host"];
+for (w in wanted) {
+    scan(headers, w);
+}
+println(i"scan per middleware: {$ comparisons $} comparisons");
+
+comparisons = 0;
+var index: dict[string, string] = {};
+for (h in headers) {
+    comparisons = comparisons + 1;
+    index[h.0.toLowerCase()] = h.1;
+}
+var found = 0;
+for (w in wanted) {
+    if (index.contains(w)) {
+        found = found + 1;
+    }
+}
+println(i"index once: {$ comparisons $} steps to build, {$ found $} hash lookups");
+@@@END
+
+@@@ROW 9eb6103a-9adf-565a-b4b8-3795dca7e0fb
+@@@LOUP_TOPIC pluggable async stage lists over shared data
+@@@CHECK run
+@@@INSTRUCTION
+Write an extensible async snippet for an image service: the processing pipeline is a list of stage functions applied to a frame's pixel list in order, each stage running as awaited blocking work; adding a stage must not touch the runner.
+@@@EXPLANATION
+The runner owns the data and passes it to each stage, receiving a new value back, so no stage ever holds a reference into another stage's buffer. Stages are function values in a list, which makes the pipeline extensible by data: a new stage is a function plus one list entry. Each stage runs inside `spawnBlocking`, keeping the async runner responsive. The program runs a three-stage pipeline (invert, threshold, count) over eight pixels.
+@@@CODE
+@mode(host.scripted)
+
+func invert(px: list[int]): list[int] {
+    var out: list[int] = [];
+    for (p in px) {
+        out.push(255 - p);
+    }
+    return out;
+}
+
+func threshold(px: list[int]): list[int] {
+    var out: list[int] = [];
+    for (p in px) {
+        out.push(if (p > 128) {
+            255
+        } else {
+            0
+        });
+    }
+    return out;
+}
+
+func clampLow(px: list[int]): list[int] {
+    var out: list[int] = [];
+    for (p in px) {
+        out.push(if (p < 16) {
+            16
+        } else {
+            p
+        });
+    }
+    return out;
+}
+
+async func runPipeline(stages: list[fn(list[int]): list[int]], input: list[int]): Task[list[int]] {
+    var data = input;
+    for (stage in stages) {
+        let current = data;
+        data = await spawnBlocking(func() => stage(current));
+    }
+    return data;
+}
+
+let stages: list[fn(list[int]): list[int]] = [invert, clampLow, threshold];
+let result = await runPipeline(stages, [0, 40, 90, 127, 128, 200, 240, 255]);
+println(result);
+@@@END
+
+@@@ROW a0a9f64a-2676-5e67-98d9-e01d4563a73f
+@@@LOUP_TOPIC bounds-checked binary reader over bytes
+@@@CHECK run
+@@@INSTRUCTION
+In code review, our file-format parser advances a `const uint8_t *p` and reads integers with casts. Wrap the same job idiomatically in Loup: a `Reader` class over `bytes` with `u8`, `u16le`, `u32le` and a clear error when the data runs out.
+@@@EXPLANATION
+The reader owns the `bytes` value and a position; every read checks that enough bytes remain before touching them and advances the position, so a truncated file produces a `ShortRead` naming the field instead of an over-read. Multi-byte values are assembled from bytes in an explicit order, which avoids the alignment and endianness assumptions of pointer casts. Callers write straight-line code (`r.u16le("version")`). The program parses a small header and then a truncated one.
+@@@CODE
+@mode(host.scripted)
+
+class ShortRead : Exception {}
+
+class Reader {
+    let data: bytes;
+    pub var pos: int = 0;
+
+    new(data: bytes) {
+        this.data = data;
+    }
+
+    modifier func need(n: int, what: string): void {
+        if (this.pos + n > this.data.length()) {
+            let have = this.data.length() - this.pos;
+            throw ShortRead(i"{$ what $}: need {$ n $} byte(s) at offset {$ this.pos $}, have {$ have $}");
+        }
+    }
+
+    pub modifier func u8(what: string): int {
+        this.need(1, what);
+        let v = this.data[this.pos] as int;
+        this.pos = this.pos + 1;
+        return v;
+    }
+
+    pub modifier func u16le(what: string): int {
+        this.need(2, what);
+        let v = (this.data[this.pos] as int) | ((this.data[this.pos + 1] as int) << 8);
+        this.pos = this.pos + 2;
+        return v;
+    }
+
+    pub modifier func u32le(what: string): int {
+        this.need(4, what);
+        var v = 0;
+        for (k in 0..4) {
+            v = v | ((this.data[this.pos + k] as int) << (8 * k));
+        }
+        this.pos = this.pos + 4;
+        return v;
+    }
+}
+
+func parse(data: bytes): string {
+    let r = Reader(data);
+    var out = "";
+    safe {
+        let kind = r.u8("kind");
+        let version = r.u16le("version");
+        let count = r.u32le("count");
+        out = i"kind {$ kind $}, version {$ version $}, count {$ count $}";
+    }
+    return out;
+}
+
+println(parse(bytesFromInts([7, 3, 1, 0x10, 0x27, 0, 0])));
+try {
+    println(parse(bytesFromInts([7, 3, 1, 0x10])));
+} catch (ShortRead as e) {
+    println(i"truncated: {$ e.message $}");
+}
+@@@END
+
+@@@ROW b64a242b-e68f-51fb-a323-daa83b550c8e
+@@@LOUP_TOPIC capacity-checked binary writer
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust production snippet: the counterpart of a C writer that pokes bytes through `uint8_t *out` with a remaining-length counter, as a Loup `Writer` with a fixed capacity, little-endian put methods, and an error instead of an overflow.
+@@@EXPLANATION
+The writer collects bytes in a list and refuses any write that would exceed its declared capacity, naming the field and the shortfall; the finished record is produced once as `bytes`. Because the capacity check is inside every put method, a caller cannot forget it, which was the usual C bug. Values are masked to their width before being split into bytes. The program writes a record that fits and one that overflows a 10-byte capacity.
+@@@CODE
+@mode(host.scripted)
+
+class WriteOverflow : Exception {}
+
+class Writer {
+    var out: list[int] = [];
+    let capacity: int;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    modifier func put(v: int, width: int, what: string): void {
+        if (this.out.length() + width > this.capacity) {
+            let left = this.capacity - this.out.length();
+            throw WriteOverflow(i"{$ what $}: {$ width $} byte(s) do not fit, {$ left $} left");
+        }
+        for (k in 0..width) {
+            this.out.push((v >> (8 * k)) & 0xFF);
+        }
+    }
+
+    pub modifier func u8(v: int, what: string): void {
+        this.put(v, 1, what);
+    }
+
+    pub modifier func u16(v: int, what: string): void {
+        this.put(v, 2, what);
+    }
+
+    pub modifier func u32(v: int, what: string): void {
+        this.put(v, 4, what);
+    }
+
+    pub func finish(): bytes {
+        return bytesFromInts(this.out);
+    }
+}
+
+func record(edits w: Writer, sensors: int): bytes {
+    safe {
+        w.u8(1, "kind");
+        w.u32(1731900000, "timestamp");
+        for (s in 0..sensors) {
+            w.u16(400 + s, i"sensor {$ s $}");
+        }
+    }
+    return w.finish();
+}
+
+let small = Writer(10);
+println(record(edits: small, 2).toHex());
+let tooSmall = Writer(10);
+try {
+    record(edits: tooSmall, 4);
+} catch (WriteOverflow as e) {
+    println(i"refused: {$ e.message $}");
+}
+@@@END
+
+@@@ROW c8fe51f3-0c12-5f56-9407-0ea3ef16482d
+@@@LOUP_TOPIC worker exceptions surfacing through join
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust multi-threaded snippet that handles failures in workers which validate their own index ranges of a shared dataset: a worker that hits a corrupt record should fail with a clear error, the main thread should report it through `join()`, and the other workers' results must still be used.
+@@@EXPLANATION
+An exception thrown inside a `Thread.spawnWith` body is re-raised by that handle's `join()`, so the main thread can catch it per worker, record which range failed, and keep the other results; nothing is left half-written because workers return values rather than writing into shared memory. Each worker validates the records it reads, so a corrupt value is reported with its index instead of propagating as a silent wrong total. The program runs four workers over 400 records, one range containing a corrupt record.
+@@@CODE
+@mode(host.scripted)
+
+class CorruptRecord : Exception {}
+
+func makeData(): list[int] {
+    var d: list[int] = [];
+    for (i in 0..400) {
+        d.push(if (i == 237) {
+            -1
+        } else {
+            i % 50
+        });
+    }
+    return d;
+}
+
+let DATA = makeData();
+
+func sumRange(lo: int, hi: int): int {
+    var s = 0;
+    for (i in lo..hi) {
+        if (DATA[i] < 0) {
+            throw CorruptRecord(i"record {$ i $} has value {$ DATA[i] $}");
+        }
+        s = s + DATA[i];
+    }
+    return s;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (w in 0..4) {
+    hs.push(Thread.spawnWith(func() => sumRange(w * 100, (w + 1) * 100)));
+}
+
+var total = 0;
+var failed: list[string] = [];
+var rangeNo = 0;
+for (h in hs) {
+    try {
+        total = total + h.join();
+    } catch (CorruptRecord as e) {
+        failed.push(i"range {$ rangeNo $}: {$ e.message $}");
+    }
+    rangeNo = rangeNo + 1;
+}
+
+println(i"partial total from healthy ranges: {$ total $}");
+for (f in failed) {
+    println(i"failed {$ f $}");
+}
+@@@END
+
+@@@ROW cd85daa9-c11d-5a1b-bcec-f4207e694d0c
+@@@LOUP_TOPIC iterative graph traversal with explicit index stacks
+@@@CHECK run
+@@@INSTRUCTION
+Write a robust snippet for a systems build tool: topologically order build targets with an explicit stack of node indices (no recursion over pointer-linked nodes), and report a dependency cycle instead of overflowing the stack.
+@@@EXPLANATION
+Recursion over pointer-linked nodes can overflow the call stack on deep graphs and loops forever on cycles. An explicit stack of `(node, next child index)` pairs over an adjacency list of indices does the same depth-first walk iteratively, with a three-state marker per node (unvisited, in progress, done) that detects a cycle the moment an in-progress node is reached again. The program orders a six-target graph and then rejects a graph with a cycle.
+@@@CODE
+@mode(host.scripted)
+
+class CycleError : Exception {}
+
+func topo(names: list[string], deps: list[list[int]]): list[string] {
+    var state: list[int] = [];
+    for (i in 0..names.length()) {
+        state.push(0);
+    }
+    var order: list[string] = [];
+    for (root in 0..names.length()) {
+        if (state[root] != 0) {
+            continue;
+        }
+        var stack: list[tuple[int, int]] = [(root, 0)];
+        state[root] = 1;
+        while (stack.length() > 0) {
+            let top = stack[stack.length() - 1];
+            let node = top.0;
+            let k = top.1;
+            if (k < deps[node].length()) {
+                stack[stack.length() - 1] = (node, k + 1);
+                let child = deps[node][k];
+                if (state[child] == 1) {
+                    throw CycleError(i"{$ names[node] $} -> {$ names[child] $} closes a cycle");
+                }
+                if (state[child] == 0) {
+                    state[child] = 1;
+                    stack.push((child, 0));
+                }
+            } else {
+                state[node] = 2;
+                order.push(names[node]);
+                stack = stack.slice(0, stack.length() - 1);
+            }
+        }
+    }
+    return order;
+}
+
+let names = ["app", "net", "json", "core", "log", "tests"];
+let deps = [[1, 2, 4], [3, 4], [3], [], [3], [0]];
+println(i"build order: {$ topo(names, deps) $}");
+try {
+    topo(["a", "b", "c"], [[1], [2], [0]]);
+} catch (CycleError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW e29c3d3f-7441-5830-8ef6-5e4a88e1f891
+@@@LOUP_TOPIC tail -n with a fixed ring of line slots
+@@@CHECK run
+@@@INSTRUCTION
+Implement `tail -n 3` for our CLI imperatively: read lines one by one and keep only the last N in a fixed ring of slots indexed by a write counter, instead of the C version's array of `char *` that it shuffled on every line.
+@@@EXPLANATION
+A ring of N string slots plus a running line count is all `tail` needs: each new line overwrites slot `count % N`, so memory stays at N lines however long the input is, and nothing is shifted. Printing starts at slot `count % N` (the oldest surviving line) when the ring is full. Strings are values, so overwriting a slot simply replaces the reference; no slot can point at a freed line. The program feeds eight lines and prints the last three, then a two-line input.
+@@@CODE
+@mode(host.scripted)
+
+func tail(lines: list[string], n: int): list[string] {
+    var ring: list[string] = [];
+    for (i in 0..n) {
+        ring.push("");
+    }
+    var count = 0;
+    for (line in lines) {
+        ring[count % n] = line;
+        count = count + 1;
+    }
+    var out: list[string] = [];
+    let kept = if (count < n) {
+        count
+    } else {
+        n
+    };
+    for (k in (count - kept)..count) {
+        out.push(ring[k % n]);
+    }
+    return out;
+}
+
+let log = ["boot", "mount /", "start sshd", "start nginx", "cron tick", "disk 91%", "cron tick", "backup ok"];
+for (l in tail(log, 3)) {
+    println(l);
+}
+
+println("--");
+for (l in tail(["only", "two"], 3)) {
+    println(l);
+}
+@@@END
+
+@@@ROW f05ead38-89bb-5fd3-a412-728edf6f6caf
+@@@LOUP_TOPIC tagged values with heap ids in a toy VM
+@@@CHECK run
+@@@INSTRUCTION
+Design, idiomatically, the value representation for a small scripting VM in a systems project: C used a tagged union with a `void *` for heap objects. Use a Loup enum whose heap variant holds an index into a VM-owned object table, and implement string concatenation through it.
+@@@EXPLANATION
+An enum with payloads is a safe tagged union: `Value.Int(n)`, `Value.Bool(b)` or `Value.Ref(id)`, and `match` forces every use to handle every tag, so a heap reference can never be read as an integer by mistake. Heap objects live in a VM-owned list and are addressed by index, so no value holds a raw pointer, and an id that does not exist is detected by bounds checking. The program allocates two strings, concatenates them into a third heap object, and prints the results and the heap size.
+@@@CODE
+@mode(host.scripted)
+
+enum Value {
+    Int(n: int),
+    Bool(b: bool),
+    Ref(id: int),
+}
+
+class Vm {
+    pub var heap: list[string] = [];
+
+    pub modifier func allocString(s: string): Value {
+        this.heap.push(s);
+        return Value.Ref(id = this.heap.length() - 1);
+    }
+
+    pub func show(v: Value): string {
+        return match v {
+            Int(n) => n.to_string(),
+            Bool(b) => b.to_string(),
+            Ref(id) => "\"" + this.heap[id] + "\"",
+        };
+    }
+
+    pub func raw(v: Value): string {
+        return match v {
+            Int(n) => n.to_string(),
+            Bool(b) => b.to_string(),
+            Ref(id) => this.heap[id],
+        };
+    }
+
+    pub modifier func concat(a: Value, b: Value): Value {
+        return this.allocString(this.raw(a) + this.raw(b));
+    }
+}
+
+let vm = Vm();
+safe {
+    let a = vm.allocString("loup");
+    let b = vm.allocString("-vm");
+    let c = vm.concat(a, b);
+    let d = vm.concat(c, Value.Int(n = 2));
+    for (v in [a, c, d, Value.Bool(b = true)]) {
+        println(vm.show(v));
+    }
+}
+
+println(i"heap objects: {$ vm.heap.length() $}");
+@@@END
+
+@@@ROW f18cffdd-18fd-554a-b732-6b5aac0d0b39
+@@@LOUP_TOPIC typed foreign-key references resolved to Option
+@@@CHECK run
+@@@INSTRUCTION
+Concise production design: records in our order service refer to customers and warehouses. Instead of in-memory pointers, use small typed reference structs (table + id) resolved through a lookup that returns `Option`, so a dangling reference is a handled case.
+@@@EXPLANATION
+A reference struct names what it points at (`WarehouseRef { var id: int }`), so it can be stored, serialized and compared freely, and resolving it is an explicit lookup that returns `Option`: a reference to a deleted warehouse yields `None`, which the caller must handle, rather than a crash or a read of stale memory. The program resolves two orders, one of which references a warehouse that was decommissioned.
+@@@CODE
+@mode(host.scripted)
+
+struct WarehouseRef {
+    var id: int = 0;
+}
+
+struct Order {
+    var no: string = "";
+    var source: WarehouseRef;
+}
+
+let WAREHOUSES: dict[int, string] = {1: "Oslo DC", 3: "Gothenburg DC"};
+
+func resolve(r: WarehouseRef): Option[string] {
+    return WAREHOUSES.get(r.id);
+}
+
+for (o in [Order(no = "SO-100", source = WarehouseRef(id = 3)), Order(no = "SO-101", source = WarehouseRef(id = 2))]) {
+    match resolve(o.source) {
+        Some(name) => {
+            println(i"{$ o.no $} ships from {$ name $}");
+        }
+        None => {
+            println(i"{$ o.no $}: warehouse {$ o.source.id $} no longer exists, needs reassignment");
+        }
+    }
+}
+@@@END
+
+@@@ROW f9b1e901-06b4-5e35-a69f-e72188da8440
+@@@LOUP_TOPIC gap buffers addressed by indices
+@@@CHECK run
+@@@INSTRUCTION
+Implement a robust gap buffer for a text editor on a memory-limited device: characters live in one fixed-capacity buffer with a gap at the cursor, insertion and cursor moves are index operations, and inserting past capacity is refused instead of overwriting memory.
+@@@EXPLANATION
+A gap buffer keeps the text in one array with an empty gap at the cursor: inserting writes into the gap, moving the cursor moves characters across the gap. In C this is done with two pointers into one allocation; here the buffer is a fixed `buffer[int, 32]` of character codes and the gap is two indices, so every access is checked and a full buffer refuses inserts with an error. The program types text, moves the cursor left, inserts in the middle, and then overflows the capacity.
+@@@CODE
+@mode(host.scripted)
+
+class BufferFull : Exception {}
+
+class GapBuffer {
+    var chars: buffer[int, 32];
+    var gapStart: int = 0;
+    var gapEnd: int = 32;
+
+    pub modifier func insert(text: string): void {
+        for (i in 0..text.byteLength()) {
+            if (this.gapStart == this.gapEnd) {
+                throw BufferFull(i"no room for '{$ text $}'");
+            }
+            this.chars[this.gapStart] = text.byteAt(i);
+            this.gapStart = this.gapStart + 1;
+        }
+    }
+
+    pub modifier func left(n: int): void {
+        for (k in 0..n) {
+            if (this.gapStart == 0) {
+                return;
+            }
+            this.gapStart = this.gapStart - 1;
+            this.gapEnd = this.gapEnd - 1;
+            this.chars[this.gapEnd] = this.chars[this.gapStart];
+        }
+    }
+
+    pub func text(): string {
+        var codes: list[int] = [];
+        for (i in 0..this.gapStart) {
+            codes.push(this.chars[i]);
+        }
+        for (i in this.gapEnd..32) {
+            codes.push(this.chars[i]);
+        }
+        return bytesFromInts(codes).toString();
+    }
+}
+
+let g = GapBuffer();
+safe {
+    g.insert("hello world");
+    g.left(5);
+    g.insert("brave new ");
+    println(g.text());
+    try {
+        g.insert("and a very long tail");
+    } catch (BufferFull as e) {
+        println(i"refused: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW fe4f904c-77ea-519f-869b-de2ea2e76345
+@@@LOUP_TOPIC indexed result slots assembled from async tasks
+@@@CHECK run
+@@@INSTRUCTION
+Write an imperative async snippet that downloads five map tiles in parallel and stores each result in its slot of a result list by index, the way the C version wrote into `results[i]` through a pointer, without any task writing into shared memory.
+@@@EXPLANATION
+Each task returns `(index, data)` instead of writing into a shared array; the caller pre-sizes a result list and, after awaiting each task, places the data into the slot named by the index. Tasks share nothing, so there is no race even if they finish out of order, and a slot that was never filled is detectable because it still holds the placeholder. The program fetches five tiles through `spawnBlocking` and prints the assembled list.
+@@@CODE
+@mode(host.scripted)
+
+func fetchTile(index: int, z: int, x: int, y: int): tuple[int, string] {
+    return (index, i"tile {$ z $}/{$ x $}/{$ y $} ({$ (x * 31 + y * 17) % 900 + 100 $} B)");
+}
+
+async func fetchAll(coords: list[tuple[int, int, int]]): Task[list[string]] {
+    var slots: list[string] = [];
+    for (c in coords) {
+        slots.push("<missing>");
+    }
+    var tasks: list[Task[tuple[int, string]]] = [];
+    var i = 0;
+    for (c in coords) {
+        let idx = i;
+        tasks.push(spawnBlocking(func() => fetchTile(idx, c.0, c.1, c.2)));
+        i = i + 1;
+    }
+    for (t in tasks) {
+        let r = await t;
+        slots[r.0] = r.1;
+    }
+    return slots;
+}
+
+let tiles = await fetchAll([(12, 2190, 1201), (12, 2191, 1201), (12, 2190, 1202), (12, 2191, 1202), (13, 4381, 2403)]);
+for (t in tiles) {
+    println(t);
+}
+@@@END
+
+@@@ROW 074622ff-eedd-508c-961b-a318a30d25ab
+@@@LOUP_TOPIC module-level registries filled once at startup
+@@@CHECK run
+@@@INSTRUCTION
+What are the best practices for a module-level, mutable registry of serializers keyed by format name in a systems tool, so new formats can be added extensibly without the registry becoming a free-for-all global like a C `static` array?
+@@@EXPLANATION
+A module-level `var` is Loup's counterpart of a mutable global, and it needs no unsafe marker, but the usual discipline still applies: make it private to its module, mutate it only through a `register` function that validates (no duplicate names), fill it once during startup, and read it through a lookup that reports unknown formats clearly. If threads are involved later, freeze it or wrap it in a `synchronized class`. The program registers three serializers, rejects a duplicate, and serializes one record with each.
+@@@CODE
+@mode(host.scripted)
+
+class RegistryError : Exception {}
+var serializers: dict[string, fn(dict[string, string]): string] = {};
+
+func register(name: string, f: fn(dict[string, string]): string): void {
+    if (serializers.contains(name)) {
+        throw RegistryError(i"format '{$ name $}' already registered");
+    }
+    serializers[name] = f;
+}
+
+func serialize(name: string, rec: dict[string, string]): string {
+    let run = match serializers.get(name) {
+        Some(f) => f,
+        None => throw RegistryError(i"unknown format '{$ name $}'"),
+    };
+    return run(rec);
+}
+
+func toCsv(r: dict[string, string]): string {
+    return r.values().join(",");
+}
+
+func toKv(r: dict[string, string]): string {
+    var parts: list[string] = [];
+    for (k in r.keys()) {
+        parts.push(k + "=" + r[k]);
+    }
+    return parts.join(" ");
+}
+
+func toPipe(r: dict[string, string]): string {
+    return r.values().join("|");
+}
+
+register("csv", toCsv);
+register("kv", toKv);
+register("pipe", toPipe);
+try {
+    register("csv", toPipe);
+} catch (RegistryError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+
+let rec: dict[string, string] = {"host": "db1", "port": "5432", "role": "replica"};
+for (f in ["csv", "kv", "pipe"]) {
+    println(i"{$ f $}: {$ serialize(f, rec) $}");
+}
+@@@END
+
+@@@ROW 11247cb8-526d-5a20-a72d-3f23f370a6e2
+@@@LOUP_TOPIC module-level counters shared by async tasks
+@@@CHECK run
+@@@INSTRUCTION
+Our async crawler keeps module-level counters (pages fetched, bytes, errors) that many tasks update, the way C code used `static int` globals. What are the low-level best practices so those counters stay correct once tasks actually run in parallel?
+@@@EXPLANATION
+Plain module-level `var`s are fine for single-task code, but counters updated from parallel work should be `Atomic[int]` values held in module-level `let`s: `fetchAdd` is indivisible, so no update is lost whichever tasks overlap (§2-1.8.2). Updates that combine several values (here "record the largest page") use a compare-and-swap loop rather than read-then-write. Keep the counters private to the module and expose a single snapshot function. The program crawls eight pages in parallel blocking jobs and prints the totals.
+@@@CODE
+@mode(host.scripted)
+
+let PAGES: Atomic[int] = Atomic.new(0);
+let BYTES: Atomic[int] = Atomic.new(0);
+let ERRORS: Atomic[int] = Atomic.new(0);
+let LARGEST: Atomic[int] = Atomic.new(0);
+
+func fetchBlocking(url: string): int {
+    if (url.endsWith("/broken")) {
+        ERRORS.fetchAdd(1);
+        return 0;
+    }
+    let size = url.length() * 1000;
+    PAGES.fetchAdd(1);
+    BYTES.fetchAdd(size);
+    var cur = LARGEST.load();
+    while (size > cur and not LARGEST.compareExchange(cur, size).0) {
+        cur = LARGEST.load();
+    }
+    return size;
+}
+
+func snapshot(): string {
+    let counts = i"pages {$ PAGES.load() $}, bytes {$ BYTES.load() $}, errors {$ ERRORS.load() $}";
+    return counts + i", largest {$ LARGEST.load() $}";
+}
+
+async func crawl(urls: list[string]): Task[void] {
+    var tasks: list[Task[int]] = [];
+    for (u in urls) {
+        tasks.push(spawnBlocking(func() => fetchBlocking(u)));
+    }
+    for (t in tasks) {
+        await t;
+    }
+}
+
+await crawl(["https://a.test/", "https://a.test/about", "https://a.test/broken", "https://a.test/blog/2026/11/loup",
+             "https://a.test/contact", "https://b.test/", "https://b.test/broken", "https://b.test/docs"]);
+println(snapshot());
+@@@END
+
+@@@ROW 1234ccf2-398c-53a6-bf3d-214a851a0a97
+@@@LOUP_TOPIC module let and const for process-wide configuration
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: for a web server's process-wide settings (port, worker count, allowed origins), when should a module-level binding be `const`, `let` or `var`, and what's the best-practice design?
+@@@EXPLANATION
+Use `const` for values known at compile time (port defaults, limits): they fold into the code and cannot change. Use a module-level `let` for values computed once at startup (here, the parsed origin list): the binding cannot be reassigned after initialization, so it is safe to read from every request. Reserve `var` for state that genuinely changes, and keep it behind functions. In C all three would have been `static` globals with only a comment to tell them apart. The program shows each kind and the compile errors the others prevent, in comments.
+@@@CODE
+@mode(host.scripted)
+
+const DEFAULT_PORT: int = 8080;
+const MAX_WORKERS: int = 64;
+
+func parseOrigins(raw: string): list[string] {
+    var out: list[string] = [];
+    for (o in raw.split(",")) {
+        if (o.trim().length() > 0) {
+            out.push(o.trim());
+        }
+    }
+    return out;
+}
+
+let ALLOWED_ORIGINS = parseOrigins("https://shop.test, https://admin.shop.test,");
+var requestsServed: int = 0;
+
+func allow(origin: string): bool {
+    requestsServed = requestsServed + 1;
+    return ALLOWED_ORIGINS.contains(origin);
+}
+
+# DEFAULT_PORT = 9090;         // error: cannot assign to a constant
+# ALLOWED_ORIGINS = [];        // error: cannot assign to `let` binding
+
+println(i"port {$ DEFAULT_PORT $}, max workers {$ MAX_WORKERS $}, origins {$ ALLOWED_ORIGINS $}");
+println(i"{$ allow("https://shop.test") $} {$ allow("https://evil.test") $}; served {$ requestsServed $}");
+@@@END
+
+@@@ROW 2fd3377b-49f1-51c0-a28f-cc502e96060f
+@@@LOUP_TOPIC startup-validated module constants
+@@@CHECK run
+@@@INSTRUCTION
+For a rate-limiting library, what are zero-cost best practices for module-level tunables (window size, burst, refill rate): how do I keep them constant, validate their relationships once, and avoid re-checking on every call?
+@@@EXPLANATION
+Values that never change belong in `const`s, which cost nothing at run time. Relationships between them (burst at least the per-second rate, window a multiple of the tick) are validated once by a function that initializes a module-level `let`; if validation fails, the module fails to initialize with a clear message, so no call ever runs with an inconsistent configuration, and the hot path does no checking. The program validates the constants, then runs the limiter over a burst of requests.
+@@@CODE
+@mode(host.scripted)
+
+class ConfigError : Exception {}
+const WINDOW_MS: int = 1000;
+const TICK_MS: int = 100;
+const RATE_PER_SEC: int = 5;
+const BURST: int = 8;
+
+func validated(): bool {
+    if (WINDOW_MS % TICK_MS != 0) {
+        throw ConfigError("window must be a multiple of the tick");
+    }
+    if (BURST < RATE_PER_SEC) {
+        throw ConfigError("burst must be at least the per-second rate");
+    }
+    return true;
+}
+
+let CONFIG_OK = validated(); # checked once, when the module loads
+var tokens: int = BURST;
+
+func allowRequest(): bool {
+    if (tokens == 0) {
+        return false;
+    }
+    tokens = tokens - 1;
+    return true;
+}
+
+println(i"config validated: {$ CONFIG_OK $}");
+var allowed = 0;
+for (r in 0..12) {
+    if (allowRequest()) {
+        allowed = allowed + 1;
+    }
+}
+
+println(i"burst of 12: {$ allowed $} allowed, {$ 12 - allowed $} limited");
+@@@END
+
+@@@ROW 3d468805-4955-5cd7-8d6b-18db7839f26d
+@@@LOUP_TOPIC replacing global flags with an explicit config value
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI started with three module-level flags (`var verbose`, `var dryRun`, `var colour`) set by the argument parser and read everywhere, mirroring C globals. Refactor robustly so functions receive the settings explicitly and tests can run with different settings side by side.
+@@@EXPLANATION
+Mutable module-level flags make every function depend on hidden state, and two configurations cannot coexist (tests end up resetting globals between runs). The refactor parses arguments into one immutable `Options` struct and passes it to the functions that need it; the struct is a value, so each caller's settings are independent. If a single global is still wanted for the program's entry point, keep it as one module-level `let` assigned once. The program parses two command lines and runs the same operation with each, side by side.
+@@@CODE
+@mode(host.scripted)
+
+struct Options {
+    var verbose: bool = false;
+    var dryRun: bool = false;
+    var colour: bool = true;
+}
+
+func parseArgs(argv: list[string]): Options {
+    var o = Options();
+    for (a in argv) {
+        if (a == "-v") {
+            o.verbose = true;
+        }
+        if (a == "--dry-run") {
+            o.dryRun = true;
+        }
+        if (a == "--no-colour") {
+            o.colour = false;
+        }
+    }
+    return o;
+}
+
+func syncFiles(opts: Options, files: list[string]): string {
+    var log: list[string] = [];
+    for (f in files) {
+        if (opts.verbose) {
+            log.push(i"checking {$ f $}");
+        }
+        log.push(if (opts.dryRun) {
+            i"would copy {$ f $}"
+        } else {
+            i"copied {$ f $}"
+        });
+    }
+    let prefix = if (opts.colour) {
+        "[colour] "
+    } else {
+        ""
+    };
+    return prefix + log.join("; ");
+}
+
+let a = parseArgs(["-v", "--dry-run"]);
+let b = parseArgs(["--no-colour"]);
+println(syncFiles(a, ["a.txt", "b.txt"]));
+println(syncFiles(b, ["a.txt", "b.txt"]));
+@@@END
+
+@@@ROW 47ad47d6-5502-5f7f-9a6c-c3723a959e60
+@@@LOUP_TOPIC module state written from closures and threads
+@@@CHECK run
+@@@INSTRUCTION
+In a systems daemon, a module-level `var lastHeartbeat` is written by a timer closure and by worker threads, like a C `static` updated from several places. What are the safe best practices, and how should the code be refactored?
+@@@EXPLANATION
+Loup makes the first problem visible: a closure that assigns a module variable must declare `global lastHeartbeat;`, otherwise it is `E_GLOBAL_MISSING` (§1-7.3), so hidden writes to globals do not slip in. The second problem, writes from several threads, needs a synchronized value: an `Atomic[int]` for a single number, a `Mutex` or `synchronized class` for anything larger. The refactor keeps the timestamp in a module-level `Atomic`, which needs no `global` declaration because the binding itself is never reassigned. The program updates the heartbeat from a closure and from three threads.
+@@@CODE
+@mode(host.scripted)
+
+var lastBeatUnsafe: int = 0; # old style: plain module var
+let LAST_BEAT: Atomic[int] = Atomic.new(0); # refactored
+
+func beatFromWorker(t: int): int {
+    var cur = LAST_BEAT.load();
+    while (t > cur and not LAST_BEAT.compareExchange(cur, t).0) {
+        cur = LAST_BEAT.load();
+    }
+    return t;
+}
+
+let timer = func(t: int): void {
+    global lastBeatUnsafe; # required: the closure assigns a module var
+    lastBeatUnsafe = t;
+};
+timer(100);
+println(i"closure wrote plain var: {$ lastBeatUnsafe $}");
+var hs: list[ThreadHandle[int]] = [];
+for (t in [140, 120, 160]) {
+    hs.push(Thread.spawnWith(func() => beatFromWorker(t)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+println(i"atomic heartbeat (latest wins): {$ LAST_BEAT.load() $}");
+@@@END
+
+@@@ROW 52a4054f-5dd2-5d23-843a-3c0fa34a0261
+@@@LOUP_TOPIC registration-based plugin tables in module state
+@@@CHECK run
+@@@INSTRUCTION
+Design question for a systems monitoring agent: plugins (disk, network, temperature) should be added without editing a central switch statement. What's the best-practice design for the module-level plugin table, and how is it kept extensible and safe?
+@@@EXPLANATION
+Keep one private module-level table from plugin name to an interface implementation, and give plugins exactly one entry point to it (`registerPlugin`), which validates names. The agent iterates the table without knowing the concrete classes, so adding a plugin is a new class plus one registration line. Because the table is only written during startup, it can be read freely afterwards; if registration ever happens concurrently, move it into a `synchronized class`. The program registers three plugins and runs one collection round.
+@@@CODE
+@mode(host.scripted)
+
+interface Probe {
+    func collect(): string;
+}
+
+class DiskProbe implements Probe {
+    pub func collect(): string {
+        return "disk /: 71% used";
+    }
+}
+
+class NetProbe implements Probe {
+    pub func collect(): string {
+        return "net eth0: 12.4 Mbit/s";
+    }
+}
+
+class TempProbe implements Probe {
+    pub func collect(): string {
+        return "temp cpu: 58 C";
+    }
+}
+
+var plugins: dict[string, Probe] = {};
+
+func registerPlugin(name: string, p: Probe): bool {
+    if (plugins.contains(name) or name.length() == 0) {
+        return false;
+    }
+    plugins[name] = p;
+    return true;
+}
+
+func collectAll(): list[string] {
+    var out: list[string] = [];
+    for (name in plugins.keys()) {
+        out.push(i"[{$ name $}] {$ plugins[name].collect() $}");
+    }
+    return out;
+}
+
+registerPlugin("disk", DiskProbe());
+registerPlugin("net", NetProbe());
+registerPlugin("temp", TempProbe());
+println(i"duplicate accepted: {$ registerPlugin("disk", TempProbe()) $}");
+for (line in collectAll()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 5786723c-4917-518e-9436-506c2c964085
+@@@LOUP_TOPIC global counters refactored into a synchronized stats object
+@@@CHECK run
+@@@INSTRUCTION
+Refactor imperatively: our web server tracks `var hits`, `var misses` and `var bytesOut` as module-level variables that request threads update. Replace them with a `synchronized class` so each request's update of all three happens together.
+@@@EXPLANATION
+Three separate globals can be updated half-way (a hit counted but its bytes not yet) and read in an inconsistent combination. A `synchronized class` holds all three as fields, and one `modifier` method updates them together under the object's lock (§3-2.4.13); a `snapshot` method reads them together too. One module-level `let` holds the single instance, so request code still reaches it easily, but only through these methods. The program serves twelve requests on four threads and prints a consistent snapshot.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class CacheStats implements Sendable {
+    var hits: int = 0;
+    var misses: int = 0;
+    var bytesOut: int = 0;
+
+    pub modifier func record(hit: bool, bytes: int): void {
+        if (hit) {
+            this.hits = this.hits + 1;
+        } else {
+            this.misses = this.misses + 1;
+        }
+        this.bytesOut = this.bytesOut + bytes;
+    }
+
+    pub modifier func snapshot(): string {
+        return i"hits {$ this.hits $}, misses {$ this.misses $}, bytes {$ this.bytesOut $}";
+    }
+}
+
+let STATS = CacheStats();
+
+func serve(worker: int): int {
+    for (r in 0..3) {
+        let hit = (worker + r) % 3 != 0;
+        safe {
+            STATS.record(hit, if (hit) {
+                512
+            } else {
+                4096
+            });
+        }
+    }
+    return 3;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (w in 0..4) {
+    hs.push(Thread.spawnWith(func() => serve(w)));
+}
+
+var n = 0;
+for (h in hs) {
+    n = n + h.join();
+}
+
+safe {
+    println(i"{$ n $} requests: {$ STATS.snapshot() $}");
+}
+@@@END
+
+@@@ROW 61dbf30b-9825-57a1-a89b-9d27ef1dbe59
+@@@LOUP_TOPIC small accessor APIs around module-level atomics
+@@@CHECK run
+@@@INSTRUCTION
+What's the zero-cost best practice for wrapping a module-level `Atomic` counter (in-flight jobs) used from many threads, so call sites can't misuse it, e.g. decrementing below zero or forgetting to decrement?
+@@@EXPLANATION
+Expose two or three tiny functions instead of the atomic itself: `enter()` increments and returns the new count, `leave()` decrements and throws if it would go negative, and `inFlight()` reads. The atomic stays a private module-level `let`, so every update goes through code that preserves the invariant; the wrappers compile to the same `fetchAdd`/`fetchSub` calls, so they cost nothing extra. Pairing `enter` with `leave` in `try`/`finally` makes forgetting the decrement impossible on error paths. The program runs jobs on threads, one of which fails, and the counter returns to zero.
+@@@CODE
+@mode(host.scripted)
+
+class CounterUnderflow : Exception {}
+let IN_FLIGHT: Atomic[int] = Atomic.new(0);
+let PEAK: Atomic[int] = Atomic.new(0);
+
+func enter(): int {
+    let now = IN_FLIGHT.fetchAdd(1) + 1;
+    var p = PEAK.load();
+    while (now > p and not PEAK.compareExchange(p, now).0) {
+        p = PEAK.load();
+    }
+    return now;
+}
+
+func leave(): void {
+    let before = IN_FLIGHT.fetchSub(1);
+    if (before <= 0) {
+        IN_FLIGHT.fetchAdd(1);
+        throw CounterUnderflow("leave() without matching enter()");
+    }
+}
+
+func inFlight(): int {
+    return IN_FLIGHT.load();
+}
+
+func job(n: int): int {
+    enter();
+    try {
+        if (n == 3) {
+            throw ValueError("job 3 failed");
+        }
+        return n * 10;
+    } finally {
+        leave();
+    }
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (n in 1..6) {
+    hs.push(Thread.spawnWith(func() => job(n)));
+}
+
+for (h in hs) {
+    try {
+        h.join();
+    } catch (ValueError as e) {
+        println(i"worker failed: {$ e.message $}");
+    }
+}
+
+println(i"in flight now: {$ inFlight() $}, peak: {$ PEAK.load() $}");
+try {
+    leave();
+} catch (CounterUnderflow as e) {
+    println(i"caught: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 673b00b6-5a6d-5c38-9250-7095e08fae8f
+@@@LOUP_TOPIC serialized access to a global log sink
+@@@CHECK run
+@@@INSTRUCTION
+Best practices for a web server's global access log: one module-level sink, many request threads, every line must carry a unique sequence number and lines must never interleave. How do we serialize writes safely?
+@@@EXPLANATION
+The sink is shared mutable state, so all writes must go through one serialization point: a module-level `Mutex` whose `withLock` body assigns the sequence number and appends the line in one critical section, so numbering and ordering can never disagree. The guard's own value is the next sequence number, which keeps the counter inside the lock rather than in a separate global. `withLock` releases even if formatting throws. The program logs from four request threads and prints the sink.
+@@@CODE
+@mode(host.scripted)
+
+let LOG_LOCK: Mutex[int] = Mutex.new(1);
+var accessLog: list[string] = [];
+
+func logRequest(method: string, path: string, status: int): int {
+    var seq = 0;
+    LOG_LOCK.withLock(func(g: MutexGuard[int]) {
+        global accessLog;
+        nonlocal seq;
+        seq = g.get();
+        accessLog.push(i"#{$ seq $} {$ method $} {$ path $} {$ status $}");
+        g.set(seq + 1);
+    });
+    return seq;
+}
+
+let reqs = [("GET", "/", 200), ("POST", "/cart", 201), ("GET", "/missing", 404), ("GET", "/api/items", 200)];
+var hs: list[ThreadHandle[int]] = [];
+for (r in reqs) {
+    hs.push(Thread.spawnWith(func() => logRequest(r.0, r.1, r.2)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+for (line in accessLog) {
+    println(line);
+}
+@@@END
+
+@@@ROW 68b22951-66e0-5411-b230-d32edf49cc66
+@@@LOUP_TOPIC accessor functions encapsulating module variables
+@@@CHECK run
+@@@INSTRUCTION
+In a CLI tool, a module-level `var currentProfile` is read and written from many functions and from callbacks. What low-level best practices keep that global manageable, and how do accessor functions help?
+@@@EXPLANATION
+Wrap the variable in a getter and a setter: the setter validates (unknown profiles are rejected) and records changes, and callbacks call the setter instead of assigning the variable, so they need no `global` declaration and cannot bypass validation. With every write in one function, a breakpoint or a log line there sees all changes, which is the debugging property C globals lack. The program switches profiles from code and from a callback, and rejects an unknown profile.
+@@@CODE
+@mode(host.scripted)
+
+class UnknownProfile : Exception {}
+let PROFILES = ["default", "work", "travel"];
+var currentProfile: string = "default";
+var changes: list[string] = [];
+
+func profile(): string {
+    return currentProfile;
+}
+
+func setProfile(name: string, by: string): void {
+    if (not PROFILES.contains(name)) {
+        throw UnknownProfile(i"'{$ name $}' (requested by {$ by $})");
+    }
+    changes.push(i"{$ currentProfile $} -> {$ name $} by {$ by $}");
+    currentProfile = name;
+}
+
+setProfile("work", "cli flag");
+let onWifiChange = func(ssid: string): void {
+    if (ssid.startsWith("Airport")) {
+        setProfile("travel", "wifi callback");
+    }
+};
+onWifiChange("Airport-Free");
+try {
+    setProfile("party", "config file");
+} catch (UnknownProfile as e) {
+    println(i"rejected {$ e.message $}");
+}
+
+println(i"current: {$ profile() $}");
+for (c in changes) {
+    println("  " + c);
+}
+@@@END
+
+@@@ROW 6ea13d93-2ee2-5d18-99c6-7e3014ce5921
+@@@LOUP_TOPIC lazily initialized module caches with retry on failure
+@@@CHECK run
+@@@INSTRUCTION
+Implement a robust lazily initialized module-level cache for a CLI that loads a large timezone database on first use: if loading fails, the next call should retry rather than leaving the cache permanently empty or half-built.
+@@@EXPLANATION
+Lazy initialization is "check a flag, build, set the flag". Building into a local first and assigning the module-level cache and the flag only after the build succeeds means a failed load leaves the module in its original "not loaded" state, so the next call retries cleanly; a half-built table is never visible. For multi-threaded use, guard the check-and-build with a lock or use an `Atomic` flag. The program fails the first load, succeeds on the second, and serves later lookups from the cache.
+@@@CODE
+@mode(host.scripted)
+
+class LoadError : Exception {}
+var zones: dict[string, int] = {};
+var loaded: bool = false;
+var loadAttempts: int = 0;
+
+func loadDatabase(): dict[string, int] {
+    loadAttempts = loadAttempts + 1;
+    if (loadAttempts == 1) {
+        throw LoadError("tzdata.bin: read interrupted");
+    }
+    return {"UTC": 0, "Europe/Oslo": 60, "Asia/Kolkata": 330};
+}
+
+func offsetFor(zone: string): int {
+    if (not loaded) {
+        let table = loadDatabase(); # build locally first
+        zones = table; # publish only after success
+        loaded = true;
+    }
+    return zones.get(zone) ?? 0;
+}
+
+try {
+    offsetFor("Europe/Oslo");
+} catch (LoadError as e) {
+    println(i"first call failed: {$ e.message $}; loaded={$ loaded $}");
+}
+
+println(i"Oslo {$ offsetFor("Europe/Oslo") $} min, Kolkata {$ offsetFor("Asia/Kolkata") $} min");
+println(i"load attempts: {$ loadAttempts $}");
+@@@END
+
+@@@ROW 94e92aa7-effc-5214-9fa6-d1ae58e5e08b
+@@@LOUP_TOPIC atomic blocks around module state in async code
+@@@CHECK run
+@@@INSTRUCTION
+Our async ticket-booking service keeps `var seatsLeft` at module level and several async handlers check and decrement it with an `await` for payment in between. What are the best practices for wrapping that module state so seats are never oversold?
+@@@EXPLANATION
+The race is check-then-act split by an `await`: two handlers both see one seat left, both await payment, both decrement. The fix has two parts: reserve inside an `atomic { }` block, which forbids suspension points (`E_ATOMIC_AWAIT`), so the check and the decrement happen together; then await payment, and release the reservation in a second atomic block if payment fails (§2-1.7). Wrapping both blocks in `reserve`/`release` functions keeps every access to the module variable in one place. The program runs five bookings for three seats, one of which fails payment.
+@@@CODE
+@mode(host.scripted)
+
+var seatsLeft: int = 3;
+
+func reserve(): bool {
+    var ok = false;
+    atomic {
+        if (seatsLeft > 0) {
+            seatsLeft = seatsLeft - 1;
+            ok = true;
+        }
+    }
+    return ok;
+}
+
+func release(): void {
+    atomic {
+        seatsLeft = seatsLeft + 1;
+    }
+}
+
+async func pay(customer: string): Task[bool] {
+    return customer != "dina";
+}
+
+async func book(customer: string): Task[string] {
+    if (not reserve()) {
+        return i"{$ customer $}: sold out";
+    }
+    if (not (await pay(customer))) {
+        release();
+        return i"{$ customer $}: payment failed, seat released";
+    }
+    return i"{$ customer $}: booked";
+}
+
+for (c in ["ana", "dina", "eli", "fred", "gus"]) {
+    println(await book(c));
+}
+
+println(i"seats left: {$ seatsLeft $}");
+@@@END
+
+@@@ROW 9d06338f-7628-513a-8d31-1cfda3ae4d93
+@@@LOUP_TOPIC class static fields versus module variables
+@@@CHECK run
+@@@INSTRUCTION
+In a code review, someone used a module-level `var nextId` to number instances of a `Ticket` class and someone else proposed `static var` on the class. What are the low-level best practices for choosing between them, and how should the counter be managed?
+@@@EXPLANATION
+Both are single process-wide variables; the difference is scope. A `static var` belongs to the class's namespace (`Ticket.nextId`), so it is clearly part of the class's contract and only the class needs to touch it, while a module-level `var` is visible to the whole module. For per-class bookkeeping (ids, instance counts) `static var` behind a `static func` is the cleaner choice. Neither is thread-safe on its own: if tickets are created from several threads, the counter should be an `Atomic`. The program issues tickets through a static factory and shows the counter living on the class.
+@@@CODE
+@mode(host.scripted)
+
+class Ticket {
+    pub static var nextId: int = 1000;
+    pub let id: int;
+    pub let title: string;
+
+    new(id: int, title: string) {
+        this.id = id;
+        this.title = title;
+    }
+
+    pub static func open(title: string): Ticket {
+        let t = Ticket(Ticket.nextId, title);
+        Ticket.nextId = Ticket.nextId + 1;
+        return t;
+    }
+}
+
+let a = Ticket.open("Login page 500");
+let b = Ticket.open("Typo in footer");
+let c = Ticket.open("Slow search");
+for (t in [a, b, c]) {
+    println(i"#{$ t.id $} {$ t.title $}");
+}
+
+println(i"next id: {$ Ticket.nextId $}");
+@@@END
+
+@@@ROW a9f6022c-132a-55ee-837e-a03043530516
+@@@LOUP_TOPIC validated state transitions on freestanding module variables
+@@@CHECK run
+@@@INSTRUCTION
+On a freestanding battery-charger controller, the charge state lives in a module-level variable updated from several code paths. What are the extensible best practices to validate every state transition, so an invalid jump (e.g. from Fault straight to Charging) is rejected?
+@@@EXPLANATION
+In freestanding Loup, module-level scalar `var`s are the natural home for device state, with no heap and no locking for single-core code. The best practice is to never assign the state directly: one `transition(to)` function checks a transition table and returns whether the move was accepted, so every path is validated and adding a state means extending the table, not auditing every assignment. States are small integer constants so the table check is a few comparisons. The program's `main`, run on the host as the compile check, walks a legal charge cycle and attempts an illegal jump out of the fault state.
+@@@CODE
+@mode(freestanding)
+
+const IDLE = 0
+const CHARGING = 1
+const FULL = 2
+const FAULT = 3
+
+var chargeState: int = IDLE
+
+func allowed(cur: int, to: int): bool {
+    if (to == FAULT) { return true }
+    if (cur == IDLE and to == CHARGING) { return true }
+    if (cur == CHARGING and (to == FULL or to == IDLE)) { return true }
+    if (cur == FULL and to == IDLE) { return true }
+    if (cur == FAULT and to == IDLE) { return true }
+    return false
+}
+
+func transition(to: int): bool {
+    if (not allowed(chargeState, to)) {
+        return false
+    }
+    chargeState = to
+    return true
+}
+
+func main(): void {
+    println(transition(CHARGING))
+    println(transition(FULL))
+    println(transition(FAULT))
+    println(transition(CHARGING))
+    println(transition(IDLE))
+    println(chargeState)
+}
+@@@END
+
+@@@ROW b260053f-3d5e-55e8-8326-22f3bf100cf1
+@@@LOUP_TOPIC request context instead of per-request module state
+@@@CHECK run
+@@@INSTRUCTION
+Idiomatic design question for our web framework: handlers currently stash the current user and request id in module-level variables (like C globals) so helper functions can find them. Why is that wrong under concurrency, and what's the best-practice design?
+@@@EXPLANATION
+Module-level variables are shared by every request in the process, so as soon as two requests overlap, one request's user can be read by the other's helpers. Per-request state belongs in a context value created for each request and passed to the helpers that need it; a struct is a value, so each request has its own copy, and nothing global changes per request. Module-level state is then reserved for process-wide, read-mostly data (configuration, routing tables). The program serves two interleaved requests with a context and shows each helper sees its own request's data.
+@@@CODE
+@mode(host.scripted)
+
+struct RequestCtx {
+    var requestId: string = "";
+    var user: string = "";
+    var locale: string = "en";
+}
+
+let GREETINGS: dict[string, string] = {"en": "Hello", "nb": "Hei", "de": "Hallo"};   # process-wide, read-only
+
+func greet(ctx: RequestCtx): string {
+    return i"[{$ ctx.requestId $}] {$ GREETINGS.get(ctx.locale) ?? "Hello" $}, {$ ctx.user $}";
+}
+
+func audit(ctx: RequestCtx, action: string): string {
+    return i"[{$ ctx.requestId $}] {$ ctx.user $} {$ action $}";
+}
+
+let a = RequestCtx(requestId = "r-17", user = "ingrid", locale = "nb");
+let b = RequestCtx(requestId = "r-18", user = "max", locale = "de");
+println(greet(a));
+println(greet(b));
+println(audit(a, "viewed invoice 88"));
+println(audit(b, "updated address"));
+@@@END
+
+@@@ROW b87a7ebe-318e-5d30-b679-7b37ca76905d
+@@@LOUP_TOPIC conservation checks over global atomic counters
+@@@CHECK run
+@@@INSTRUCTION
+Concise best practice: our multi-threaded transfer simulator keeps two global atomic counters (`debited`, `credited`). How do we validate, after all threads finish, that no update was lost, and what makes that check meaningful?
+@@@EXPLANATION
+A conservation invariant (total debited equals total credited, and both equal the number of transfers times the amount) is only checkable if every update is indivisible, which `Atomic.fetchAdd` guarantees; with plain `var`s a lost update would make the check fail intermittently. Checking after all threads are joined means no update is still in flight. The program runs 5 threads × 40 transfers and asserts the invariant.
+@@@CODE
+@mode(host.scripted)
+
+let DEBITED: Atomic[int] = Atomic.new(0);
+let CREDITED: Atomic[int] = Atomic.new(0);
+
+func transfers(n: int, cents: int): int {
+    for (i in 0..n) {
+        DEBITED.fetchAdd(cents);
+        CREDITED.fetchAdd(cents);
+    }
+    return n;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for (t in 0..5) {
+    hs.push(Thread.spawnWith(func() => transfers(40, 250)));
+}
+
+var count = 0;
+for (h in hs) {
+    count = count + h.join();
+}
+
+let ok = DEBITED.load() == CREDITED.load() and DEBITED.load() == count * 250;
+let debited = DEBITED.load();
+let credited = CREDITED.load();
+println(i"{$ count $} transfers, debited {$ debited $}, credited {$ credited $}, invariant holds: {$ ok $}");
+@@@END

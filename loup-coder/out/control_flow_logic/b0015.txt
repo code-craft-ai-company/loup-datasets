@@ -1,0 +1,1236 @@
+@@@ROW 7e91296e-483d-5376-bf9f-97d594ca2325
+@@@LOUP_TOPIC Option-returning interrupt polling in an embedded loop
+@@@LIB_NAME uartirq
+@@@CHECK run
+@@@INSTRUCTION
+How does modelling "maybe an event" as `Option` help an embedded interrupt handler stay fast? A status register has bits for RX-ready, TX-empty and overrun; the handler should pull exactly one pending event per call, highest priority first, and do nothing extra when idle.
+@@@EXPLANATION
+`nextEvent(status)` returns `Option[Irq]`: it tests bits in priority order with `&` and returns at the first set bit, so the common idle case costs three masks and returns `None` (§1-5.1, §1-9.3). The service loop is the while-let shape: `match nextEvent(...)` handles `Some(irq)`, clears that bit, and `break`s on `None`, so it never spins after the work is done. The handler `match` over the enum is exhaustive, so adding an interrupt source is caught at compile time. The decoding and service loop are the UART driver's code, a `@mode(portable)` library compiled into the firmware (§1-2.4.7); the service loop reports each handled source through a callback, which this host harness uses to print what the driver did for a register with two pending bits.
+@@@LIB
+@mode(portable)
+
+pub let RX_READY = 0x1;
+pub let TX_EMPTY = 0x2;
+pub let OVERRUN = 0x4;
+
+pub enum Irq {
+    Overrun;
+    RxReady;
+    TxEmpty;
+}
+
+pub func bitOf(irq: Irq): int {
+    return match irq {
+        Overrun => OVERRUN,
+        RxReady => RX_READY,
+        TxEmpty => TX_EMPTY,
+    };
+}
+
+pub func nextEvent(status: int): Option[Irq] {
+    if ((status & OVERRUN) != 0) {
+        return Some(Irq.Overrun);
+    }
+    if ((status & RX_READY) != 0) {
+        return Some(Irq.RxReady);
+    }
+    if ((status & TX_EMPTY) != 0) {
+        return Some(Irq.TxEmpty);
+    }
+    return None;
+}
+
+## Services every pending source once; returns the status with those bits cleared.
+pub func service(status: int, handle: fn(Irq): void): int {
+    var s = status;
+    while (true) {
+        match nextEvent(s) {
+            Some(irq) => {
+                handle(irq);
+                s = s & (bnot bitOf(irq));
+            },
+            None => { break; },
+        }
+    }
+    return s;
+}
+@@@CODE
+@mode(host.scripted)
+
+from uartirq import (RX_READY, OVERRUN, Irq, service);
+
+var serviced = 0;
+let after = service(RX_READY | OVERRUN, func(irq: Irq): void {
+    global serviced;
+    let action = match irq {
+        Overrun => "flush FIFO, count error",
+        RxReady => "read byte into buffer",
+        TxEmpty => "load next byte",
+    };
+    println(i"{$ irq $}: {$ action $}");
+    serviced = serviced + 1;
+});
+println(i"serviced {$ serviced $} interrupt(s), status now {$ after $}");
+@@@END
+
+@@@ROW 9b4990b1-4155-586c-995d-36332fea36b5
+@@@LOUP_TOPIC get + match instead of exceptions for expected misses
+@@@CHECK run
+@@@INSTRUCTION
+In review I found a hot path that does `try { price = prices[sku]; } catch (KeyError as e) { price = 0; }` for every line item, and misses are common. How does an Option-based lookup make this scale better, and what does the replacement look like?
+@@@EXPLANATION
+Using an exception for an expected outcome means building and unwinding an exception object on every miss, and it hides the control flow in a `catch` far from the lookup. `prices.get(sku)` returns `Option[int]`, so a miss is an ordinary `None` handled in the same expression with `??` or a `match` (§1-4.1.5). The program prices 2,000 lines both ways, counts how many exceptions the old version raised, and checks the totals agree.
+@@@CODE
+@mode(host.scripted)
+
+let prices = {"A": 120, "B": 340, "C": 75};
+let skus = [if (i % 3 == 0) { "Z" } else if (i % 3 == 1) { "A" } else { "C" } for i in 0..2000];
+
+var thrown = 0;
+var oldTotal = 0;
+for (sku in skus) {
+    var price = 0;
+    try {
+        price = prices[sku];
+    } catch (KeyError as e) {
+        thrown = thrown + 1;
+        price = 0;
+    }
+    oldTotal = oldTotal + price;
+}
+
+let newTotal = skus.reduce(0, func(t: int, sku: string) => t + (prices.get(sku) ?? 0));
+
+println(i"exception version: total {$ oldTotal $}, {$ thrown $} exceptions raised");
+println(i"option version:    total {$ newTotal $}, no exceptions");
+@@@END
+
+@@@ROW a4387801-5304-5f71-9e73-e44f11553b26
+@@@LOUP_TOPIC cache get returning Option in a read-through design
+@@@CHECK run
+@@@INSTRUCTION
+How does an Option-returning `get` shape a scalable read-through cache for a production product-catalog service? I want the cache class's API to make hits and misses explicit, with misses loading from the backing store and filling the cache.
+@@@EXPLANATION
+A cache `get(key): Option[V]` makes the miss an ordinary value rather than a sentinel or an exception, so the read-through logic is one `match`: `Some(v)` returns the hit, `None` loads, stores and returns (§1-9.3). Because the method that fills the cache assigns a `var` field, it is declared `modifier`, and calling it on a plain class instance needs a `safe { }` context (§3-2.4.11, §3-2.4.12). Counting hits and loads shows the cache working. The program reads five product ids, two of them repeated.
+@@@CODE
+@mode(host.scripted)
+
+class ReadThroughCache {
+    var entries: dict[int, string];
+    var loads: int;
+
+    new() {
+        this.entries = {};
+        this.loads = 0;
+    }
+
+    pub func get(id: int): Option[string] {
+        return this.entries.get(id);
+    }
+
+    pub modifier func fetch(id: int): string {
+        return match this.get(id) {
+            Some(name) => name,
+            None => {
+                this.loads = this.loads + 1;
+                let name = i"product-{$ id $}";
+                this.entries[id] = name;
+                name
+            },
+        };
+    }
+
+    pub func loadCount(): int {
+        return this.loads;
+    }
+}
+
+let cache = ReadThroughCache();
+safe {
+    for (id in [7, 3, 7, 9, 3]) {
+        println(i"{$ id $} -> {$ cache.fetch(id) $}");
+    }
+}
+println(i"backing-store loads: {$ cache.loadCount() $} for 5 reads");
+@@@END
+
+@@@ROW a5157c3d-9eaf-561c-974d-677acc469120
+@@@LOUP_TOPIC validating optional token claims with tuple-of-Option patterns
+@@@CHECK run
+@@@INSTRUCTION
+How do Option patterns help validate optional claims in auth tokens at scale? Our API gateway receives decoded token claims as a dict; `sub` is required, `exp` is required, and `scope` is optional, and each request must be validated with no exceptions on the hot path.
+@@@EXPLANATION
+Each claim is read once with `get`, giving `Option` values, and nested `match` expressions decide validity with an explicit arm for every combination (§1-9.4); nesting the two matches keeps each claim's absence handled in its own arm. The optional `scope` is defaulted with `??` because its absence is not an error. Nothing throws, so validation costs a few lookups and comparisons per request. The program validates four tokens.
+@@@CODE
+@mode(host.scripted)
+
+let NOW = 1800000000;
+
+func validate(claims: dict[string, string]): string {
+    let scope = claims.get("scope") ?? "read";
+    let exp = claims.get("exp");
+    return match claims.get("sub") {
+        Some(sub) => match exp {
+            Some(e) => if (e.toInt() > NOW) { i"ok sub={$ sub $} scope={$ scope $}" } else { "expired" },
+            None => "missing exp",
+        },
+        None => if (exp.is_some()) { "missing sub" } else { "not a token" },
+    };
+}
+
+let tokens = [
+    {"sub": "u-17", "exp": "1800003600", "scope": "admin"},
+    {"sub": "u-18", "exp": "1700000000"},
+    {"sub": "u-19"},
+    {"iss": "elsewhere"},
+];
+for (t in tokens) {
+    println(validate(t));
+}
+@@@END
+
+@@@ROW c2a5ac68-d2f7-509c-88f6-3f4d417fb674
+@@@LOUP_TOPIC bounded ring buffer whose push returns Option of the evicted item
+@@@CHECK run
+@@@INSTRUCTION
+How does returning `Option` from a container operation make a fixed-size buffer safe on a memory-constrained logger? Implement `push` on a capacity-4 history buffer that returns `Some(evicted)` when it had to drop the oldest entry and `None` otherwise.
+@@@EXPLANATION
+The buffer never grows past its capacity, so memory is fixed, and the `Option` return tells the caller exactly when data was lost, which a plain `void` push would hide (§1-9.3). The caller handles eviction with a `match`, here archiving the dropped entry. `edits` on the buffer parameter makes the in-place update visible at the call site (§3-2.4.9). The program pushes six entries into a capacity-4 buffer.
+@@@CODE
+@mode(host.scripted)
+
+let CAPACITY = 4;
+
+func push(edits buf: list[string], entry: string): Option[string] {
+    var evicted: Option[string] = None;
+    if (buf.length() >= CAPACITY) {
+        evicted = Some(buf.remove(0));
+    }
+    buf.push(entry);
+    return evicted;
+}
+
+var history: list[string] = [];
+var archived: list[string] = [];
+for (e in ["boot", "net up", "temp 41C", "fan on", "temp 55C", "fan max"]) {
+    match push(edits: history, e) {
+        Some(old) => archived.push(old),
+        None => {},
+    }
+}
+println(i"in buffer: {$ history $}");
+println(i"archived:  {$ archived $}");
+@@@END
+
+@@@ROW c3a61275-f9c0-5a28-89c9-b4806b562148
+@@@LOUP_TOPIC returning Option[error] from workers instead of a shared lastError
+@@@CHECK run
+@@@INSTRUCTION
+Refactor review: our upload workers each write into a shared `lastError` variable when something fails, and we lose errors when two fail at once. How does returning an `Option` from each worker make this thread-safe in Loup? Show the refactored version.
+@@@EXPLANATION
+A shared mutable "last error" is overwritten by whichever thread writes last, and Loup does not let a thread closure capture non-`Sendable` mutable state anyway (§2-1.8.1). If each worker returns `Option[string]` (`None` for success, `Some(message)` for failure), every error survives as a value and comes back through `join()`. The coordinator collects the `Some` values with a `match`, so no failure is lost and no lock is needed. The program runs four uploads, two of which fail.
+@@@CODE
+@mode(host.scripted)
+
+func upload(file: string, sizeKb: int): Option[string] {
+    if (sizeKb > 5000) {
+        return Some(i"{$ file $}: too large ({$ sizeKb $} KB)");
+    }
+    if (file.endsWith(".exe")) {
+        return Some(i"{$ file $}: blocked type");
+    }
+    return None;
+}
+
+let files = [("photo.jpg", 800), ("video.mov", 90000), ("notes.txt", 2), ("setup.exe", 400)];
+let handles = files.map(func(f: (string, int)) => Thread.spawnWith(func() => upload(f.0, f.1)));
+
+var errors: list[string] = [];
+for (h in handles) {
+    match h.join() {
+        Some(msg) => errors.push(msg),
+        None => {},
+    }
+}
+println(i"{$ files.length() - errors.length() $} uploaded, {$ errors.length() $} failed");
+for (e in errors) {
+    println(i"  {$ e $}");
+}
+@@@END
+
+@@@ROW c48da405-d54e-5e22-b31b-b8872d15bbba
+@@@LOUP_TOPIC optional validator lookup from a registry
+@@@CHECK run
+@@@INSTRUCTION
+How does `Option` support extensibility in a validator registry for a low-memory configuration loader? Each config key may or may not have a registered validator; keys without one are accepted as-is, and new validators should be registrable without editing the loader.
+@@@EXPLANATION
+The registry is a `dict[string, fn(string): bool]`, and `registry.get(key)` returns `Option[fn(string): bool]`. A `match` on it runs the validator when present and accepts the value when absent, so "no validator" is an explicit, deliberate case rather than a `KeyError` (§1-4.1.5). Registering a validator is one dict insert; the loader never changes. The program validates a config, then registers one more validator and validates again.
+@@@CODE
+@mode(host.scripted)
+
+var registry: dict[string, fn(string): bool] = {
+    "port": func(v: string): bool {
+        return v.length() > 0 and v.length() <= 5 and v.chars().all(func(c: string) => "0123456789".contains(c));
+    },
+    "mode": func(v: string): bool { return v == "ap" or v == "station"; },
+};
+
+func check(cfg: list[(string, string)]): list[string] {
+    var rejected: list[string] = [];
+    for ((key, value) in cfg) {
+        let ok = match registry.get(key) {
+            Some(validate) => validate(value),
+            None => true,
+        };
+        if (not ok) {
+            rejected.push(i"{$ key $}={$ value $}");
+        }
+    }
+    return rejected;
+}
+
+let cfg = [("port", "8080"), ("mode", "mesh"), ("ssid", "lab-net"), ("channel", "15")];
+println(i"rejected: {$ check(cfg) $}");
+registry["channel"] = func(v: string): bool { return v.toInt() >= 1 and v.toInt() <= 13; };
+println(i"with channel validator: {$ check(cfg) $}");
+@@@END
+
+@@@ROW c49ab48c-6fce-5974-a4bf-d1415b0340c8
+@@@LOUP_TOPIC binary search returning Option[int]
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked me to make our timestamp index lookup both fast and impossible to misuse. Implement a binary search over a sorted list that returns `Option[int]` (the index) and explain how the Option return contributes to performance and correctness.
+@@@EXPLANATION
+Binary search does O(log n) comparisons, and returning `Option[int]` instead of `-1` matters in Loup specifically: a `-1` used as an index reads the last element because negative indexes count from the end (§1-4.1.5), so a forgotten check gives a wrong answer silently. With `Option`, the caller must open the result before indexing. The program counts comparisons for a hit and a miss on 10,000 timestamps.
+@@@CODE
+@mode(host.scripted)
+
+let stamps = [1000 + i * 7 for i in 0..10000];
+var comparisons = 0;
+
+func find(xs: list[int], target: int): Option[int] {
+    var lo = 0;
+    var hi = xs.length() - 1;
+    while (lo <= hi) {
+        let mid = (lo + hi) // 2;
+        comparisons = comparisons + 1;
+        if (xs[mid] == target) {
+            return Some(mid);
+        } else if (xs[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return None;
+}
+
+for (t in [1000 + 7 * 6123, 1003]) {
+    comparisons = 0;
+    let result = match find(stamps, t) {
+        Some(i) => i"found at index {$ i $}",
+        None => "not present",
+    };
+    println(i"{$ t $}: {$ result $} after {$ comparisons $} comparisons");
+}
+@@@END
+
+@@@ROW c652b416-1448-54c2-86e3-8df71329f81d
+@@@LOUP_TOPIC wrapping lenient toInt() in a strict Option parser
+@@@CHECK run
+@@@INSTRUCTION
+During review we discovered that `"12x".toInt()` quietly returns 0 in Loup, and a quantity field accepted garbage. Explain how wrapping conversion in an Option-returning function makes the code robust, and show the wrapper with tests on a few inputs.
+@@@EXPLANATION
+`string.toInt()` returns `0` for text that is not a number, which is indistinguishable from a real zero. A wrapper `parseInt(s): Option[int]` that checks the characters first and only then converts gives callers a type that says "may have failed", and they must handle `None` explicitly (§1-9.3). Accepting an optional leading minus sign keeps negative values working. The program contrasts the raw and wrapped results.
+@@@CODE
+@mode(host.scripted)
+
+func parseInt(s: string): Option[int] {
+    let t = s.trim();
+    let body = if (t.startsWith("-")) { t.substring(1, t.length()) } else { t };
+    if (body.length() == 0 or not body.chars().all(func(c: string) => "0123456789".contains(c))) {
+        return None;
+    }
+    return Some(t.toInt());
+}
+
+for (input in ["12", "12x", "", "0", " -4 ", "--4"]) {
+    let wrapped = match parseInt(input) {
+        Some(n) => i"Some({$ n $})",
+        None => "None",
+    };
+    println(i"'{$ input $}': toInt()={$ input.trim().toInt() $} parseInt={$ wrapped $}");
+}
+@@@END
+
+@@@ROW c9fd32ba-4fba-59f9-b985-30c7a1ddffd4
+@@@LOUP_TOPIC replacing recursion with an explicit stack drained while-let style
+@@@CHECK run
+@@@INSTRUCTION
+Our filesystem-size calculator recurses into subdirectories and blows the stack on deep trees. How does a while-let-style loop over an explicit work list help it scale? Refactor `sizeOf(dir)` from recursion to iteration.
+@@@EXPLANATION
+Recursion uses one call frame per directory level, so depth is limited by the call stack. An explicit list of pending directories moves that state to the heap, where it can grow with the tree, and the loop that drains it is Loup's while-let shape: `match popOpt(edits: pending) { Some(dir) => …, None => { break; } }`. The `edits` parameter makes the stack mutation visible (§3-2.4.9). The program computes the same total both ways on a generated tree 60 levels deep.
+@@@CODE
+@mode(host.scripted)
+
+var children: dict[string, list[string]] = {};
+var sizes: dict[string, int] = {};
+for (d in 0..60) {
+    let name = i"d{$ d $}";
+    children[name] = [i"d{$ d + 1 $}"];
+    sizes[name] = 10 + d;
+}
+children["d60"] = [];
+sizes["d60"] = 5;
+
+func sizeRecursive(dir: string): int {
+    var total = sizes[dir];
+    for (c in children[dir]) {
+        total = total + sizeRecursive(c);
+    }
+    return total;
+}
+
+func popOpt(edits stack: list[string]): Option[string] {
+    return if (stack.length() == 0) { None } else { Some(stack.pop()) };
+}
+
+func sizeIterative(root: string): int {
+    var pending = [root];
+    var total = 0;
+    while (true) {
+        match popOpt(edits: pending) {
+            Some(dir) => {
+                total = total + sizes[dir];
+                for (c in children[dir]) {
+                    pending.push(c);
+                }
+            },
+            None => { break; },
+        }
+    }
+    return total;
+}
+
+println(i"recursive: {$ sizeRecursive("d0") $}, iterative: {$ sizeIterative("d0") $}");
+@@@END
+
+@@@ROW d14ee63b-a61f-5777-b7cc-0c784d74f00d
+@@@LOUP_TOPIC walking linked structures through Option[Node] links
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of an undo-history feature, the history is a singly linked chain of `Edit` objects where `previous` may be absent. How does the imperative while-let pattern (Loup: `while (true)` plus `match` on an `Option`) make walking the chain safe? Show the traversal.
+@@@EXPLANATION
+Typing the link as `Option[Edit]` means the end of the chain is `None`, not a null that might be dereferenced (§1-9.3). The traversal holds a `var cur: Option[Edit]`, and each iteration `match`es it: `Some(e)` processes the edit and advances `cur = e.previous`, `None` breaks. There is no way to read a field of a missing node, because the field access only happens inside the `Some` arm. The program walks a three-edit history and stops early at a checkpoint.
+@@@CODE
+@mode(host.scripted)
+
+class Edit {
+    pub let text: string;
+    pub let checkpoint: bool;
+    pub let previous: Option[Edit];
+
+    new(text: string, checkpoint: bool, previous: Option[Edit]) {
+        this.text = text;
+        this.checkpoint = checkpoint;
+        this.previous = previous;
+    }
+}
+
+let e1 = Edit("insert title", true, None);
+let e2 = Edit("bold heading", false, Some(e1));
+let e3 = Edit("delete paragraph", false, Some(e2));
+
+var cur: Option[Edit] = Some(e3);
+var undone: list[string] = [];
+while (true) {
+    match cur {
+        Some(e) => {
+            if (e.checkpoint) {
+                println(i"stop at checkpoint '{$ e.text $}'");
+                break;
+            }
+            undone.push(e.text);
+            cur = e.previous;
+        },
+        None => {
+            println("reached the start of history");
+            break;
+        },
+    }
+}
+println(i"undone: {$ undone $}");
+@@@END
+
+@@@ROW e0e6fa41-463b-548f-b2da-d5b85770503f
+@@@LOUP_TOPIC low-level CLI flag tables with Option lookups
+@@@CHECK run
+@@@INSTRUCTION
+How does Option-based lookup help manage a CLI's short-flag table at a low level? Our `tar`-like tool expands bundled short flags such as `-xzvf archive.tgz`; each character maps to a long option, and an unknown character must be reported with its position.
+@@@EXPLANATION
+Each flag character is looked up with `table.get(c)`, which returns `Option[string]`, and a `match` either records the long name or reports the unknown character with its index; there is no try/catch and no second lookup (§1-4.1.5). Flags that need a value (`f`) pull the next argument with an explicit iterator, the while-let pattern (§1-11.3). The program expands two command lines.
+@@@CODE
+@mode(host.scripted)
+
+let table = {"x": "extract", "c": "create", "z": "gzip", "v": "verbose", "f": "file"};
+
+func expand(argv: list[string]): list[string] {
+    let it = argv.iter();
+    var out: list[string] = [];
+    while (true) {
+        match it.next() {
+            Some(arg) => {
+                if (not arg.startsWith("-")) {
+                    out.push(i"operand {$ arg $}");
+                    continue;
+                }
+                for (i in 1..arg.length()) {
+                    let c = arg[i];
+                    match table.get(c) {
+                        Some(long) => {
+                            if (long == "file") {
+                                out.push(i"--file={$ it.next() ?? "(missing)" $}");
+                            } else {
+                                out.push(i"--{$ long $}");
+                            }
+                        },
+                        None => out.push(i"error: unknown flag '{$ c $}' at position {$ i $} of {$ arg $}"),
+                    }
+                }
+            },
+            None => { break; },
+        }
+    }
+    return out;
+}
+
+println(expand(["-xzvf", "backup.tgz", "etc/"]));
+println(expand(["-cqf"]));
+@@@END
+
+@@@ROW e174d10a-262d-5083-a0f8-2df97bf88f60
+@@@LOUP_TOPIC parallel range search returning the first Some
+@@@CHECK run
+@@@INSTRUCTION
+How does `Option` keep a parallel search maintainable? In review, a teammate wants to split "find the first port in 8000-8399 not in our reserved list" across four threads. Show how each thread returns `Option[int]` and how the coordinator picks the lowest result deterministically.
+@@@EXPLANATION
+Each thread searches its own sub-range and returns `Some(port)` for its first free port or `None`. Because sub-ranges are ordered and the coordinator joins in that order, the first `Some` it sees is the lowest free port overall, regardless of which thread finished first; `match` on each joined result keeps the logic explicit (§1-9.4). Nothing is shared between threads, only values come back (§2-1.8.1). The program finds the first free port with the low ranges fully reserved.
+@@@CODE
+@mode(host.scripted)
+
+var reserved: set[int] = {};
+for (p in 8000..8213) {
+    reserved.add(p);
+}
+
+func firstFree(lo: int, hi: int): Option[int] {
+    for (p in lo..hi) {
+        if (not reserved.contains(p)) {
+            return Some(p);
+        }
+    }
+    return None;
+}
+
+let handles = [k for k in 0..4].map(
+    func(k: int) => Thread.spawnWith(func() => firstFree(8000 + k * 100, 8100 + k * 100))
+);
+
+var answer: Option[int] = None;
+for (k in 0..4) {
+    let r = handles[k].join();
+    println(i"range {$ 8000 + k * 100 $}-{$ 8099 + k * 100 $}: {$ r ?? -1 $}");
+    match answer {
+        Some(_) => {},
+        None => { answer = r; },
+    }
+}
+println(i"first free port: {$ answer ?? -1 $}");
+@@@END
+
+@@@ROW e6694b32-14da-5059-96bb-6258ddab7f8a
+@@@LOUP_TOPIC declarative feature-rollout rules over optional overrides
+@@@CHECK run
+@@@INSTRUCTION
+How do Option combinators help manage feature rollouts declaratively in production? A flag's state for a user comes from an optional per-user override, else an optional per-team override, else a percentage rollout. Express it without nested if-chains.
+@@@EXPLANATION
+Each source is a lookup returning `Option[bool]`, so the decision is a priority chain: `userOverride ?? teamOverride ?? rolloutDecision`, with the computed rollout as the final non-optional fallback. `??` evaluates its right-hand side only when the left is `None` (§1-5.6), so the rollout hash runs only for users with no override. Adding a new source, such as a region override, is one more `??` link. The program decides the flag for four users.
+@@@CODE
+@mode(host.scripted)
+
+let userOverrides = {"u-1": false};
+let teamOverrides = {"payments": true};
+let ROLLOUT_PCT = 30;
+
+func bucket(user: string): int {
+    return user
+        .chars()
+        .reduce(7, func(h: int, c: string) => (h * 31 + "abcdefghijklmnopqrstuvwxyz-0123456789".indexOf(c)) % 100);
+}
+
+func enabled(user: string, team: string): bool {
+    return userOverrides.get(user) ?? teamOverrides.get(team) ?? (bucket(user) < ROLLOUT_PCT);
+}
+
+for ((user, team) in [("u-1", "payments"), ("u-2", "payments"), ("u-3", "search"), ("u-42", "search")]) {
+    println(i"{$ user $} ({$ team $}): bucket {$ bucket(user) $} -> {$ enabled(user, team) $}");
+}
+@@@END
+
+@@@ROW f7289f9b-080d-5027-a4cd-a24c9e03ca3d
+@@@LOUP_TOPIC imperative request parsing with let-else style early returns
+@@@CHECK run
+@@@INSTRUCTION
+How does the "bind or return early" pattern help implement an HTTP request-line parser imperatively? Parse `METHOD PATH VERSION`, where each piece may be missing or invalid, returning a 400 reason at the first problem.
+@@@EXPLANATION
+Each step binds its value with a `match` whose failure arm `return`s from the function, Loup's spelling of `let … else` (§1-9.4). The code reads top to bottom like the protocol: get the method, check it, get the path, check it, get the version. Because every failure returns immediately, later steps never run on bad data. The program parses four request lines.
+@@@CODE
+@mode(host.scripted)
+
+let METHODS = ["GET", "POST", "PUT", "DELETE"];
+
+func part(parts: list[string], i: int): Option[string] {
+    return if (i < parts.length() and parts[i].length() > 0) { Some(parts[i]) } else { None };
+}
+
+func parseRequestLine(line: string): string {
+    let parts = line.split(" ");
+    let method = match part(parts, 0) {
+        Some(m) if (METHODS.contains(m)) => m,
+        Some(m) => return i"400 unknown method {$ m $}",
+        None => return "400 empty request line",
+    };
+    let path = match part(parts, 1) {
+        Some(p) if (p.startsWith("/")) => p,
+        Some(p) => return i"400 bad path {$ p $}",
+        None => return "400 missing path",
+    };
+    let version = match part(parts, 2) {
+        Some(v) if (v == "HTTP/1.1" or v == "HTTP/1.0") => v,
+        Some(v) => return i"505 unsupported {$ v $}",
+        None => return "400 missing version",
+    };
+    return i"ok {$ method $} {$ path $} ({$ version $})";
+}
+
+for (line in ["GET /index.html HTTP/1.1", "BREW /pot HTTP/1.1", "POST upload HTTP/1.1", "GET /x HTTP/3"]) {
+    println(i"{$ line $} -> {$ parseRequestLine(line) $}");
+}
+@@@END
+
+@@@ROW 082b3694-212c-5477-8850-5d94a5dcb5c2
+@@@LOUP_TOPIC consuming async generators with for await
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug a stream consumer in an async task where packets arrive from an async generator and some packets are optional keep-alives? I want to trace each received item and see exactly where the stream ends.
+@@@EXPLANATION
+An `async gen func` returning `AsyncIterable[T]` is consumed with `for await (x in stream)`, which is the async counterpart of the while-let loop over `next()` (§1-11.3, §2-1). Yielding `Option[Packet]` lets the producer mark keep-alives as `None`, and the consumer's `match` handles them separately from data. For debugging, the loop prints each item and a line when the stream completes. The program consumes a short scripted stream.
+@@@CODE
+@mode(host.scripted)
+
+struct Packet {
+    seq: int;
+    body: string;
+}
+
+async gen func packets(): AsyncIterable[Option[Packet]] {
+    var seq = 0;
+    while (seq < 5) {
+        if (seq % 2 == 1) {
+            yield None;
+        } else {
+            yield Some(Packet(seq = seq, body = i"chunk-{$ seq $}"));
+        }
+        seq = seq + 1;
+    }
+}
+
+async func drainPackets(): Task[void] {
+    var n = 0;
+    for await (item in packets()) {
+        n = n + 1;
+        match item {
+            Some(p) => println(i"  [trace {$ n $}] data seq={$ p.seq $} body={$ p.body $}"),
+            None => println(i"  [trace {$ n $}] keep-alive"),
+        }
+    }
+    println(i"stream ended after {$ n $} items");
+}
+
+await drainPackets();
+@@@END
+
+@@@ROW 08510707-2c6a-585f-925a-aa9356d90c5e
+@@@LOUP_TOPIC counting and locating None values for data-quality debugging
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug a large dataset of optional values during a code review? We have a list of `Option[float]` blood-pressure readings from a ward's monitors and suspect gaps cluster at night; I want counts and the positions of missing readings without changing the data.
+@@@EXPLANATION
+Because missing readings are `None` rather than a magic number, they can be counted and located directly: `filter(func(r: Option[float]) => r.is_none())` counts them, and a comprehension over indexes collects their positions (§1-5.2). Grouping the positions by hour bucket with a fold reveals the clustering. Nothing is unwrapped, so the analysis cannot crash on the gaps it is investigating. The program analyzes 48 half-hourly readings.
+@@@CODE
+@mode(host.scripted)
+
+let readings: list[Option[float]] = [if (i < 12 and i % 3 != 0) {
+    None
+} else {
+    Some(110.0 + (i % 7) as float)
+} for i in 0..48];
+
+let missing = readings.filter(func(r: Option[float]) => r.is_none()).length();
+let positions = [i for i in 0..readings.length() if readings[i].is_none()];
+let byHour = positions.fold({}, func(acc: dict[int, int], i: int) => {**acc, i // 2: (acc.get(i // 2) ?? 0) + 1});
+
+println(i"{$ missing $} of {$ readings.length() $} readings missing");
+println(i"missing positions: {$ positions $}");
+println(i"gaps per hour: {$ byHour $}");
+@@@END
+
+@@@ROW 3e4d9bc5-5a49-5250-9330-5cd32e6faf4f
+@@@LOUP_TOPIC validating batches on threads and returning Option failures
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate 12,000 IBAN-like account numbers across four threads efficiently, where each thread reports only the first invalid number it finds (or nothing), and the main thread prints a verdict per thread?
+@@@EXPLANATION
+Each thread scans its slice with an early `return Some(bad)` at the first failure, so a thread stops working as soon as it has something to report, and returns `None` when its slice is clean. The `Option` result travels back through `join()` as a value (§2-1.8.1), and the coordinator `match`es each one. The validity check here is a simplified mod-97 style checksum on digits only. The program validates four slices, one containing a bad number.
+@@@CODE
+@mode(host.scripted)
+
+func valid(acct: string): bool {
+    return acct.length() == 10 and acct.chars().reduce(0, func(r: int, c: string) => (r * 10 + c.toInt()) % 97) == 1;
+}
+
+func makeAccount(n: int): string {
+    let base = 10000000 + n;
+    var check = 0;
+    while (((base * 100 + check) % 97) != 1) {
+        check = check + 1;
+    }
+    let tail = if (check < 10) { i"0{$ check $}" } else { str(check) };
+    return str(base) + tail;
+}
+
+func firstInvalid(accts: list[string]): Option[string] {
+    for (a in accts) {
+        if (not valid(a)) {
+            return Some(a);
+        }
+    }
+    return None;
+}
+
+var accounts: list[string] = [makeAccount(i) for i in 0..400];
+accounts[250] = "1000025099";
+let slices = [accounts[0:100], accounts[100:200], accounts[200:300], accounts[300:400]];
+let handles = slices.map(func(s: list[string]) => Thread.spawnWith(func() => firstInvalid(s)));
+for (i in 0..handles.length()) {
+    let verdict = match handles[i].join() {
+        Some(bad) => i"invalid account {$ bad $}",
+        None => "all valid",
+    };
+    println(i"thread {$ i $}: {$ verdict $}");
+}
+@@@END
+
+@@@ROW 6214176d-f471-576e-865d-f7761000c55a
+@@@LOUP_TOPIC find / findOr API pairs in a library
+@@@CHECK run
+@@@INSTRUCTION
+How do you design an idiomatic lookup API for a Loup recipe library, so callers who can handle absence get an `Option` while callers with a sensible default don't have to write a match every time?
+@@@EXPLANATION
+Expose the general form, `find(name): Option[Recipe]`, and build convenience on top of it, such as `findOr(name, fallback)` implemented with `find(name) ?? fallback`, rather than two independent lookups (§1-9.3). Callers that need to react to absence use `match`, and callers that do not use the default form. Keeping one source of truth means the two can never disagree. The program shows both styles of call.
+@@@CODE
+@mode(host.scripted)
+
+struct Recipe {
+    name: string;
+    minutes: int;
+}
+
+let book = [Recipe(name = "shakshuka", minutes = 25), Recipe(name = "dal", minutes = 40)];
+
+func find(name: string): Option[Recipe] {
+    for (r in book) {
+        if (r.name == name.toLowerCase()) {
+            return Some(r);
+        }
+    }
+    return None;
+}
+
+func findOr(name: string, fallback: Recipe): Recipe {
+    return find(name) ?? fallback;
+}
+
+for (q in ["Dal", "ramen"]) {
+    match find(q) {
+        Some(r) => println(i"{$ r.name $}: {$ r.minutes $} min"),
+        None => println(i"no recipe called {$ q $}"),
+    }
+}
+let toast = Recipe(name = "toast", minutes = 3);
+println(i"dinner tonight: {$ findOr("ramen", toast).name $}");
+@@@END
+
+@@@ROW 6887d2c5-d936-5f83-9887-1fa07555c95c
+@@@LOUP_TOPIC per-thread Option results combined with a typed fold
+@@@CHECK run
+@@@INSTRUCTION
+How do you idiomatically design a multi-threaded "best quote" search where each of three supplier threads may return an optional quote, and the result is the cheapest available quote or nothing at all?
+@@@EXPLANATION
+Each supplier thread returns `Option[(string, int)]`. The coordinator folds the joined results with an `Option` accumulator: nested `match`es on the best-so-far and the next quote keep whichever present quote is cheaper and ignore `None`s, ending as `None` only if no supplier answered (§1-9.4). The design needs no shared state and no sentinel prices. The program queries three suppliers twice with different availability.
+@@@CODE
+@mode(host.scripted)
+
+func quote(supplier: string, part: string): Option[(string, int)] {
+    let prices = {"acme": {"bolt": 12, "gear": 300}, "globex": {"gear": 280}, "initech": {"bolt": 9}};
+    return prices[supplier].get(part).map(func(p: int) => (supplier, p));
+}
+
+func best(part: string): Option[(string, int)] {
+    let handles = ["acme", "globex", "initech"].map(func(s: string) => Thread.spawnWith(func() => quote(s, part)));
+    return handles.fold(None,
+        func(acc: Option[(string, int)], h: ThreadHandle[Option[(string, int)]]): Option[(string, int)] {
+        let next = h.join();
+        return match acc {
+            Some(a) => match next {
+                Some(b) => if (b.1 < a.1) { Some(b) } else { Some(a) },
+                None => Some(a),
+            },
+            None => next,
+        };
+    });
+}
+
+for (item in ["gear", "bolt", "spring"]) {
+    match best(item) {
+        Some((supplier, price)) => println(i"{$ item $}: {$ supplier $} at {$ price $}"),
+        None => println(i"{$ item $}: no supplier"),
+    }
+}
+@@@END
+
+@@@ROW 97b13190-5be7-5716-9a99-0b541c924245
+@@@LOUP_TOPIC guarded Option arms avoiding temporary allocations
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize optional-value handling in a memory-constrained heart-rate monitor where each sample may be missing? Classify samples into zones without building filtered lists or unwrapping, using guards on the `Some` arms.
+@@@EXPLANATION
+A single `match` with guarded arms (`Some(bpm) if (bpm < 60) => …`) both opens the `Option` and classifies the value, so each sample costs one pattern test and a few comparisons, and no intermediate list of present samples is built (§1-9.4). Counts are kept in a small fixed tuple accumulator. The `None` arm records dropouts in the same pass. The program classifies a minute of samples.
+@@@CODE
+@mode(host.scripted)
+
+let samples: list[Option[int]] = [if (i % 11 == 5) { None } else { Some(55 + (i * 13) % 120) } for i in 0..60];
+
+var rest = 0;
+var cardio = 0;
+var peak = 0;
+var dropouts = 0;
+for (s in samples) {
+    match s {
+        Some(bpm) if (bpm < 100) => { rest = rest + 1; },
+        Some(bpm) if (bpm < 150) => { cardio = cardio + 1; },
+        Some(_) => { peak = peak + 1; },
+        None => { dropouts = dropouts + 1; },
+    }
+}
+println(i"rest {$ rest $}, cardio {$ cardio $}, peak {$ peak $}, dropouts {$ dropouts $}");
+@@@END
+
+@@@ROW a0906cb2-c918-51ec-a1e3-0e96839ea9a5
+@@@LOUP_TOPIC field-by-field header validation with Option steps
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate a binary file header at a low level, field by field, so the first bad field stops parsing with a precise message? Take a simplified ELF-like header (magic, class, endianness, version) given as a byte list.
+@@@EXPLANATION
+A helper `byteAt(h, i): Option[int]` makes reading past the end of a short header a `None` rather than an `IndexError`. Each field is then bound with a `match` whose bad arms `return` a message, so validation proceeds field by field and stops at the first problem (§1-9.4). The magic check compares a slice element by element with `all`. The program validates a good header, a truncated one, and one with a bad class byte.
+@@@CODE
+@mode(host.scripted)
+
+let MAGIC = [0x7F, 0x45, 0x4C, 0x46];
+
+func byteAt(h: list[int], i: int): Option[int] {
+    return if (i < h.length()) { Some(h[i]) } else { None };
+}
+
+func validate(h: list[int]): string {
+    if (h.length() < 4 or not [i for i in 0..4].all(func(i: int) => h[i] == MAGIC[i])) {
+        return "bad magic";
+    }
+    let bits = match byteAt(h, 4) {
+        Some(1) => 32,
+        Some(2) => 64,
+        Some(c) => return i"bad class byte {$ c $}",
+        None => return "truncated before class",
+    };
+    let endian = match byteAt(h, 5) {
+        Some(1) => "little",
+        Some(2) => "big",
+        Some(e) => return i"bad endianness byte {$ e $}",
+        None => return "truncated before endianness",
+    };
+    let version = match byteAt(h, 6) {
+        Some(1) => 1,
+        Some(v) => return i"unsupported version {$ v $}",
+        None => return "truncated before version",
+    };
+    return i"ok: {$ bits $}-bit {$ endian $}-endian v{$ version $}";
+}
+
+println(validate([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0]));
+println(validate([0x7F, 0x45, 0x4C, 0x46, 2]));
+println(validate([0x7F, 0x45, 0x4C, 0x46, 9, 1, 1]));
+@@@END
+
+@@@ROW a1e6b292-e16d-563b-992f-876ebc0e05c9
+@@@LOUP_TOPIC parallel session resolution with match per Option result
+@@@CHECK run
+@@@INSTRUCTION
+How do you keep a parallel lookup readable on a busy chat server? Three threads each resolve a batch of user ids to optional display names; the result should be one map from id to name, with unresolved ids listed separately, and the per-result handling should be easy for the next maintainer to follow.
+@@@EXPLANATION
+Keep the threads trivial (map ids to `(id, Option[string])` pairs) and put all decision-making in one place on the coordinating thread, where a `for` loop with a `match` per pair either inserts the name or records the miss (§1-9.4). Readers then find the "what if the name is missing" logic in exactly one spot. Threads exchange only values (§2-1.8.1). The program resolves nine ids in three batches.
+@@@CODE
+@mode(host.scripted)
+
+let directory = {1: "ana", 2: "bo", 4: "dee", 5: "eli", 8: "hal"};
+
+func resolveBatch(ids: list[int]): list[(int, Option[string])] {
+    return ids.map(func(id: int) => (id, directory.get(id)));
+}
+
+let batches = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+let handles = batches.map(func(b: list[int]) => Thread.spawnWith(func() => resolveBatch(b)));
+
+var names: dict[int, string] = {};
+var unresolved: list[int] = [];
+for (h in handles) {
+    for ((id, maybeName) in h.join()) {
+        match maybeName {
+            Some(name) => { names[id] = name; },
+            None => unresolved.push(id),
+        }
+    }
+}
+println(i"names: {$ names $}");
+println(i"unresolved: {$ unresolved $}");
+@@@END
+
+@@@ROW c051bdf4-4640-53c7-8257-2c95ccfaeece
+@@@LOUP_TOPIC one-pass Option handling instead of filter + unwrap passes
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize this production metrics code idiomatically? It does `values.filter(func(v: Option[int]) => v.is_some()).map(func(v: Option[int]) => v.unwrap())` and then sums, on lists of 50,000 optional samples.
+@@@EXPLANATION
+The chain walks the list twice, builds an intermediate list of present options and then a list of unwrapped ints, and relies on `unwrap()`, which would throw if the filter were ever changed. A single `reduce` that `match`es each element (or uses `v ?? 0` when absent values contribute nothing) does the sum in one pass with no intermediate lists and no `unwrap()` (§1-9.3). The program checks both give the same total and counts the present samples in the same pass.
+@@@CODE
+@mode(host.scripted)
+
+let values: list[Option[int]] = [if (i % 5 == 0) { None } else { Some(i % 100) } for i in 0..50000];
+
+let chained = values
+    .filter(func(v: Option[int]) => v.is_some())
+    .map(func(v: Option[int]) => v.unwrap())
+    .reduce(0, func(a: int, b: int) => a + b);
+
+let (sum, present) = values.reduce((0, 0), func(acc: (int, int), v: Option[int]): (int, int) {
+    return match v {
+        Some(n) => (acc.0 + n, acc.1 + 1),
+        None => acc,
+    };
+});
+
+println(i"chained sum {$ chained $}; one-pass sum {$ sum $} over {$ present $} present samples");
+@@@END
+
+@@@ROW c3b57f12-65d3-514b-be4a-ea490cdac693
+@@@LOUP_TOPIC Option slots in a fixed-size table instead of a growing list
+@@@CHECK run
+@@@INSTRUCTION
+How do you safely manage a fixed table of 8 connection slots on a constrained device, where a slot may be empty? I want allocation to reuse the first empty slot, release to empty a slot, and never grow the table.
+@@@EXPLANATION
+Representing slots as `list[Option[string]]` of fixed length makes "empty" a typed state instead of an empty string that might be confused with a real peer name (§1-9.3). Allocation scans for the first `None` and returns `Option[int]` (the slot index), with `None` meaning the table is full; release writes `None` back. Both helpers take the table as `edits` so mutation is visible at the call site (§3-2.4.9). Memory never grows beyond the eight slots. The program allocates nine connections and releases one.
+@@@CODE
+@mode(host.scripted)
+
+func allocate(edits slots: list[Option[string]], peer: string): Option[int] {
+    for (i in 0..slots.length()) {
+        if (slots[i].is_none()) {
+            slots[i] = Some(peer);
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+func release(edits slots: list[Option[string]], i: int): void {
+    slots[i] = None;
+}
+
+var slots: list[Option[string]] = [None, None, None, None, None, None, None, None];
+for (n in 0..9) {
+    let peer = i"peer-{$ n $}";
+    match allocate(edits: slots, peer) {
+        Some(i) => {},
+        None => println(i"{$ peer $}: table full, rejected"),
+    }
+}
+release(edits: slots, 3);
+let again = allocate(edits: slots, "peer-late");
+println(i"peer-late got slot {$ again ?? -1 $}");
+println(i"occupied: {$ slots.filter(func(s: Option[string]) => s.is_some()).length() $} of {$ slots.length() $}");
+@@@END
+
+@@@ROW d991d5d8-5ffd-51ac-9ce9-a1450491d952
+@@@LOUP_TOPIC thread-local Option caches merged after join
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a multi-threaded DNS pre-resolver so each thread avoids repeated lookups of the same host within its batch? Each thread should keep its own small cache, use `get` plus `match` to decide whether to resolve, and report how many real resolutions it made.
+@@@EXPLANATION
+A per-thread `dict` lives inside the worker function, so it is private to that thread and needs no synchronization (§2-1.8.1). For each host the worker does `match cache.get(host)`: a `Some` arm reuses the address and a `None` arm resolves, inserts and counts. Returning the resolved pairs and the count as a tuple lets the coordinator merge results and report the savings. The program resolves three batches with repeated hosts.
+@@@CODE
+@mode(host.scripted)
+
+func resolve(host: string): string {
+    let h = host.length() * 7 % 250;
+    return i"10.0.{$ h $}.{$ host.length() $}";
+}
+
+func worker(hosts: list[string]): (list[(string, string)], int) {
+    var cache: dict[string, string] = {};
+    var resolutions = 0;
+    var out: list[(string, string)] = [];
+    for (h in hosts) {
+        let addr = match cache.get(h) {
+            Some(a) => a,
+            None => {
+                resolutions = resolutions + 1;
+                let a = resolve(h);
+                cache[h] = a;
+                a
+            },
+        };
+        out.push((h, addr));
+    }
+    return (out, resolutions);
+}
+
+let batches = [["api", "cdn", "api", "api"], ["db", "db", "cdn"], ["mail", "api", "mail", "mail", "mail"]];
+let handles = batches.map(func(b: list[string]) => Thread.spawnWith(func() => worker(b)));
+
+var total = 0;
+var lookups = 0;
+for (h in handles) {
+    let (pairs, n) = h.join();
+    total = total + pairs.length();
+    lookups = lookups + n;
+}
+println(i"{$ total $} requests answered with {$ lookups $} real resolutions");
+@@@END
+
+@@@ROW 0a9458d9-6c9a-5341-b189-0e43febc1f52
+@@@LOUP_TOPIC pitfalls: unwrap in hot paths, double lookups, Option equality
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls do people hit with Option handling in a busy, multi-threaded web service written in Loup? Show each next to the corrected form: unwrapping in request handlers, checking presence and then looking up again, and comparing an Option to a plain value.
+@@@EXPLANATION
+First, `unwrap()` in a handler turns a missing header into an `UnwrapError` that fails the whole request; match or default instead (§1-9.3). Second, `contains` followed by an index does two lookups and leaves a window in which another task can remove the key; one `get` plus `match` closes it. Third, comparing an `Option[int]` with a plain `int` (`opt == 5`) is a type error; compare with `Some(5)` or open the option first, since `==` on options is structural (§1-5.1). Threads in the demo return values only, so the corrected handlers are safe to fan out. The program shows the failures caught or noted and the fixes.
+@@@CODE
+@mode(host.scripted)
+
+func userAgentUnsafe(headers: dict[string, string]): string {
+    return headers.get("user-agent").unwrap();
+}
+
+func userAgent(headers: dict[string, string]): string {
+    return headers.get("user-agent") ?? "unknown";
+}
+
+let requests = [{"user-agent": "curl/8"}, {}];
+
+try {
+    for (h in requests) {
+        println(userAgentUnsafe(h));
+    }
+} catch (UnwrapError as e) {
+    println(i"pitfall 1, unwrap in handler: {$ e.message $}");
+}
+
+let handles = requests.map(func(h: dict[string, string]) => Thread.spawnWith(func() => userAgent(h)));
+println(i"fixed: {$ handles.map(func(t: ThreadHandle[string]) => t.join()) $}");
+
+# Pitfall 2: if (cache.contains(k)) { use(cache[k]); } -> two lookups, racy window.
+let cache = {"k": 5};
+let viaGet = match cache.get("k") {
+    Some(v) => v * 2,
+    None => 0,
+};
+println(i"fixed lookup: {$ viaGet $}");
+
+# Pitfall 3: cache.get("k") == 5   -> compile error, Option[int] vs int.
+println(i"compare with Some(5): {$ cache.get("k") == Some(5) $}");
+@@@END
+
+@@@ROW 0ec6b63c-3337-5d92-8ece-94c7b99af18d
+@@@LOUP_TOPIC pitfalls: ?? precedence and lenient toInt
+@@@CHECK run
+@@@INSTRUCTION
+Identify the pitfalls in this CLI argument validation code and show the fixes:
+
+```
+let retries = opts.get("retries").map(func(s: string) => s.toInt()) ?? 3 + 1;
+```
+It's meant to read `--retries`, default to 3, and add one for the initial attempt.
+@@@EXPLANATION
+Two separate pitfalls hide in one line. `??` has the lowest precedence of the binary operators (§1-3.7), so `x ?? 3 + 1` means `x ?? (3 + 1)`: the `+ 1` is applied only to the default, never to a supplied value. Parenthesize: `(x ?? 3) + 1`. Second, `toInt()` returns `0` for non-numeric text, so `--retries abc` silently becomes zero retries; validate the digits and turn bad input into `None` or an error instead. The program shows the buggy results and the corrected ones.
+@@@CODE
+@mode(host.scripted)
+
+func strictInt(s: string): Option[int] {
+    return if (s.length() > 0 and s.chars().all(func(c: string) => "0123456789".contains(c))) {
+        Some(s.toInt())
+    } else {
+        None
+    };
+}
+
+for (opts in [{"retries": "5"}, {}, {"retries": "abc"}]) {
+    let buggy = opts.get("retries").map(func(s: string) => s.toInt()) ?? 3 + 1;
+    let fixed = (opts.get("retries").and_then(strictInt) ?? 3) + 1;
+    let bad = match opts.get("retries") {
+        Some(s) => strictInt(s).is_none(),
+        None => false,
+    };
+    let note = if (bad) { " (invalid value ignored)" } else { "" };
+    println(i"{$ opts $}: buggy attempts={$ buggy $}, fixed attempts={$ fixed $}{$ note $}");
+}
+@@@END
+
+@@@ROW 249ae05e-c378-5e21-b43e-1a073f483c48
+@@@LOUP_TOPIC pitfalls: wildcard arms hiding None and loops that never break
+@@@LIB_NAME sensorslots
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when designing compact while-let-style loops and Option matches in embedded Loup code? I've seen a firmware loop hang forever and a `_` arm that silently ignored a missing sensor.
+@@@EXPLANATION
+A `while (true)` loop that `match`es an Option-returning `take()` must `break` in the `None` arm; if that arm does nothing, the loop never ends once the source is exhausted. A catch-all `_` arm in a match over `Option` is the second trap: it lumps "missing" together with values you did not anticipate, so a dead sensor is ignored; spell out `None` explicitly so the case is visible and checked (§1-9.4). Both versions of the classifier, and the slot reader with its correctly terminating loop, are a `@mode(portable)` library compiled into the firmware (§1-2.4.7). The host harness shows the wildcard version mis-reporting next to the fixed one; the hanging loop is in a comment.
+@@@LIB
+@mode(portable)
+
+pub enum Status {
+    Ok;
+    SensorFault;
+    SensorMissing;
+}
+
+pub func describeSloppy(r: Option[int]): Status {
+    return match r {
+        Some(t) if (t > 100) => Status.SensorFault,
+        _ => Status.Ok,
+    };
+}
+
+pub func describe(r: Option[int]): Status {
+    return match r {
+        Some(t) if (t > 100) => Status.SensorFault,
+        Some(_) => Status.Ok,
+        None => Status.SensorMissing,
+    };
+}
+
+pub unique class Slots {
+    var values: buffer[Option[int], 8];
+    pub var count: int = 0;
+    var head: int = 0;
+
+    new() {}
+
+    pub modifier func add(r: Option[int]): void {
+        if (this.count < 8) {
+            this.values[this.count] = r;
+            this.count = this.count + 1;
+        }
+    }
+
+    ## None when every slot has been read; Some(reading) otherwise (the reading itself may be None).
+    pub modifier func take(): Option[Option[int]] {
+        if (this.head >= this.count) {
+            return None;
+        }
+        let r = this.values[this.head];
+        this.head = this.head + 1;
+        return Some(r);
+    }
+}
+
+# Pitfall 1: forgetting to break on None.
+#   while (true) { match slots.take() { Some(r) => {...}, None => {} } }   -> never terminates
+pub func scan(edits slots: Slots, report: fn(int, Status, Status): void): int {
+    var slot = 0;
+    while (true) {
+        match slots.take() {
+            Some(r) => {
+                report(slot, describeSloppy(r), describe(r));
+                slot = slot + 1;
+            },
+            None => { break; },
+        }
+    }
+    return slot;
+}
+@@@CODE
+@mode(host.scripted)
+
+from sensorslots import (Status, Slots, scan);
+
+let slots = Slots();
+for (r in [Some(21), Some(150), None, Some(22)]) {
+    slots.add(r);
+}
+
+let n = scan(edits: slots, func(slot: int, sloppy: Status, fixed: Status): void {
+    println(i"slot {$ slot $}: sloppy={$ sloppy $} fixed={$ fixed $}");
+});
+println(i"scanned {$ n $} slots and stopped");
+@@@END
+
+@@@ROW 88736af1-911b-577e-ab90-ff2e47afccba
+@@@LOUP_TOPIC pitfalls: pop on empty lists and mutating what you iterate
+@@@CHECK run
+@@@INSTRUCTION
+Identify the pitfalls of while-let-style queue processing in a systems daemon written in Loup: popping without checking, pushing to the list you're iterating, and losing items when the loop exits early. Show robust alternatives for each.
+@@@EXPLANATION
+`pop()` and `remove(0)` throw `IndexError` on an empty list (§1-4.1.5), so the loop must check emptiness or use an Option-returning helper. Pushing onto the very list a `for` loop is iterating is `E_BORROW_LOOP_MUTATION` (§1-6.4; only a run-time warning in scripts, with undefined results); drive the loop from the queue itself with a helper that dequeues. And `break` in the middle of draining leaves items behind, so report what remains. The program demonstrates the empty-pop failure and the robust queue loop.
+@@@CODE
+@mode(host.scripted)
+
+func dequeue(edits q: list[string]): Option[string] {
+    return if (q.length() == 0) { None } else { Some(q.remove(0)) };
+}
+
+var empty: list[string] = [];
+try {
+    empty.pop();
+} catch (IndexError as e) {
+    println(i"pitfall 1, pop on empty: {$ e.message $}");
+}
+
+# Pitfall 2: for (job in queue) { queue.push(followUp(job)); } keeps visiting the new jobs.
+var queue = ["rotate-logs", "compress", "upload"];
+var processed: list[string] = [];
+while (true) {
+    match dequeue(edits: queue) {
+        Some(job) => {
+            processed.push(job);
+            if (job == "compress") {
+                queue.push("verify-archive");
+            }
+            if (job == "upload") {
+                println("shutdown requested, stopping after upload");
+                break;
+            }
+        },
+        None => { break; },
+    }
+}
+println(i"processed: {$ processed $}");
+println(i"pitfall 3, left in queue after early exit: {$ queue $}");
+@@@END

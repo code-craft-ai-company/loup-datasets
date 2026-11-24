@@ -1,0 +1,1717 @@
+@@@ROW 0b18e61c-a704-573f-8ca5-f3985ff0d234
+@@@LOUP_TOPIC fixed-size result mailbox for parallel segment work
+@@@CHECK run
+@@@INSTRUCTION
+How do you parallelise audio fingerprinting of a song split into four segments on a set-top box with little memory, so that each worker thread sends back only a small (segment, fingerprint) result and the collector never holds more than four results?
+@@@EXPLANATION
+Give each thread its own segment and have it send a single compact result struct, not the segment data, to a result mailbox whose storage is preallocated to the number of segments. The mailbox writes by segment index into a fixed list of `Option[int]` slots, so it never grows and the results end up in order without sorting; it is a `synchronized class ... implements Sendable`, so the threads may capture it and their writes are serialised (§2-1.8.1, §3-2.4.13). The segments themselves are captured as `list[int]` values. The fingerprints are combined at the end from the four slots. Keeping the mailbox shape fixed makes the memory bound obvious to a maintainer.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class SegmentResults implements Sendable {
+    var slots: list[Option[int]] = [None, None, None, None];
+    var filled: int = 0;
+
+    pub modifier func send(segment: int, fingerprint: int): void {
+        if (this.slots[segment].is_none()) {
+            this.filled = this.filled + 1;
+        }
+        this.slots[segment] = Some(fingerprint);
+    }
+
+    pub modifier func complete(): bool {
+        return this.filled == this.slots.length();
+    }
+
+    pub modifier func all(): list[int] {
+        return this.slots.map(func(s: Option[int]) => s ?? 0);
+    }
+}
+
+func fingerprint(samples: list[int]): int {
+    var fp = 0;
+    var prev = 0;
+    for (s in samples) {
+        fp = fp * 2;
+        if (s > prev) {
+            fp = fp + 1;
+        }
+        prev = s;
+    }
+    return fp;
+}
+
+let song = [3, 7, 2, 9, 9, 4, 1, 6, 8, 2, 5, 5, 7, 3, 0, 4];
+let results = SegmentResults();
+var workers: list[Thread] = [];
+for (seg in 0..4) {
+    let samples = song.slice(seg * 4, seg * 4 + 4);
+    workers.push(Thread.spawn(func(): void {
+        results.send(seg, fingerprint(samples));
+    }));
+}
+
+for (w in workers) {
+    w.join();
+}
+
+println(i"complete: {$ results.complete() $}");
+println(i"segment fingerprints: {$ results.all() $}");
+@@@END
+
+@@@ROW 0bef537f-89e9-57ba-ad52-b57c7d615c06
+@@@LOUP_TOPIC verifying a mailbox's capacity bound under load
+@@@CHECK run
+@@@INSTRUCTION
+During review of a surge-pricing service, how do you check, with an actual run rather than by eye, that the event mailbox can never exceed its configured capacity when producers outpace the consumer? Show the validation harness.
+@@@EXPLANATION
+Make the invariant observable and then drive the worst case. The mailbox records its maximum depth inside `offer`, under the same lock that enforces the capacity (§3-2.4.13), so the measurement and the rule cannot disagree. A small harness then replays bursty traffic with a slow consumer and fails loudly with `AssertionError` if the recorded peak ever exceeds the capacity or if offers were silently lost (accepted + rejected must equal sent). Running this harness in review, or as a test, turns "looks bounded" into evidence. The program runs it for two burst patterns.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class SurgeEvents implements Sendable {
+    let capacity: int;
+    var items: list[string] = [];
+    var peak: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func offer(e: string): bool {
+        if (this.items.length() >= this.capacity) {
+            return false;
+        }
+        this.items.push(e);
+        if (this.items.length() > this.peak) {
+            this.peak = this.items.length();
+        }
+        return true;
+    }
+
+    pub modifier func take(n: int): int {
+        var k = n;
+        if (k > this.items.length()) {
+            k = this.items.length();
+        }
+        this.items = this.items.slice(k, this.items.length());
+        return k;
+    }
+
+    pub modifier func peakDepth(): int {
+        return this.peak;
+    }
+}
+
+func validate(bursts: list[int], consumePerTick: int, capacity: int): void {
+    let box = SurgeEvents(capacity);
+    var sent = 0;
+    var accepted = 0;
+    var rejected = 0;
+    for (b in bursts) {
+        for (i in 0..b) {
+            sent = sent + 1;
+            if (box.offer(i"zone-{$ i $}")) {
+                accepted = accepted + 1;
+            } else {
+                rejected = rejected + 1;
+            }
+        }
+        box.take(consumePerTick);
+    }
+    if (box.peakDepth() > capacity) {
+        throw AssertionError(i"peak {$ box.peakDepth() $} exceeds capacity {$ capacity $}");
+    }
+    if (accepted + rejected != sent) {
+        throw AssertionError("offers were lost");
+    }
+    println(i"bursts {$ bursts $}: peak {$ box.peakDepth() $}/{$ capacity $}, rejected {$ rejected $} of {$ sent $}");
+}
+
+validate([2, 9, 1, 12, 0], 3, 8);
+validate([20, 20, 20], 5, 16);
+println("capacity bound holds");
+@@@END
+
+@@@ROW 12ff164e-3316-5d2e-a081-e9634dbab0c4
+@@@LOUP_TOPIC sender-tagged messages for debugging async producers
+@@@CHECK run
+@@@INSTRUCTION
+How do you find out which of several async producers is sending malformed readings into a shared queue? In our home-energy dashboard, three inverter feeds report watts, and occasionally a negative value shows up with no clue where it came from.
+@@@EXPLANATION
+Make the sender part of the message. Each producer task gets its own name and stamps every reading with it (plus a per-sender sequence number), so the consumer can report "inverter-B #2 sent -40 W" instead of just "-40 W". This costs one small field per message and keeps the consumer's validation logic unchanged. The producers here are async tasks started together and awaited (§2-1.1), and they all send into one plain list owned by the event loop, which is safe because no thread is involved. The program feeds three inverters and pinpoints the faulty one.
+@@@CODE
+@mode(host.scripted)
+
+struct Reading {
+    sender: string;
+    seq: int;
+    watts: int;
+}
+
+var queue: list[Reading] = [];
+
+async func inverterFeed(name: string, samples: list[int]): Task[int] {
+    var seq = 1;
+    for (w in samples) {
+        queue.push(Reading(sender = name, seq = seq, watts = w));
+        seq = seq + 1;
+    }
+    return samples.length();
+}
+
+async func collect(): Task[void] {
+    let feeds = [
+        inverterFeed("inverter-A", [1200, 1185]),
+        inverterFeed("inverter-B", [930, -40, 925]),
+        inverterFeed("inverter-C", [0, 15]),
+    ];
+    var total = 0;
+    for (f in feeds) {
+        total = total + await f;
+    }
+    println(i"{$ total $} readings queued");
+}
+
+await collect();
+var good = 0;
+for (r in queue) {
+    if (r.watts < 0) {
+        println(i"malformed: {$ r.sender $} #{$ r.seq $} sent {$ r.watts $} W");
+    } else {
+        good = good + r.watts;
+    }
+}
+println(i"valid total: {$ good $} W");
+@@@END
+
+@@@ROW 142c5485-e8ce-5a51-ba0e-e68742dc493f
+@@@LOUP_TOPIC safe wrapper around worker request batches
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap Loup's worker API for a CSV-to-JSON converter CLI so callers can't misuse it: no sending after the first receive, the worker always joined, and a crash inside the worker turned into a clear error message?
+@@@EXPLANATION
+A worker is reached only through messages (the worker model of §2-1.10.2): the host sends, reads replies until `receive()` yields `None`, and joins, and a failure inside the worker comes out of `join()` as a `WorkerPanicError`. A wrapper with one method, `convertAll(lines)`, hides those rules: it sends the whole batch, collects every reply, always joins, and converts a worker panic into the CLI's own `ConversionFailed` with context. Callers simply cannot express the wrong order. The worker turns each row into a JSON object with a string name and a numeric quantity, and its file is written by the script to keep the example self-contained. The program converts a good batch and then a batch containing a row the worker rejects.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeText);
+
+class ConversionFailed : Exception {}
+let CONVERTER = "@mode(host.scripted)\n" +
+    "\n" +
+    "pub async func workerMain(channel: WorkerChannel): Task[void] {\n" +
+    "    while (true) {\n" +
+    "        let msg = await channel.receive();\n" +
+    "        if (msg == None) {\n" +
+    "            break;\n" +
+    "        }\n" +
+    "        let cols = str(msg).split(\",\");\n" +
+    "        if (cols.length() != 2) {\n" +
+    "            throw ValueError(\"expected 2 columns in: \" + str(msg));\n" +
+    "        }\n" +
+    "        channel.reply(\"{\\\"name\\\":\\\"\" + cols[0] + \"\\\",\\\"qty\\\":\" + str(int(cols[1])) + \"}\");\n" +
+    "    }\n" +
+    "}\n";
+
+class CsvConverter {
+    let path: string;
+
+    new(path: string) {
+        this.path = path;
+        writeText(path, CONVERTER);
+    }
+
+    pub async func convertAll(lines: list[string]): Task[list[string]] {
+        let w = await spawnWorker(this.path);
+        for (l in lines) {
+            w.send(l);
+        }
+        var out: list[string] = [];
+        while (true) {
+            let r = await w.receive();
+            if (r == None) {
+                break;
+            }
+            out.push(str(r));
+        }
+        try {
+            await w.join();
+        } catch (WorkerPanicError as e) {
+            throw ConversionFailed(i"converter crashed after {$ out.length() $} rows: {$ e.message $}");
+        }
+        return out;
+    }
+}
+
+async func main(): Task[void] {
+    let conv = CsvConverter("./csv_worker_142c5485.lpscr");
+    for (row in await conv.convertAll(["bolt,40", "nut,95"])) {
+        println(row);
+    }
+    try {
+        await conv.convertAll(["washer,10", "broken-row"]);
+    } catch (ConversionFailed as e) {
+        println(i"error: {$ e.message $}");
+    }
+}
+
+await main();
+@@@END
+
+@@@ROW 17e62d09-2038-50df-81e6-13ee2535b7d0
+@@@LOUP_TOPIC declarative handler tables for message kinds
+@@@CHECK run
+@@@LIB_NAME soilprobe
+@@@INSTRUCTION
+How do you design the message handling of a soil-probe board declaratively, so that the mapping "message kind → handler" is a table you can read at a glance rather than a long if/else chain? Probe messages are moisture, pH and battery readings.
+@@@EXPLANATION
+Represent each message as a struct with a `kind` and a value, and keep a `dict[string, fn(int): string]` from kind to handler function; dispatch is then a single lookup, and adding a kind is one table entry. Unknown kinds fall out of the lookup as `None`, which the dispatcher reports explicitly instead of ignoring. Handlers are ordinary named functions, so each is testable on its own, and the decisions they report (dry soil, low battery) come from a `@mode(portable)` library, `soilprobe`, that the probe's firmware compiles as well; the string-keyed table and the message text stay in the hosted logger, since the portable subset has no `dict` and no string formatting (§1-2.4.7). Where the set of kinds is closed and must be handled exhaustively, an `enum` plus `match` is the stricter alternative; the table suits a protocol that grows. The program dispatches a burst of probe messages through the table.
+@@@LIB
+@mode(portable)
+
+pub const DRY_PCT: int = 20;
+pub const LOW_BATTERY_MV: int = 3300;
+
+pub enum Advice { Fine, Irrigate, LowPower }
+
+pub func moistureAdvice(pct: int): Advice {
+    if (pct < DRY_PCT) {
+        return Advice.Irrigate;
+    }
+    return Advice.Fine;
+}
+
+pub func batteryAdvice(mv: int): Advice {
+    if (mv < LOW_BATTERY_MV) {
+        return Advice.LowPower;
+    }
+    return Advice.Fine;
+}
+@@@CODE
+@mode(host.scripted)
+
+from soilprobe import (Advice, moistureAdvice, batteryAdvice);
+
+struct ProbeMsg {
+    kind: string;
+    value: int;
+}
+
+func onMoisture(v: int): string {
+    if (moistureAdvice(v) == Advice.Irrigate) {
+        return i"moisture {$ v $}% -> schedule irrigation";
+    }
+    return i"moisture {$ v $}% ok";
+}
+
+func onPh(v: int): string {
+    return i"pH {$ v / 10 $}.{$ v % 10 $}";
+}
+
+func onBattery(v: int): string {
+    if (batteryAdvice(v) == Advice.LowPower) {
+        return i"battery {$ v $} mV -> low power mode";
+    }
+    return i"battery {$ v $} mV";
+}
+
+let HANDLERS: dict[string, fn(int): string] = {
+    "moisture": onMoisture,
+    "ph": onPh,
+    "battery": onBattery,
+};
+
+func dispatch(m: ProbeMsg): string {
+    match HANDLERS.get(m.kind) {
+        Some(h) => { return h(m.value); },
+        None => { return i"unknown kind '{$ m.kind $}' ignored"; },
+    }
+}
+
+let inbox = [
+    ProbeMsg(kind = "moisture", value = 14),
+    ProbeMsg(kind = "ph", value = 64),
+    ProbeMsg(kind = "battery", value = 3250),
+    ProbeMsg(kind = "salinity", value = 2),
+];
+for (m in inbox) {
+    println(dispatch(m));
+}
+@@@END
+
+@@@ROW 187b0cac-6784-5eb5-a815-a9b243200dd7
+@@@LOUP_TOPIC thread-safe pool of reusable message buffers
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a fixed pool of reusable log buffers for an infusion pump, so that the pump-control thread and the alarm thread can borrow a buffer, fill it, hand it to the logger, and the logger returns it, all without allocating new buffers at run time?
+@@@EXPLANATION
+A buffer pool is a free list: the pool owns a fixed set of slots and hands out slot indices. `acquire()` pops a free index as `Some(index)` (or `None` when the pool is exhausted), the producer writes its record into that slot, the index is what travels as the message, and `release(index)` puts it back. Both the free list and the slots live in one `synchronized class ... implements Sendable`, so acquire, write and release are each serialised by the instance lock and the threads can share the pool (§2-1.8.1, §3-2.4.13). Because messages are just small integers, the hand-off itself copies nothing. The program cycles more records than there are buffers to show reuse and an exhaustion case.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class LogPool implements Sendable {
+    var slots: list[string] = ["", "", ""];
+    var free: list[int] = [0, 1, 2];
+
+    pub modifier func acquire(): Option[int] {
+        if (this.free.length() == 0) {
+            return None;
+        }
+        let idx = this.free[this.free.length() - 1];
+        this.free = this.free.slice(0, this.free.length() - 1);
+        return Some(idx);
+    }
+
+    pub modifier func write(idx: int, text: string): void {
+        this.slots[idx] = text;
+    }
+
+    pub modifier func readAndRelease(idx: int): string {
+        let text = this.slots[idx];
+        this.slots[idx] = "";
+        this.free.push(idx);
+        return text;
+    }
+}
+
+let pool = LogPool();
+
+func produce(source: string, events: list[string]): list[int] {
+    var handed: list[int] = [];
+    for (e in events) {
+        match pool.acquire() {
+            Some(idx) => {
+                pool.write(idx, i"{$ source $}: {$ e $}");
+                handed.push(idx);
+            }
+            None => {
+                println(i"{$ source $}: pool exhausted, '{$ e $}' counted as dropped");
+            }
+        }
+    }
+    return handed;
+}
+
+let control = Thread.spawnWith(func(): list[int] {
+    return produce("control", ["rate 12 ml/h", "bolus 2 ml"]);
+});
+let msgs1 = control.join();
+let alarm = Thread.spawnWith(func(): list[int] {
+    return produce("alarm", ["occlusion", "door open"]);
+});
+let msgs2 = alarm.join();
+for (idx in msgs1) {
+    println(i"logger slot {$ idx $}: {$ pool.readAndRelease(idx) $}");
+}
+
+for (idx in msgs2) {
+    println(i"logger slot {$ idx $}: {$ pool.readAndRelease(idx) $}");
+}
+
+let again = produce("control", ["rate 10 ml/h"]);
+println(i"buffer reused: slot {$ again[0] $} -> {$ pool.readAndRelease(again[0]) $}");
+@@@END
+
+@@@ROW 322addc9-6adc-5ed2-9251-8afc7c286823
+@@@LOUP_TOPIC block-and-acknowledge transfer between threads
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate an imperative block-by-block transfer where a flasher thread writes an FPGA bitstream in blocks and the device side acknowledges each block before the next is sent, and how do you structure it so the protocol never depends on two threads blocking on each other?
+@@@EXPLANATION
+A deadlock-free structure is to make each round explicit: the coordinator sends block *n* to the device mailbox, runs the device step (a thread joined right away), reads its acknowledgement from the ack mailbox, and only then proceeds to block *n+1*. Both mailboxes are `synchronized` `Sendable` classes (§3-2.4.13). Each block carries its attempt number, and a NACK triggers a bounded resend; a `take` from an empty slot is a protocol error and throws. On a native build the device step can be a long-lived thread; the protocol stays the same. The program flashes four blocks, one of which is NACKed once.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Slot implements Sendable {
+    var value: Option[string] = None;
+
+    pub modifier func put(v: string): void {
+        this.value = Some(v);
+    }
+
+    pub modifier func take(): string {
+        match this.value {
+            Some(v) => {
+                this.value = None;
+                return v;
+            }
+            None => {
+                throw RuntimeError("protocol error: slot is empty");
+            }
+        }
+    }
+}
+
+let toDevice = Slot();
+let acks = Slot();
+
+# The simulated device NACKs block 2 on its first attempt.
+func deviceStep(): void {
+    let parts = toDevice.take().split(":");
+    let n = parts[0];
+    let tries = parts[1];
+    if (n == "2" and tries == "0") {
+        acks.put(i"NACK {$ n $}");
+    } else {
+        acks.put(i"ACK {$ n $}");
+    }
+}
+
+let bitstream = ["a1b2", "c3d4", "e5f6", "0718"];
+var n = 0;
+var tries = 0;
+var resends = 0;
+while (n < bitstream.length()) {
+    toDevice.put(i"{$ n $}:{$ tries $}:{$ bitstream[n] $}");
+    let device = Thread.spawn(func(): void {
+        deviceStep();
+    });
+    device.join();
+    let ack = acks.take();
+    println(i"block {$ n $}: {$ ack $}");
+    if (ack.startsWith("ACK")) {
+        n = n + 1;
+        tries = 0;
+    } else {
+        tries = tries + 1;
+        resends = resends + 1;
+        if (resends > 3) {
+            throw RuntimeError("too many NACKs");
+        }
+    }
+}
+
+println(i"flashed {$ bitstream.length() $} blocks with {$ resends $} resend(s)");
+@@@END
+
+@@@ROW 4552ac3c-d6e9-5af8-9ac1-c6ba5611c160
+@@@LOUP_TOPIC exactly-once accounting with Atomic counters
+@@@CHECK run
+@@@INSTRUCTION
+How do you confirm that every transaction record an ATM's card-reader and cash-dispenser threads send to the journal is received exactly once, not dropped and not duplicated, using little extra memory?
+@@@EXPLANATION
+Count both ends and compare. Producers bump an `Atomic[int]` `sent` counter when they hand a record over, and the journal bumps `received` when it stores one; `fetchAdd` is indivisible, so concurrent producers cannot lose increments (§2-1.8.2). Each record also carries a unique id, and the journal checks a set of seen ids, which catches duplicates that the counters alone would mask (a drop plus a duplicate would balance out). The check costs two integers plus the id set, which can be cleared at each reconciliation point. The program journals five records, injects one duplicate, and prints the reconciliation.
+@@@CODE
+@mode(host.scripted)
+
+let sent = Atomic.new(0);
+let received = Atomic.new(0);
+
+synchronized class Journal implements Sendable {
+    var ids: set[string] = set[string]();
+    var duplicates: list[string] = [];
+
+    pub modifier func record(id: string): void {
+        received.fetchAdd(1);
+        if (this.ids.contains(id)) {
+            this.duplicates.push(id);
+        } else {
+            this.ids.add(id);
+        }
+    }
+
+    pub modifier func uniqueCount(): int {
+        return this.ids.length();
+    }
+
+    pub modifier func dupes(): list[string] {
+        return this.duplicates;
+    }
+}
+
+let journal = Journal();
+func send(id: string): void {
+    sent.fetchAdd(1);
+    journal.record(id);
+}
+
+let reader = Thread.spawn(func(): void {
+    send("tx-001 card inserted");
+    send("tx-002 pin ok");
+});
+let dispenser = Thread.spawn(func(): void {
+    send("tx-003 dispense 200");
+    send("tx-003 dispense 200");
+    send("tx-004 card returned");
+});
+reader.join();
+dispenser.join();
+
+println(i"sent={$ sent.load() $} received={$ received.load() $} unique={$ journal.uniqueCount() $}");
+if (sent.load() == received.load() and journal.dupes().length() == 0) {
+    println("exactly once: OK");
+} else {
+    println(i"exactly once: FAILED, duplicates {$ journal.dupes() $}");
+}
+@@@END
+
+@@@ROW 61490fea-322a-594e-9da4-0492887eecf9
+@@@LOUP_TOPIC @lockOrder for mailboxes that call other synchronized objects
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug a potential deadlock in a warehouse-robot dispatcher where the task mailbox's `assign` method, itself synchronized, calls into the synchronized robot registry? The compiler now reports `E_LOCK_ORDER_MISSING`, and I want to understand and fix it rather than restructure everything.
+@@@EXPLANATION
+A `modifier` on a `synchronized` class holds that instance's lock; calling a `modifier` on a second synchronized object from inside it acquires a second lock while the first is held. If another code path takes the two locks in the opposite order, both threads wait for each other forever. Loup rules this out at compile time: such a cross-object call is only allowed when both classes carry `@lockOrder(n)` and the callee's rank is strictly higher than the caller's (§3-2.4.13); without ranks you get `E_LOCK_ORDER_MISSING`, and an inverted call is `E_LOCK_ORDER_VIOLATION`. The fix is to rank the mailbox below the registry, so every path locks mailbox → registry. The program runs the ranked version with robot threads.
+@@@CODE
+@mode(host.scripted)
+
+@lockOrder(2)
+synchronized class RobotRegistry implements Sendable {
+    var idle: list[string] = ["R1", "R2"];
+
+    pub modifier func claim(): Option[string] {
+        if (this.idle.length() == 0) {
+            return None;
+        }
+        let r = this.idle[0];
+        this.idle = this.idle.slice(1, this.idle.length());
+        return Some(r);
+    }
+}
+
+# Without @lockOrder on both classes, the call to registry.claim() below is
+# rejected with E_LOCK_ORDER_MISSING.
+@lockOrder(1)
+synchronized class TaskBox implements Sendable {
+    var assigned: list[string] = [];
+
+    pub modifier func assign(task: string, registry: RobotRegistry): bool {
+        match registry.claim() {
+            Some(robot) => {
+                this.assigned.push(i"{$ task $} -> {$ robot $}");
+                return true;
+            }
+            None => {
+                this.assigned.push(i"{$ task $} -> (waiting)");
+                return false;
+            }
+        }
+    }
+
+    pub modifier func all(): list[string] {
+        return this.assigned;
+    }
+}
+
+let registry = RobotRegistry();
+let tasks = TaskBox();
+var pickers: list[Thread] = [];
+for (t in ["pick A-12", "pick C-03", "restock B-07"]) {
+    pickers.push(Thread.spawn(func(): void {
+        tasks.assign(t, registry);
+    }));
+}
+
+for (p in pickers) {
+    p.join();
+}
+
+for (line in tasks.all()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 64da7ea3-f5eb-5bc6-a098-eb9f4f2033b4
+@@@LOUP_TOPIC replacing paired Mutex[int] state with one synchronized mailbox
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor an interrupt-event recorder that keeps `count` in one `Mutex[int]` and `lastCode` in another, updated with two separate `withLock` calls? Readers sometimes see a count that doesn't match the last code. I'd like a thread-safe design where the pair always changes together.
+@@@EXPLANATION
+Two mutexes protect two values separately, so between the first and second `withLock` another thread can read the new count with the old code; each update is atomic, but the pair is not. Moving both fields into one `synchronized class` means every `modifier` method updates or reads them under a single lock, so readers only ever see consistent pairs (§3-2.4.13). The program records events from two threads with the refactored recorder and reads a consistent snapshot; the old shape is kept to show the split update.
+@@@CODE
+@mode(host.scripted)
+
+# Before: two locks, two separate critical sections.
+let countLock = Mutex.new(0);
+let codeLock = Mutex.new(0);
+func recordOld(code: int): void {
+    countLock.withLock(func(g: MutexGuard[int]) => g.set(g.get() + 1));
+    # another thread can observe the new count with the old code here
+    codeLock.withLock(func(g: MutexGuard[int]) => g.set(code));
+}
+
+synchronized class IrqRecorder implements Sendable {
+    var count: int = 0;
+    var lastCode: int = 0;
+    var history: list[int] = [];
+
+    pub modifier func record(code: int): void {
+        this.count = this.count + 1;
+        this.lastCode = code;
+        this.history.push(code);
+    }
+
+    pub modifier func snapshot(): string {
+        return i"count={$ this.count $} last={$ this.lastCode $} history={$ this.history $}";
+    }
+}
+
+recordOld(14);
+println(
+    i"old recorder: count={$ countLock.withLock(func(g: MutexGuard[int]) => g.get()) $} " +
+    i"last={$ codeLock.withLock(func(g: MutexGuard[int]) => g.get()) $}"
+);
+
+let rec = IrqRecorder();
+let timer = Thread.spawn(func(): void { rec.record(20); rec.record(20); });
+let uart = Thread.spawn(func(): void { rec.record(33); });
+timer.join();
+uart.join();
+println(i"new recorder: {$ rec.snapshot() $}");
+@@@END
+
+@@@ROW 73210ce7-c062-5cac-88f5-04eac948bb6b
+@@@LOUP_TOPIC collecting validation errors from threads into one mailbox
+@@@CHECK run
+@@@EXPECT_EXIT 1
+@@@INSTRUCTION
+How do you validate every input file of an image-resizer CLI in parallel threads and report all problems together at the end, with a non-zero exit status if any file failed?
+@@@EXPLANATION
+Each validation thread checks its own file and sends any problems into a shared error mailbox, a `synchronized class ... implements Sendable` (§2-1.8.1, §3-2.4.13), instead of printing or throwing; that way one bad file does not hide the others. After all threads are joined, the main thread prints the collected errors in one block and decides the exit status. The exit status is the deliberate failure signal of the CLI, which is why the check-mode records an expected exit of 1. The program validates four files, two of which are invalid.
+@@@CODE
+@mode(host.scripted)
+
+struct InputFile {
+    name: string;
+    bytes: int;
+}
+
+synchronized class ErrorBox implements Sendable {
+    var errors: list[string] = [];
+    pub modifier func report(e: string): void {
+        this.errors.push(e);
+    }
+    pub modifier func all(): list[string] {
+        return this.errors;
+    }
+}
+
+func check(f: InputFile, errors: ErrorBox): void {
+    let parts = f.name.split(".");
+    let ext = parts[parts.length() - 1];
+    if (ext != "png" and ext != "jpg") {
+        errors.report(i"{$ f.name $}: unsupported format '.{$ ext $}'");
+    }
+    if (f.bytes == 0) {
+        errors.report(i"{$ f.name $}: file is empty");
+    }
+}
+
+let files = [
+    InputFile(name = "hero.png", bytes = 81234),
+    InputFile(name = "logo.bmp", bytes = 4410),
+    InputFile(name = "thumb.jpg", bytes = 0),
+    InputFile(name = "bg.jpg", bytes = 30211),
+];
+let errors = ErrorBox();
+var checks: list[Thread] = [];
+for (f in files) {
+    checks.push(Thread.spawn(func(): void { check(f, errors); }));
+}
+for (c in checks) {
+    c.join();
+}
+
+let problems = errors.all();
+if (problems.length() > 0) {
+    println(i"{$ problems.length() $} problem(s) found:");
+    for (p in problems) {
+        println(i"  {$ p $}");
+    }
+    throw RuntimeError("validation failed; nothing was resized");
+}
+println("all inputs valid");
+@@@END
+
+@@@ROW 7f025c0a-d34b-5057-851f-a2788e04b817
+@@@LOUP_TOPIC Option-returning receive instead of empty-string sentinels
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our chat-moderation queue I found `let msg = box.receive() ?? "";` followed by `if (msg == "") { break; }`. How do you validate that a consumer loop handles "no message" correctly, and what's the idiomatic form?
+@@@EXPLANATION
+`receive()` returns `Option[string]` precisely so that "no message" and "a message" are different states. Collapsing it with `?? ""` turns an empty chat message, which is legitimate, into a stop signal, so the consumer quits early and leaves messages unprocessed. The idiomatic loop matches on the `Option` directly: `Some(m)` is processed whatever its content, and only `None` ends the loop. Feeding both versions a queue that contains an empty message is a quick way to validate the difference. The program does exactly that and shows the sentinel version stopping three messages short.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class ModQueue implements Sendable {
+    var msgs: list[string] = [];
+
+    pub modifier func send(m: string): void {
+        this.msgs.push(m);
+    }
+
+    pub modifier func receive(): Option[string] {
+        if (this.msgs.length() == 0) {
+            return None;
+        }
+        let first = this.msgs[0];
+        this.msgs = this.msgs.slice(1, this.msgs.length());
+        return Some(first);
+    }
+}
+
+func fill(): ModQueue {
+    let q = ModQueue();
+    for (m in ["hi all", "", "buy cheap pills", "gg"]) {
+        q.send(m);
+    }
+    return q;
+}
+
+let q1 = fill();
+var seen1 = 0;
+while (true) {
+    let msg = q1.receive() ?? "";
+    if (msg == "") {
+        break;
+    }
+    seen1 = seen1 + 1;
+}
+
+println(i"sentinel loop moderated {$ seen1 $} of 4 messages");
+let q2 = fill();
+var seen2 = 0;
+var flagged: list[string] = [];
+while (true) {
+    match q2.receive() {
+        Some(m) => {
+            seen2 = seen2 + 1;
+            if (m.contains("pills")) {
+                flagged.push(m);
+            }
+        },
+        None => break,
+    }
+}
+
+println(i"Option loop moderated {$ seen2 $} of 4 messages, flagged {$ flagged $}");
+@@@END
+
+@@@ROW 8bab74a0-d820-566b-a78e-de07c2087b07
+@@@LOUP_TOPIC protocol-order validation with a transition table
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate the order of messages in a USB-style transfer, where `SETUP` must come first, any number of `DATA` packets follow, and `STATUS` ends the transfer, using a declarative transition table rather than nested ifs?
+@@@EXPLANATION
+Treat the receiver as a state machine and write the allowed transitions as data: a `dict[string, list[string]]` from the current state to the message kinds accepted in it. Validation is then a lookup per message: if the kind is not in the allowed list, the function returns `Some(reason)` with the state and position, otherwise the state advances to that kind. A valid transfer returns `None`. Changing the protocol means editing the table, not the control flow. Messages arriving through a mailbox can be validated in the consumer this way before any processing. The program validates one correct transfer and two broken ones.
+@@@CODE
+@mode(host.scripted)
+
+let ALLOWED: dict[string, list[string]] = {
+    "IDLE": ["SETUP"],
+    "SETUP": ["DATA", "STATUS"],
+    "DATA": ["DATA", "STATUS"],
+    "STATUS": [],
+};
+
+func validateTransfer(msgs: list[string]): Option[string] {
+    var state = "IDLE";
+    var pos = 0;
+    for (m in msgs) {
+        let next = ALLOWED.get(state) ?? [];
+        if (not next.contains(m)) {
+            return Some(i"rejected at #{$ pos $}: {$ m $} not allowed after {$ state $}");
+        }
+        state = m;
+        pos = pos + 1;
+    }
+    if (state != "STATUS") {
+        return Some(i"rejected: transfer ended in {$ state $}");
+    }
+    return None;
+}
+
+for (transfer in [["SETUP", "DATA", "DATA", "STATUS"], ["DATA", "STATUS"], ["SETUP", "DATA"]]) {
+    println(validateTransfer(transfer) ?? "valid");
+}
+@@@END
+
+@@@ROW 10b310d5-646c-571a-8fbb-c616e8efcf15
+@@@LOUP_TOPIC pitfalls of message passing between threads
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when passing messages between threads in Loup? Please cover the ones that look fine in testing but break later, and show the corrected patterns in one program.
+@@@EXPLANATION
+Four pitfalls recur. First, starting a consumer that loops until a message arrives before any producer exists: if the producer never starts or fails, the consumer spins forever; start producers first and join them, or poll with a bound. Second, pushing into a captured `list` from a thread: lists are `Sendable` and specified to be copied into the thread (§2-1.8.1), so the spawner may never see the pushes; use a `synchronized` mailbox or return values through `join()`. Third, sentinel strings such as `"STOP"` that collide with real data; use an explicit `close()` and an `Option`-returning receive. Fourth, forgetting to `join()`: a thread's exception is only rethrown by `join()` (§2-1.8.3), so an unjoined failing producer loses its error. The program shows each fix, with the broken forms as comments.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Box implements Sendable {
+    var items: list[string] = [];
+    var closed: bool = false;
+
+    pub modifier func send(s: string): void {
+        if (this.closed) {
+            throw RuntimeError("send after close");
+        }
+        this.items.push(s);
+    }
+
+    pub modifier func close(): void {
+        this.closed = true;
+    }
+
+    pub modifier func receive(): Option[string] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        let first = this.items[0];
+        this.items = this.items.slice(1, this.items.length());
+        return Some(first);
+    }
+}
+
+# Pitfall 1 (can spin forever): start a consumer that loops
+# "until a message arrives" before the producer exists. Fix: producer first.
+let box = Box();
+let producer = Thread.spawnWith(func(): int {
+    for (m in ["temp 21", "STOP", "temp 22"]) {
+        box.send(m);
+    }
+    box.close();
+    return 3;
+});
+# Pitfall 4: never joined -> its exception would be lost. Fix: join it.
+println(i"producer sent {$ producer.join() $}");
+# Pitfall 3: `if (m == "STOP") break;` would drop "temp 22". Fix: Option + close.
+var got: list[string] = [];
+while (true) {
+    match box.receive() {
+        Some(m) => got.push(m),
+        None => break,
+    }
+}
+
+println(i"consumer got {$ got $}");
+# Pitfall 2: `var seen: list[string] = []; Thread.spawn(func() { seen.push(..) })`
+# relies on unspecified sharing. Fix: return the data through join().
+let summary = Thread.spawnWith(func(): list[string] {
+    return got.filter(func(m: string) => m.startsWith("temp"));
+});
+println(i"readings: {$ summary.join() $}");
+@@@END
+
+@@@ROW 31872a3a-b446-509d-b37e-223c9cccabb3
+@@@LOUP_TOPIC pitfalls of a shared request mailbox in a web server
+@@@CHECK run
+@@@INSTRUCTION
+Identify the pitfalls of scaling a web server by having all request threads push jobs into one shared mailbox that a single worker drains, and show how to avoid each one.
+@@@EXPLANATION
+The design is sound but has four scaling traps. An unbounded queue turns a traffic spike into memory exhaustion; cap it and reject (HTTP 503) when full. A per-message `receive` takes the lock once per job; drain batches with one lock acquisition. A single consumer becomes the bottleneck; let several consumers take bounded batches from the same queue, which the `synchronized` methods make safe (§3-2.4.13). And code that assumes jobs are processed in arrival order across consumers breaks as soon as consumers run in parallel; carry an id and do not depend on global ordering. The program shows the bounded, batched, multi-consumer version and counts rejected requests and lock trips.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class JobQueue implements Sendable {
+    let cap: int;
+    var jobs: list[string] = [];
+    var trips: int = 0;
+
+    new(cap: int) {
+        this.cap = cap;
+    }
+
+    pub modifier func offer(job: string): bool {
+        this.trips = this.trips + 1;
+        if (this.jobs.length() >= this.cap) {
+            return false;
+        }
+        this.jobs.push(job);
+        return true;
+    }
+
+    pub modifier func takeBatch(n: int): list[string] {
+        this.trips = this.trips + 1;
+        var k = n;
+        if (k > this.jobs.length()) {
+            k = this.jobs.length();
+        }
+        let batch = this.jobs.slice(0, k);
+        this.jobs = this.jobs.slice(k, this.jobs.length());
+        return batch;
+    }
+
+    pub modifier func lockTrips(): int {
+        return this.trips;
+    }
+}
+
+let q = JobQueue(6);
+var rejected = 0;
+for (i in 0..9) {
+    if (not q.offer(i"GET /item/{$ i $}")) {
+        rejected = rejected + 1;
+    }
+}
+
+println(i"503 Service Unavailable sent to {$ rejected $} request(s)");
+var consumers: list[ThreadHandle[int]] = [];
+for (c in 0..3) {
+    consumers.push(Thread.spawnWith(func(): int {
+        return q.takeBatch(2).length();
+    }));
+}
+
+var done = 0;
+var c = 0;
+for (h in consumers) {
+    let n = h.join();
+    println(i"consumer {$ c $} handled {$ n $} job(s)");
+    done = done + n;
+    c = c + 1;
+}
+
+println(i"handled {$ done $} jobs with {$ q.lockTrips() $} lock trips");
+@@@END
+
+@@@ROW 56f346c3-f72c-5ba3-8308-f445e42e8a63
+@@@LOUP_TOPIC pitfalls of worker message passing (spawnWorker)
+@@@CHECK run
+@@@INSTRUCTION
+We're designing a scalable document-conversion service around Loup worker scripts. What pitfalls in worker messaging should the design account for, and how does each show up at run time?
+@@@EXPLANATION
+Three pitfalls matter (§2-1.10.2, §2-1.10.4). First, a worker has a lifetime: once its `workerMain` has returned it is terminated, and a later `send` throws `WorkerTerminatedError`, so the service must decide explicitly when a worker's input is complete and send all of it before draining the replies. Second, messages cross the boundary as serialised copies (§2-1.10.4), so the worker never sees a later change the host makes to a value it already sent; everything a job needs must be in its message. Third, an exception inside the worker does not appear at `receive()`, which just ends with `None`; it is rethrown by `join()` as `WorkerPanicError`, so a design that never joins never learns that the worker crashed. The program triggers and catches the first and third pitfalls; the messages here are plain file-name strings.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeText);
+
+let CONVERT = "@mode(host.scripted)\n" +
+    "\n" +
+    "pub async func workerMain(channel: WorkerChannel): Task[void] {\n" +
+    "    while (true) {\n" +
+    "        let msg = await channel.receive();\n" +
+    "        if (msg == None) {\n" +
+    "            break;\n" +
+    "        }\n" +
+    "        let doc = str(msg);\n" +
+    "        if (doc.endsWith(\".exe\")) {\n" +
+    "            throw ValueError(\"refusing to convert \" + doc);\n" +
+    "        }\n" +
+    "        channel.reply(doc + \" -> \" + doc.replace(\".docx\", \".pdf\"));\n" +
+    "    }\n" +
+    "}\n";
+
+async func drain(w: ScriptWorker): Task[list[string]] {
+    var out: list[string] = [];
+    while (true) {
+        let r = await w.receive();
+        if (r == None) {
+            break;
+        }
+        out.push(str(r));
+    }
+    return out;
+}
+
+async func main(): Task[void] {
+    writeText("./convert_worker_56f346c3.lpscr", CONVERT);
+    let w1 = await spawnWorker("./convert_worker_56f346c3.lpscr");
+    w1.send("memo.docx");
+    println(await drain(w1));
+    try {
+        w1.send("late.docx");
+    } catch (WorkerTerminatedError as e) {
+        println(i"pitfall 1, send after the worker finished: {$ e.message $}");
+    }
+    await w1.join();
+    let w2 = await spawnWorker("./convert_worker_56f346c3.lpscr");
+    w2.send("plan.docx");
+    w2.send("setup.exe");
+    println(i"replies before crash: {$ await drain(w2) $}");
+    try {
+        await w2.join();
+    } catch (WorkerPanicError as e) {
+        println(i"pitfall 3: crash only visible at join: {$ e.message $}");
+    }
+}
+
+await main();
+@@@END
+
+@@@ROW a7f18c81-72df-56af-a74d-167d1ada5954
+@@@LOUP_TOPIC memory pitfalls of mailboxes: history, fat messages, unbounded growth
+@@@CHECK run
+@@@INSTRUCTION
+What memory-management pitfalls come up with long-running mailboxes shared by threads, for example in a market-data recorder, and how should messages and mailboxes be shaped to avoid them?
+@@@EXPLANATION
+The usual leaks are not dangling pointers (ARC and `Sendable` rule those out) but data that stays reachable. A mailbox that keeps a `history` of every message ever sent grows forever; keep only counters or a bounded window. "Fat" messages that each embed a copy of a large shared table multiply memory by the message count; send a small key and let the consumer look the data up. And a consumer that drains into a long-lived list keeps every drained message alive; process and drop each batch. The program measures the retained element counts of a naive and a lean recorder after the same 50 ticks.
+@@@CODE
+@mode(host.scripted)
+
+let SYMBOL_TABLE = ["ACME", "GLBX", "INIT", "UMBR", "WAYN", "STRK"];
+
+struct FatTick {
+    symbolIndex: int;
+    price: int;
+    table: list[string];
+}
+
+struct LeanTick {
+    symbolIndex: int;
+    price: int;
+}
+
+synchronized class NaiveRecorder implements Sendable {
+    var history: list[FatTick] = [];
+    pub modifier func send(t: FatTick): void {
+        this.history.push(t);
+    }
+    pub modifier func retained(): int {
+        return this.history.length() * (2 + SYMBOL_TABLE.length());
+    }
+}
+
+synchronized class LeanRecorder implements Sendable {
+    var window: list[LeanTick] = [];
+    var total: int = 0;
+    pub modifier func send(t: LeanTick): void {
+        this.total = this.total + 1;
+        this.window.push(t);
+        if (this.window.length() > 5) {
+            this.window = this.window.slice(1, this.window.length());
+        }
+    }
+    pub modifier func retained(): int {
+        return this.window.length() * 2;
+    }
+    pub modifier func count(): int {
+        return this.total;
+    }
+}
+
+let naive = NaiveRecorder();
+let lean = LeanRecorder();
+let feed = Thread.spawn(func(): void {
+    for (i in 0..50) {
+        let sym = i % SYMBOL_TABLE.length();
+        naive.send(FatTick(symbolIndex = sym, price = 100 + i, table = SYMBOL_TABLE));
+        lean.send(LeanTick(symbolIndex = sym, price = 100 + i));
+    }
+});
+feed.join();
+println(i"naive recorder retains ~{$ naive.retained() $} values");
+println(i"lean recorder retains {$ lean.retained() $} values after {$ lean.count() $} ticks");
+@@@END
+
+@@@ROW c5d6ce36-8b48-59bb-b2e3-4616b7b04988
+@@@LOUP_TOPIC pitfalls of request/reply over mailboxes
+@@@CHECK run
+@@@INSTRUCTION
+Identify the common mistakes when implementing request/reply on top of mailboxes in Loup, for a pricing service where catalogue threads ask a tax-calculator thread for VAT amounts, and show how each is avoided.
+@@@EXPLANATION
+Three mistakes are typical. Replies without correlation: if replies are matched by position, one dropped or reordered request shifts every answer onto the wrong caller; tag each request with an id and look replies up by id. Reading a reply before it exists: an `Option` reply must be checked, not unwrapped, and the reader must not look until the responder has run, here by joining it first. And a `modifier` that calls another `modifier` on the same synchronized object would re-take the instance's non-reentrant lock, so the compiler rejects it (`E_SYNCHRONIZED_REENTRANT`, §3-2.4.13); move shared logic into a plain helper that does not lock. The program uses ids, checked `Option`s and the helper.
+@@@CODE
+@mode(host.scripted)
+
+struct VatRequest {
+    id: int;
+    cents: int;
+}
+
+synchronized class TaxDesk implements Sendable {
+    var requests: list[VatRequest] = [];
+    var replies: dict[int, int] = {};
+
+    pub modifier func ask(r: VatRequest): void {
+        this.requests.push(r);
+    }
+
+    # Pitfall: calling another modifier such as `this.ask(...)` from here is
+    # E_SYNCHRONIZED_REENTRANT (non-reentrant lock). Use a plain helper function instead.
+    pub modifier func processAll(): int {
+        for (r in this.requests) {
+            this.replies[r.id] = vat(r.cents);
+        }
+        let n = this.requests.length();
+        this.requests = [];
+        return n;
+    }
+
+    pub modifier func replyFor(id: int): Option[int] {
+        return this.replies.get(id);
+    }
+}
+
+func vat(cents: int): int {
+    return cents * 20 / 100;
+}
+
+let desk = TaxDesk();
+let catalogue = Thread.spawn(func(): void {
+    desk.ask(VatRequest(id = 7, cents = 1999));
+    desk.ask(VatRequest(id = 9, cents = 500));
+});
+catalogue.join();
+
+match desk.replyFor(7) {
+    Some(v) => println(i"#7 early: {$ v $}"),
+    None => println("#7 early: not ready yet (checked, not unwrapped)"),
+}
+
+let calculator = Thread.spawnWith(func(): int { return desk.processAll(); });
+println(i"calculator processed {$ calculator.join() $} request(s)");
+for (id in [9, 7, 8]) {
+    match desk.replyFor(id) {
+        Some(v) => println(i"#{$ id $}: VAT {$ v $} cents"),
+        None => println(i"#{$ id $}: no such request"),
+    }
+}
+@@@END
+
+@@@ROW 10708d8d-731f-5a07-8ab6-401edc82f7d0
+@@@LOUP_TOPIC Sendable message types in package APIs
+@@@CHECK run
+@@@INSTRUCTION
+I'm publishing an image-tiling package whose `tileInParallel` splits an image across threads and sends tiles back. How does Loup's `Sendable` rule relate to memory safety in such an API, and how should the message types be declared so users can't accidentally break it?
+@@@EXPLANATION
+Everything a thread closure captures, and therefore everything that flows through a cross-thread message, must be `Sendable` (§2-1.8.1). For a package that is the key memory-safety lever: if the tile message is a struct of ints and lists of ints, it is implicitly `Sendable`, copied by value, and no thread can hold a mutable alias into another's data. If it were an ordinary class, the compiler would reject the capture outright (`E_NON_SENDABLE_CAPTURE`), so the guarantee does not depend on users being careful. The result mailbox is a `synchronized` `Sendable` class, the only shared object. The program tiles a small 4×4 image into four tiles and reassembles their sums.
+@@@CODE
+@mode(host.scripted)
+
+struct Tile {
+    row: int;
+    col: int;
+    pixels: list[int];
+}
+
+synchronized class TileSink implements Sendable {
+    var tiles: list[Tile] = [];
+
+    pub modifier func send(t: Tile): void {
+        this.tiles.push(t);
+    }
+
+    pub modifier func collected(): list[Tile] {
+        return this.tiles;
+    }
+}
+
+pub func tileInParallel(image: list[list[int]], size: int): list[Tile] {
+    let sink = TileSink();
+    var workers: list[Thread] = [];
+    var r = 0;
+    while (r < image.length()) {
+        var c = 0;
+        while (c < image[0].length()) {
+            let tr = r;
+            let tc = c;
+            workers.push(Thread.spawn(func(): void {
+                var px: list[int] = [];
+                for (y in tr..tr + size) {
+                    for (x in tc..tc + size) {
+                        px.push(image[y][x]);
+                    }
+                }
+                sink.send(Tile(row = tr, col = tc, pixels = px));
+            }));
+            c = c + size;
+        }
+        r = r + size;
+    }
+    for (w in workers) {
+        w.join();
+    }
+    return sink.collected();
+}
+
+let img = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]];
+for (t in tileInParallel(img, 2)) {
+    println(
+        i"tile ({$ t.row $},{$ t.col $}): {$ t.pixels $} sum {$ t.pixels.reduce(0, func(a: int, b: int) => a + b) $}"
+    );
+}
+@@@END
+
+@@@ROW 1c76dec3-d786-5c00-bd01-783e48708168
+@@@LOUP_TOPIC sharing immutable Sendable objects in messages under ARC
+@@@CHECK run
+@@@INSTRUCTION
+Our CDN broadcasts a routing-config snapshot to many edge-handler threads. Copying the whole config into every message is wasteful. How do Loup's memory-safety rules let us send one shared snapshot by reference instead, and what keeps that safe in production?
+@@@EXPLANATION
+A class instance is passed by ARC reference, so sending it costs one reference, not a copy of the data (§3-2.4). Sharing it across threads is only allowed if the class is `Sendable` (§2-1.8.1), and a `Sendable` class may only have `let` fields of `Sendable` types or `var` fields that are `Mutex`, `RwLock` or `Atomic` (`E_SENDABLE_UNPROTECTED_VAR`). A snapshot with only `let` fields is therefore immutable by construction: every thread can read it without locks, and nobody can modify it under another thread's feet. A new config is a new snapshot object, swapped in for later messages. The program sends one snapshot to three handlers and then a replacement snapshot.
+@@@CODE
+@mode(host.scripted)
+
+class RouteSnapshot implements Sendable {
+    pub let version: int;
+    pub let origins: dict[string, string];
+
+    new(version: int, origins: dict[string, string]) {
+        this.version = version;
+        this.origins = origins;
+    }
+
+    pub func originFor(path: string): string {
+        for (prefix in this.origins.keys()) {
+            if (path.startsWith(prefix)) {
+                return this.origins[prefix];
+            }
+        }
+        return "default-origin";
+    }
+}
+
+func serve(snap: RouteSnapshot, paths: list[string]): list[string] {
+    return paths.map(func(p: string) => i"v{$ snap.version $} {$ p $} -> {$ snap.originFor(p) $}");
+}
+
+let v1 = RouteSnapshot(1, {"/img": "img-origin-eu", "/api": "api-origin-1"});
+var edges: list[ThreadHandle[list[string]]] = [];
+for (paths in [["/img/a.png"], ["/api/cart", "/about"], ["/img/b.jpg"]]) {
+    edges.push(Thread.spawnWith(func(): list[string] {
+        return serve(v1, paths);
+    }));
+}
+
+for (e in edges) {
+    for (line in e.join()) {
+        println(line);
+    }
+}
+
+let v2 = RouteSnapshot(2, {"/img": "img-origin-us", "/api": "api-origin-2"});
+let late = Thread.spawnWith(func(): list[string] {
+    return serve(v2, ["/api/cart"]);
+});
+println(late.join()[0]);
+@@@END
+
+@@@ROW 22244f78-dd1c-5f16-9864-585417ec26c1
+@@@LOUP_TOPIC excl borrow bindings and thread capture
+@@@CHECK run
+@@@INSTRUCTION
+In a DMA descriptor submitter, a function receives the descriptor as `excl borrow` and wants to hand its address and length to a submission thread. Why does Loup refuse to let the thread capture the borrowed descriptor itself, and what's the memory-safe way to pass the data?
+@@@EXPLANATION
+An `excl borrow` parameter promises that this frame is the only one touching the value for the duration of the call. A thread may outlive the frame and runs concurrently, so capturing the binding would break that exclusivity; the compiler rejects it with `E_EXCL_BORROW_THREAD_CAPTURE` (§3-2.4.1.1, §2-1.8.1, §2-1.8.3). The fix is to copy the fields the thread needs into plain locals and capture those; ints are `Sendable` values, so the thread gets its own copy and the descriptor's borrow ends normally. The rejected form is kept as a comment. The program submits two descriptors this way.
+@@@CODE
+@mode(host.scripted)
+
+struct DmaDescriptor {
+    var addr: int;
+    var size: int;
+    var channel: int;
+}
+
+func submit(excl borrow d: DmaDescriptor): string {
+    # Rejected with E_EXCL_BORROW_THREAD_CAPTURE:
+    #   Thread.spawnWith(func(): string { return str(d.addr); });
+    let base = d.addr;
+    let bytes = d.size;
+    let ch = d.channel;
+    let worker = Thread.spawnWith(func(): string {
+        return i"ch{$ ch $}: transfer {$ bytes $} bytes from address {$ base $}";
+    });
+    return worker.join();
+}
+
+var rx = DmaDescriptor(addr = 8192, size = 1500, channel = 0);
+var tx = DmaDescriptor(addr = 16384, size = 64, channel = 1);
+println(submit(rx));
+println(submit(tx));
+@@@END
+
+@@@ROW 47a2e4a1-2a13-5ed6-a99d-372f97718169
+@@@LOUP_TOPIC immutable struct messages and aliasing
+@@@CHECK run
+@@@INSTRUCTION
+For a tax-rules package that orchestrates rule evaluation across stages, describe declaratively how immutable message structs relate to memory safety, and show that a stage cannot alter a message another stage already received.
+@@@EXPLANATION
+A struct whose fields are declared without `var` cannot be modified after construction, and structs are values, so every stage receives its own copy. Together these mean there is no aliasing between stages: a stage that wants a different message builds a new one, and messages already delivered stay exactly as they were. That removes a whole category of bugs where one consumer "fixes up" shared data that another is still reading, without any locking. Such structs are also implicitly `Sendable` (§2-1.8.1). The program passes a tax event through two stages; the second stage produces an adjusted event while the original remains unchanged.
+@@@CODE
+@mode(host.scripted)
+
+struct TaxEvent {
+    invoice: string;
+    netCents: int;
+    region: string;
+}
+
+func normalise(e: TaxEvent): TaxEvent {
+    return TaxEvent(invoice = e.invoice.toUpperCase(), netCents = e.netCents, region = e.region);
+}
+
+func applyRegionalRule(e: TaxEvent): TaxEvent {
+    if (e.region == "EU") {
+        return TaxEvent(invoice = e.invoice, netCents = e.netCents * 121 / 100, region = e.region);
+    }
+    return e;
+}
+
+let original = TaxEvent(invoice = "inv-77", netCents = 10000, region = "EU");
+let stage1 = Thread.spawnWith(func(): TaxEvent { return normalise(original); });
+let afterStage1 = stage1.join();
+let stage2 = Thread.spawnWith(func(): TaxEvent { return applyRegionalRule(afterStage1); });
+let afterStage2 = stage2.join();
+
+println(i"original:     {$ original.invoice $} {$ original.netCents $}");
+println(i"after stage1: {$ afterStage1.invoice $} {$ afterStage1.netCents $}");
+println(i"after stage2: {$ afterStage2.invoice $} {$ afterStage2.netCents $}");
+@@@END
+
+@@@ROW 8aaedaa3-22a6-5c62-87ca-364b07f4f6de
+@@@LOUP_TOPIC keeping non-Sendable request context on its own thread
+@@@CHECK run
+@@@INSTRUCTION
+In a photo-sharing server, each upload handler has a mutable `RequestContext` object (user, temp files, timings). We want to hand the thumbnail work to a thread safely. How does wrapping only the necessary data into a message keep memory safety intact?
+@@@EXPLANATION
+`RequestContext` is an ordinary class with `var` fields, so it is not `Sendable`; the compiler would reject capturing it in a thread closure (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). That is the point: the context stays owned by the handler thread, and only a small message struct with what the worker needs (file name, target size) crosses the boundary. The worker's answer comes back through `join()`, and the handler records it in its own context. No locks are needed because nothing mutable is shared. The program handles two uploads this way and prints each context afterwards.
+@@@CODE
+@mode(host.scripted)
+
+class RequestContext {
+    pub var user: string;
+    pub var notes: list[string] = [];
+
+    new(user: string) {
+        this.user = user;
+    }
+
+    pub modifier func note(n: string): void {
+        this.notes.push(n);
+    }
+}
+
+struct ThumbJob {
+    file: string;
+    px: int;
+}
+
+func makeThumb(job: ThumbJob): string {
+    return i"{$ job.file $}@{$ job.px $}px";
+}
+
+func handleUpload(user: string, file: string): RequestContext {
+    let ctx = RequestContext(user);
+    safe { ctx.note(i"received {$ file $}"); }
+    let job = ThumbJob(file = file, px = 256);
+    # Thread.spawnWith(func(): string { return ctx.user; }) would be E_NON_SENDABLE_CAPTURE.
+    let worker = Thread.spawnWith(func(): string { return makeThumb(job); });
+    let thumb = worker.join();
+    safe { ctx.note(i"thumbnail {$ thumb $}"); }
+    return ctx;
+}
+
+for ((user, file) in [("maya", "beach.heic"), ("tom", "dog.jpg")]) {
+    let ctx = handleUpload(user, file);
+    println(i"{$ ctx.user $}: {$ ctx.notes $}");
+}
+@@@END
+
+@@@ROW 8ae58237-8873-526a-b87f-e64e30ecdec3
+@@@LOUP_TOPIC task-local event bus and debugging with atomic {}
+@@@CHECK run
+@@@INSTRUCTION
+An IDE's async plugin host has an event bus that plugins subscribe to. While debugging a plugin that occasionally sees a half-updated subscriber list, describe how async tasks relate to memory safety here and how to make subscription changes extensible yet consistent.
+@@@EXPLANATION
+Plugins running as async tasks on one event loop cannot corrupt memory, because all access is checked and reference-counted, but they can still observe *logically* inconsistent state if an update spans an `await`: another task runs at the suspension point and sees the list half-changed. The fix is to make each bus mutation a block with no suspension, which `atomic {}` guarantees at compile time (§2-1.7), and to do any awaiting (notifying plugins) after the block, iterating over a snapshot of the list. New event kinds are just new keys in the subscription map, so the bus stays extensible. The program subscribes three plugins, replaces one, and publishes.
+@@@CODE
+@mode(host.scripted)
+
+var subscribers: dict[string, list[string]] = {};
+
+async func notify(plugin: string, event: string): Task[void] {
+    println(i"  {$ plugin $} <- {$ event $}");
+}
+
+async func replaceSubscriber(event: string, old: string, newer: string): Task[void] {
+    atomic {
+        let current = subscribers.get(event) ?? [];
+        var updated: list[string] = [];
+        for (p in current) {
+            if (p != old) {
+                updated.push(p);
+            }
+        }
+        updated.push(newer);
+        subscribers[event] = updated;
+    }
+    await notify(newer, i"subscribed to {$ event $}");
+}
+
+func subscribe(event: string, plugin: string): void {
+    atomic {
+        var plugins = subscribers.get(event) ?? [];
+        plugins.push(plugin);
+        subscribers[event] = plugins;
+    }
+}
+
+async func publish(event: string): Task[void] {
+    let snapshot = subscribers.get(event) ?? [];
+    for (p in snapshot) {
+        await notify(p, event);
+    }
+}
+
+subscribe("file.saved", "linter");
+subscribe("file.saved", "formatter");
+subscribe("build.done", "test-runner");
+await replaceSubscriber("file.saved", "formatter", "formatter-v2");
+println("publish file.saved:");
+await publish("file.saved");
+println("publish build.done:");
+await publish("build.done");
+@@@END
+
+@@@ROW 8f4d3291-f575-56cd-99e3-60fdea2e705b
+@@@LOUP_TOPIC @unsafe("sendable: ...") wrappers for legacy objects
+@@@CHECK run
+@@@INSTRUCTION
+We have to pass a legacy serial-port wrapper class, with plain `var` counters, to a drain thread in a low-level tool. The compiler rightly refuses. What does `@unsafe("sendable: ...")` do, how does it relate to memory safety, and what discipline must the wrapper then follow?
+@@@EXPLANATION
+`@unsafe("sendable: <reason>")` on a class tells the compiler to accept `implements Sendable` even though some `var` fields are unprotected (§2-1.8.1). It does not add any lock: it moves the safety proof from the compiler to the programmer, and the mandatory reason string documents the argument for reviewers. The argument has to be a real ordering guarantee, here "only one thread touches the port at a time because the producer is joined before the drain thread starts". Writes to the fields still need a `safe { }` context, and a helper that mutates the port declares its parameter `edits` (§3-2.4.9). Use this only for wrapping code you cannot restructure; a `synchronized` class or `Atomic` fields are the default. The program wraps a port this way and keeps the one-at-a-time discipline explicit with joins.
+@@@CODE
+@mode(host.scripted)
+
+@unsafe("sendable: the port is used by exactly one thread at a time; each user is joined before the next starts")
+class LegacyPort implements Sendable {
+    pub var bytesOut: int = 0;
+    pub var frames: list[string] = [];
+}
+
+func writeFrame(edits port: LegacyPort, frame: string): void {
+    safe {
+        port.frames.push(frame);
+        port.bytesOut = port.bytesOut + frame.byteLength();
+    }
+}
+
+let port = LegacyPort();
+let producer = Thread.spawn(func(): void {
+    writeFrame(edits: port, "AT+RST");
+    writeFrame(edits: port, "AT+BAUD=115200");
+});
+producer.join();
+
+let drain = Thread.spawnWith(func(): string {
+    return i"{$ port.frames.length() $} frames, {$ port.bytesOut $} bytes";
+});
+println(i"drained: {$ drain.join() $}");
+@@@END
+
+@@@ROW b4b159ea-d515-5f3f-bb2a-9c0089eaf7bb
+@@@LOUP_TOPIC immutable Sendable message classes (E_SENDABLE_UNPROTECTED_VAR)
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: why does Loup reject a fraud-alert message class declared `class FraudAlert implements Sendable { var score: int; }`, and how do I write a valid message class for production?
+@@@EXPLANATION
+A `Sendable` class may be shared between threads, so any `var` field could be written by two threads at once. Loup therefore requires every `var` field of a `Sendable` class to be a `Mutex`, `RwLock` or `Atomic` (`E_SENDABLE_UNPROTECTED_VAR`, §2-1.8.1). A message should not change after it is sent, so the right fix is to make its fields `let`: the class is then immutable, freely shareable and cheap to pass by ARC reference. If some field genuinely must change, such as an acknowledgement counter, make that one an `Atomic[int]`. The program builds alerts that way and has two analyst threads acknowledge the same alert.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected with E_SENDABLE_UNPROTECTED_VAR:
+#   class FraudAlert implements Sendable { var score: int; }
+
+class FraudAlert implements Sendable {
+    pub let account: string;
+    pub let score: int;
+    pub let acks: Atomic[int] = Atomic.new(0);
+
+    new(account: string, score: int) {
+        this.account = account;
+        this.score = score;
+    }
+}
+
+let alert = FraudAlert("ACC-4471", 93);
+let analystA = Thread.spawn(func(): void { alert.acks.fetchAdd(1); });
+let analystB = Thread.spawn(func(): void { alert.acks.fetchAdd(1); });
+analystA.join();
+analystB.join();
+println(i"{$ alert.account $} score {$ alert.score $}, acknowledged {$ alert.acks.load() $} times");
+@@@END
+
+@@@ROW b5bd56c9-781b-506f-a676-7277badc885a
+@@@LOUP_TOPIC ARC keeps queued messages alive past their producer
+@@@CHECK run
+@@@INSTRUCTION
+In a video-call signalling service, an async task builds an offer message object, queues it and then returns. Concisely, why can't the queued message ever dangle in Loup, and how should a consumer handle it?
+@@@EXPLANATION
+Class instances in Loup are reference-counted (ARC, §3-2.4): the queue holds a reference, so the object stays alive as long as the queue (or anyone else) refers to it, regardless of whether the producing task's frame is gone. When the consumer removes the message and drops its last reference, the object is released. There is no way to free the message manually while it is queued, so a dangling message is not expressible. The consumer just handles messages normally; here it checks each offer and rejects a malformed one. The program queues offers from tasks that have already returned and consumes them afterwards.
+@@@CODE
+@mode(host.scripted)
+
+class SdpOffer {
+    pub let callId: string;
+    pub let codecs: list[string];
+
+    new(callId: string, codecs: list[string]) {
+        this.callId = callId;
+        this.codecs = codecs;
+    }
+}
+
+var pending: list[SdpOffer] = [];
+
+async func createOffer(callId: string, codecs: list[string]): Task[void] {
+    let offer = SdpOffer(callId, codecs);
+    pending.push(offer);
+}
+
+await createOffer("call-1", ["opus", "vp8"]);
+await createOffer("call-2", []);
+
+for (o in pending) {
+    if (o.codecs.length() == 0) {
+        println(i"rejected {$ o.callId $}: offer has no codecs");
+    } else {
+        println(i"{$ o.callId $}: answering with {$ o.codecs[0] $}");
+    }
+}
+pending = [];
+println("queue cleared; offers released when unreferenced");
+@@@END
+
+@@@ROW c3751117-c16e-5189-a4a0-b7b21b044d33
+@@@LOUP_TOPIC LifetimeError on unreleased Mutex guards
+@@@CHECK run
+@@@INSTRUCTION
+Our websocket server tracks open connections in a `Mutex[int]`. A handler took the guard with `lock()`, returned early on an error path, and the next lock failed with a `LifetimeError` instead of hanging. Concisely, what is Loup protecting here and what's the fix?
+@@@EXPLANATION
+A guard obtained with `lock()` must be released with `release()`; if it is not, a real mutex would deadlock the next time the same thread asks for it. Loup detects that case and throws `LifetimeError` ("the lock is already held by THIS thread"), turning a silent hang into a diagnosable failure (§2-1.8.2). The fix is `withLock`, which releases the lock when its closure returns or throws, so early exits cannot leak the guard. The program reproduces the early-return bug, catches the `LifetimeError`, and then runs the same handler written with `withLock`.
+@@@CODE
+@mode(host.scripted)
+
+let openConns = Mutex.new(0);
+
+func connectLeaky(ok: bool): void {
+    let g = openConns.lock();
+    if (not ok) {
+        return;
+    }
+    g.set(g.get() + 1);
+    g.release();
+}
+
+func connectSafe(m: Mutex[int], ok: bool): void {
+    m.withLock(func(g: MutexGuard[int]): void {
+        if (not ok) {
+            return;
+        }
+        g.set(g.get() + 1);
+    });
+}
+
+try {
+    connectLeaky(false);
+    connectLeaky(true);
+} catch (LifetimeError as e) {
+    println(i"caught: {$ e.message $}");
+}
+
+let conns = Mutex.new(0);
+func count(): int {
+    return conns.withLock(func(g: MutexGuard[int]) => g.get());
+}
+for (ok in [true, false, true]) {
+    connectSafe(conns, ok);
+}
+println(i"withLock handlers: {$ count() $} open connections, lock free: {$ not conns.isLocked() $}");
+@@@END
+
+@@@ROW d1151d64-1e7e-5988-837a-7cc4b725a7cc
+@@@LOUP_TOPIC shared-nothing request handling with join results
+@@@CHECK run
+@@@INSTRUCTION
+For server-side rendering of product pages, describe the relationship between a shared-nothing design (each request thread builds its page locally and only returns the result) and memory safety, and show how maintainable the orchestration stays.
+@@@EXPLANATION
+In a shared-nothing design, a request thread captures only immutable `Sendable` inputs, does all its work on local data, and hands the finished page back through `Thread.spawnWith`/`join()` (§2-1.8.3). With no shared mutable state there is nothing to lock and no possible data race; the `Sendable` check on captures enforces the "only immutable inputs" part at compile time (§2-1.8.1). Orchestration reduces to "spawn per request, join each", and adding a page section only touches the render function. The program renders three product pages in parallel threads.
+@@@CODE
+@mode(host.scripted)
+
+struct Product {
+    sku: string;
+    name: string;
+    cents: int;
+    stock: int;
+}
+
+func renderPage(p: Product): string {
+    var html = "<h1>" + p.name + "</h1>";
+    let rest = p.cents % 100;
+    let centsText = if (rest < 10) { "0" + str(rest) } else { str(rest) };
+    html = html + "<p>" + str(p.cents / 100) + "." + centsText + " EUR</p>";
+    if (p.stock == 0) {
+        html = html + "<p>sold out</p>";
+    }
+    return html;
+}
+
+let catalog = [
+    Product(sku = "kt-1", name = "Kettle", cents = 3450, stock = 3),
+    Product(sku = "mg-2", name = "Mug", cents = 805, stock = 0),
+    Product(sku = "tp-3", name = "Teapot", cents = 2275, stock = 12),
+];
+var requests: list[ThreadHandle[string]] = [];
+for (p in catalog) {
+    requests.push(Thread.spawnWith(func(): string { return renderPage(p); }));
+}
+var i = 0;
+for (r in requests) {
+    println(i"/p/{$ catalog[i].sku $} -> {$ r.join() $}");
+    i = i + 1;
+}
+@@@END
+
+@@@ROW d80f64b8-57c1-55e6-96f0-a2f7f899b074
+@@@LOUP_TOPIC logical races across separate synchronized calls
+@@@CHECK run
+@@@INSTRUCTION
+A parking-garage system sometimes sells the last space twice, but Loup won't compile any data race, so how is that possible? Explain what memory safety does and doesn't promise here, and debug the space-reservation code.
+@@@EXPLANATION
+Loup's checks guarantee that no two threads access the same memory unsynchronised: the `Sendable` rules and `synchronized` locks make each individual call safe (§2-1.8.1, §3-2.4.13). They do not make a *sequence* of calls atomic. Code that calls `free()` and then, in a second call, `take()` releases the lock in between, so two gates can both see "1 free" and both take it; that is a logical race (check-then-act), not a memory error. The fix is to put the check and the act in one `modifier` method, `tryReserve()`, so they happen under one lock acquisition. The program shows the racy interleaving explicitly and then the fixed version.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Garage implements Sendable {
+    var freeSpaces: int = 1;
+    var sold: list[string] = [];
+
+    pub modifier func free(): int {
+        return this.freeSpaces;
+    }
+
+    pub modifier func take(gate: string): void {
+        this.freeSpaces = this.freeSpaces - 1;
+        this.sold.push(gate);
+    }
+
+    pub modifier func tryReserve(gate: string): bool {
+        if (this.freeSpaces <= 0) {
+            return false;
+        }
+        this.freeSpaces = this.freeSpaces - 1;
+        this.sold.push(gate);
+        return true;
+    }
+
+    pub modifier func report(): string {
+        return i"free={$ this.freeSpaces $} sold to {$ this.sold $}";
+    }
+}
+
+# Racy: both gates check before either acts (the interleaving a native build allows).
+let g1 = Garage();
+let northSees = g1.free();
+let southSees = g1.free();
+if (northSees > 0) {
+    g1.take("north");
+}
+
+if (southSees > 0) {
+    g1.take("south");
+}
+
+println(i"check-then-act: {$ g1.report() $}");
+# Fixed: check and act in one locked method.
+let g2 = Garage();
+let north = Thread.spawnWith(func(): bool {
+    return g2.tryReserve("north");
+});
+let south = Thread.spawnWith(func(): bool {
+    return g2.tryReserve("south");
+});
+println(i"north={$ north.join() $} south={$ south.join() $}");
+println(i"tryReserve:     {$ g2.report() $}");
+@@@END

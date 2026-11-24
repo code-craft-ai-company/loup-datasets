@@ -1,0 +1,1372 @@
+@@@ROW 7681ba7f-5d89-5b34-bf31-c681b2de45f7
+@@@LOUP_TOPIC capturing inputs, not copies, when fanning a CLI out to threads
+@@@CHECK run
+@@@INSTRUCTION
+`subtime` is a CLI that totals the on-screen duration of every subtitle file in a folder. I want one thread per file. In what way do Loup's borrowing rules keep that parallel version memory-efficient, with no extra copies of each file's text beyond what the threads read?
+@@@EXPLANATION
+Each thread closure captures the file's text, a Sendable string (§2-1.8.1), and the worker reads it through a `reads` parameter, which borrows the value instead of copying it and forbids changes (§3-2.4.9). Nothing is sliced or rebound inside the worker, so the only new data per thread is a small integer result returned through `join()`. Had the worker done `var t = text;` or built slices of every line, it would have materialized copies (§1-10.3, §1-5.3); the rules make those copies visible as explicit bindings. The program sums cue durations (in milliseconds) for three SRT-like files.
+@@@CODE
+@mode(host.scripted)
+
+## Parses "HH:MM:SS,mmm" into milliseconds.
+func toMs(stamp: string): int {
+    let hms = stamp.split(",");
+    let parts = hms[0].split(":");
+    return ((parts[0].toInt() * 60 + parts[1].toInt()) * 60 + parts[2].toInt()) * 1000 + hms[1].toInt();
+}
+
+## reads: walks the lines of one file; returns total cue time.
+func totalCueMs(text: string): int {
+    var total = 0;
+    for (line in text.split(";")) {
+        if (line.contains(" --> ")) {
+            let ends = line.split(" --> ");
+            total = total + toMs(ends[1]) - toMs(ends[0]);
+        }
+    }
+    return total;
+}
+
+let files = [
+    "1;00:00:01,000 --> 00:00:03,500;Hello;2;00:00:04,000 --> 00:00:06,000;Bye",
+    "1;00:10:00,000 --> 00:10:02,250;Rain",
+    "",
+];
+var handles: list[ThreadHandle[int]] = [];
+for (f in files) {
+    handles.push(Thread.spawnWith(func() => totalCueMs(f)));
+}
+var all = 0;
+for (i in 0..handles.length()) {
+    let ms = handles[i].join();
+    println(i"file {$ i $}: {$ ms $} ms");
+    all = all + ms;
+}
+println(i"total on-screen time: {$ all $} ms");
+@@@END
+@@@ROW 8158d03e-05cd-52aa-b1ac-a366cdfc75a3
+@@@EXT lphc
+@@@LOUP_TOPIC Sendable classes with Atomic fields as an extensible shared wrapper
+@@@CHECK run
+@@@INSTRUCTION
+Our multiplayer game server keeps tick statistics that every simulation thread updates. I'd like to wrap them in one object that new metrics can be added to later. How do Loup's borrowing and Sendable rules shape that wrapper in a `host.native` build, and why is the result safe to extend?
+@@@EXPLANATION
+A class may be captured by a thread closure only if it declares `implements Sendable`, and then each of its mutable fields must be `Atomic[T]`, `Mutex[T]` or `RwLock[T]` (`E_SENDABLE_UNPROTECTED_VAR`, §2-1.8.1). That rule is what makes the wrapper extensible: a new metric cannot be added as a plain `var int`, so it can never become an unsynchronized field by accident. Immutable `let` fields of any Sendable type are allowed. The program has three simulation threads record ticks and the worst tick time; adding a fourth metric would just be another `Atomic` field.
+@@@CODE
+@mode(host.native)
+
+class TickStats implements Sendable {
+    pub let server: string = "eu-arena-3";
+    pub let ticks: Atomic[int] = Atomic.new(0);
+    pub let lateTicks: Atomic[int] = Atomic.new(0);
+    pub let worstMs: Mutex[int] = Mutex.new(0);
+
+    pub func record(ms: int): void {
+        this.ticks.fetchAdd(1);
+        if (ms > 16) {
+            this.lateTicks.fetchAdd(1);
+        }
+        this.worstMs.withLock(func(g: MutexGuard[int]): void {
+            if (ms > g.get()) {
+                g.set(ms);
+            }
+        });
+    }
+}
+
+func main(): void {
+    let stats = TickStats();
+    var sims: list[Thread] = [];
+    for (zone in [[12, 15, 19], [9, 31], [14, 14, 14, 17]]) {
+        sims.push(Thread.spawn(func(): void {
+            for (ms in zone) {
+                stats.record(ms);
+            }
+        }));
+    }
+    for (s in sims) {
+        s.join();
+    }
+    let worst = stats.worstMs.withLock(func(g: MutexGuard[int]) => g.get());
+    println(i"{$ stats.server $}: {$ stats.ticks.load() $} ticks, " +
+        i"{$ stats.lateTicks.load() $} late, worst {$ worst $} ms");
+}
+@@@END
+@@@ROW 832a9818-8c17-5c35-ae57-4f313783a5cc
+@@@EXT lphc
+@@@LOUP_TOPIC read-only captures for a native parallel kernel
+@@@CHECK run
+@@@INSTRUCTION
+Implement a parallel matrix–vector product for a `host.native` physics solver, one thread per row block, and explain what Loup's borrowing rules contribute to its performance: what does the compiler prove so that no locks or defensive copies are needed?
+@@@EXPLANATION
+Each thread closure captures the matrix rows it needs and the vector, both lists of numbers and therefore Sendable (§2-1.8.1), and the dot-product function takes them as plain `reads` parameters, so the compiler proves no thread writes to the shared inputs (`E_READS_MUTATION` otherwise). With inputs provably read-only and each thread returning its own partial output through `join()`, there is nothing to lock and nothing to copy defensively. The only mutation is the final assembly of the result vector on the main thread. The program multiplies a 4×3 matrix by a vector using two threads.
+@@@CODE
+@mode(host.native)
+
+func dot(row: list[int], v: list[int]): int {
+    var s = 0;
+    for (i in 0..row.length()) {
+        s = s + row[i] * v[i];
+    }
+    return s;
+}
+
+## reads: computes y[lo..hi) for the given rows.
+func block(m: list[list[int]], v: list[int], lo: int, hi: int): list[int] {
+    var out: list[int] = [];
+    for (r in lo..hi) {
+        out.push(dot(m[r], v));
+    }
+    return out;
+}
+
+func main(): void {
+    let m = [[1, 0, 2], [0, 3, 1], [4, 1, 0], [2, 2, 2]];
+    let v = [5, -1, 3];
+    let top = Thread.spawnWith(func(): list[int] { return block(m, v, 0, 2); });
+    let bottom = Thread.spawnWith(func(): list[int] { return block(m, v, 2, 4); });
+    var y: list[int] = [];
+    for (x in top.join()) {
+        y.push(x);
+    }
+    for (x in bottom.join()) {
+        y.push(x);
+    }
+    println(i"y = {$ y $}");
+}
+@@@END
+@@@ROW 85121aaa-885a-51e4-acc6-ad26d4bf1fbe
+@@@LOUP_TOPIC parameter borrows versus copying bindings of large structs
+@@@CHECK run
+@@@INSTRUCTION
+Where exactly does Loup copy a struct? I process spectrogram frames (a struct holding a 2,048-bin magnitude list) under a tight memory cap and want my peak-picking code to be zero-cost. Explain which operations borrow and which copy, and show the optimized version.
+@@@EXPLANATION
+Passing a struct to a function with no verb, `borrow` or `edits` does not copy it: the callee borrows the caller's value (§3-2.4.9). Copies happen where a struct is *bound or stored*: `let f2 = frame`, `var local = param`, pushing it into a list, or reading it out of a list element into a binding (§1-10.3). So a zero-cost peak finder takes the frame as a parameter and indexes `f.bins[i]` directly, never binding the frame or its list to a new name. The program finds the three strongest bins without copying the frame, and contrasts it with a version that copies the bins list to sort it.
+@@@CODE
+@mode(host.scripted)
+
+struct Frame {
+    t: int;
+    bins: list[int];
+}
+
+## Zero-copy: indexes the borrowed frame directly.
+func strongest(borrow f: Frame, count: int): list[int] {
+    var picked: list[int] = [];
+    for (n in 0..count) {
+        var best = -1;
+        for (i in 0..f.bins.length()) {
+            if (not picked.contains(i) and (best < 0 or f.bins[i] > f.bins[best])) {
+                best = i;
+            }
+        }
+        picked.push(best);
+    }
+    return picked;
+}
+
+## Copies: binding the list to a var allocates 2,048 entries before sorting.
+func strongestValuesByCopy(f: Frame, count: int): list[int] {
+    var sorted = f.bins;
+    sorted.sort(func(a: int, b: int) => b - a);
+    return sorted[0:count];
+}
+
+var bins: list[int] = [];
+for (i in 0..2048) {
+    bins.push((i * 131) % 977);
+}
+let frame = Frame(t = 0, bins = bins);
+let peaks = strongest(borrow frame, 3);
+println(i"peak bins: {$ peaks $}");
+println(i"peak values (copy version): {$ strongestValuesByCopy(frame, 3) $}");
+@@@END
+@@@ROW 85f2dd14-2e51-5248-9c94-717df7d2a8b4
+@@@LOUP_TOPIC pure serializers with read-only inputs
+@@@CHECK run
+@@@INSTRUCTION
+During review of our calendar export, I'd like to require that every serializer be a pure function of its input. How do Loup's borrowing rules back that up for a function that turns an `Event` into iCalendar text, and what should I check in the diff?
+@@@EXPLANATION
+A function whose parameters carry no verb can only read them: changing a field or calling a mutating method on one is `E_READS_MUTATION` (§3-2.4.9), so a serializer with signature `toIcs(e: Event): string` provably leaves the event alone. If the diff shows `edits`, `takes` or `shares` on a serializer's parameter, or the call site writes `edits:`, that is the thing to question. Events as structs are values, so even code that copies one cannot reach back into the caller's. The program serializes two events declaratively by mapping fields to lines.
+@@@CODE
+@mode(host.scripted)
+
+struct Event {
+    uid: string;
+    title: string;
+    start: string;
+    end: string;
+    location: Option[string];
+}
+
+## Pure: reads the event, returns text.
+func toIcs(e: Event): string {
+    var lines = [
+        "BEGIN:VEVENT",
+        i"UID:{$ e.uid $}",
+        i"SUMMARY:{$ e.title $}",
+        i"DTSTART:{$ e.start $}",
+        i"DTEND:{$ e.end $}",
+    ];
+    match e.location {
+        Some(place) => lines.push(i"LOCATION:{$ place $}"),
+        None => {},
+    }
+    lines.push("END:VEVENT");
+    return lines.join(" | ");
+}
+
+let events = [
+    Event(
+        uid = "ev-1",
+        title = "Sprint review",
+        start = "20261120T150000Z",
+        end = "20261120T160000Z",
+        location = Some("Room 4")
+    ),
+    Event(uid = "ev-2", title = "Release", start = "20261124T090000Z", end = "20261124T093000Z", location = None),
+];
+for (e in events) {
+    println(toIcs(e));
+}
+@@@END
+@@@ROW 87fc418a-ec44-5a54-adf4-a6c7bc655349
+@@@LOUP_TOPIC spotting accidental copies of large collections in review
+@@@CHECK run
+@@@INSTRUCTION
+Code review: a transit app loads 12,000 GTFS stops into a list, and the PR adds `func nearby(stops: list[Stop], ...) { var all = stops; ... }` to filter them. My gut says that line is wasteful. How do Loup's borrowing rules help a reviewer reason about memory here, and what should the function look like?
+@@@EXPLANATION
+Your gut is right. The parameter `stops` is already a read-only borrow of the caller's list, free to pass (§3-2.4.9), but `var all = stops;` binds a copy because collections are values (§1-10.3), so every call duplicates 12,000 structs. Since the function only reads, it should iterate the parameter directly and build just the small result list. In review, a `var x = param` of a collection is the pattern to question: it is only justified when the function must change a private version. The program shows the corrected filter.
+@@@CODE
+@mode(host.scripted)
+
+struct Stop {
+    id: string;
+    x: int;
+    y: int;
+}
+
+## Iterates the borrowed list; only the matches are copied into the result.
+func nearby(stops: list[Stop], x: int, y: int, radius: int): list[string] {
+    var found: list[string] = [];
+    for (s in stops) {
+        let dx = s.x - x;
+        let dy = s.y - y;
+        if (dx * dx + dy * dy <= radius * radius) {
+            found.push(s.id);
+        }
+    }
+    return found;
+}
+
+var stops: list[Stop] = [];
+for (i in 0..12000) {
+    stops.push(Stop(id = i"S{$ i $}", x = (i * 37) % 1000, y = (i * 91) % 1000));
+}
+let hits = nearby(stops, 500, 500, 12);
+println(i"{$ hits.length() $} stops within 12 units: {$ hits $}");
+@@@END
+@@@ROW 8bd5c261-7802-5af9-be96-6c765c957128
+@@@LOUP_TOPIC pure stage functions mapped over threads
+@@@CHECK run
+@@@INSTRUCTION
+Can a multi-threaded photo pipeline in Loup be written declaratively, as "apply these pure stages to every photo, in parallel"? I'm thinking orientation fix, then resize, then watermark tag. Explain how the borrowing rules make that orchestration safe and show it.
+@@@EXPLANATION
+Yes. If every stage takes a `Photo` struct as a `reads` parameter and returns a new `Photo`, built with a `with` copy expression that changes only the fields the stage owns (§1-10.7), stages cannot mutate their input, and composing them is just nested calls (§3-2.4.9). Structs are Sendable values, so each thread can capture one photo and return the processed result through `join()` (§2-1.8.1); no thread shares anything mutable with another. The orchestration then reads as a declaration: map the composed stages over the input list on threads, collect the outputs in order. The program processes four photos this way.
+@@@CODE
+@mode(host.scripted)
+
+struct Photo {
+    name: string;
+    width: int;
+    height: int;
+    rotated: bool;
+    tag: string;
+}
+
+func fixOrientation(p: Photo): Photo {
+    if (p.rotated) {
+        return p with (width = p.height, height = p.width, rotated = false);
+    }
+    return p;
+}
+
+func resize(p: Photo, maxSide: int): Photo {
+    if (p.width <= maxSide) {
+        return p;
+    }
+    return p with (width = maxSide, height = p.height * maxSide / p.width);
+}
+
+func watermark(p: Photo): Photo {
+    return p with (tag = "(c) studio");
+}
+
+func process(p: Photo): Photo {
+    return watermark(resize(fixOrientation(p), 1024));
+}
+
+let inputs = [
+    Photo(name = "beach.jpg", width = 4000, height = 3000, rotated = false, tag = ""),
+    Photo(name = "tower.jpg", width = 3000, height = 4000, rotated = true, tag = ""),
+    Photo(name = "icon.png", width = 512, height = 512, rotated = false, tag = ""),
+    Photo(name = "pano.jpg", width = 9000, height = 2000, rotated = false, tag = ""),
+];
+var handles: list[ThreadHandle[Photo]] = [];
+for (p in inputs) {
+    handles.push(Thread.spawnWith(func() => process(p)));
+}
+for (h in handles) {
+    let out = h.join();
+    println(i"{$ out.name $}: {$ out.width $}x{$ out.height $} {$ out.tag $}");
+}
+@@@END
+@@@ROW 9a1b42d4-6cff-5e4f-82dc-9826df881afc
+@@@LOUP_TOPIC edits-updated counters in a single-threaded request loop
+@@@CHECK run
+@@@INSTRUCTION
+Implement the request loop of a URL shortener in imperative Loup: a dict of short codes, a hit counter per code, and `resolve`/`create` handlers. Then explain what the borrowing rules guarantee about which handler can change the stored links versus just the counters.
+@@@EXPLANATION
+Give each handler only the access it needs: `create` takes the link table `edits` because it inserts, `resolve` takes the link table with the default `reads` verb, so it can never rewrite a mapping, but takes the hit counters `edits` because it must count (§3-2.4.9). The compiler enforces both halves: an insert inside `resolve` would be `E_READS_MUTATION`, and every call that changes either dict is marked with `edits:` in the loop. The loop is plainly imperative; the verbs just document and check its side effects. The program serves a short sequence of requests.
+@@@CODE
+@mode(host.scripted)
+
+func create(edits links: dict[string, string], code: string, url: string): string {
+    if (links.contains(code)) {
+        return i"409 {$ code $} taken";
+    }
+    links[code] = url;
+    return i"201 /{$ code $}";
+}
+
+func resolve(links: dict[string, string], edits hits: dict[string, int], code: string): string {
+    match links.get(code) {
+        Some(url) => {
+            hits[code] = (hits.get(code) ?? 0) + 1;
+            return i"302 {$ url $}";
+        },
+        None => return "404",
+    }
+}
+
+var links: dict[string, string] = {};
+var hits: dict[string, int] = {};
+let requests = [["POST", "docs", "https://example.org/docs"], ["GET", "docs", ""], ["GET", "nope", ""],
+    ["POST", "docs", "https://evil.example"], ["GET", "docs", ""]];
+for (r in requests) {
+    if (r[0] == "POST") {
+        println(create(edits: links, r[1], r[2]));
+    } else {
+        println(resolve(links, edits: hits, r[1]));
+    }
+}
+println(i"hits for docs: {$ hits["docs"] $}");
+@@@END
+@@@ROW a08394ac-469c-55b9-82f1-4363bba5b644
+@@@LOUP_TOPIC a shadow register struct with separate edits and reads helpers
+@@@LIB_NAME tmp117
+@@@CHECK run
+@@@INSTRUCTION
+Firmware question: I keep a shadow copy of a TMP117 temperature sensor's configuration register in RAM and push it over I2C when it changes. How should the helpers that set bits, decode fields and flush be declared in Loup so the code stays maintainable as the register map grows?
+@@@EXPLANATION
+Hold the shadow in a struct and split the helpers by verb. Setters that change bits take it `edits` and are called with `edits: shadow`; decoders take it with the default `reads` verb and cannot alter it; the flush routine takes it `edits` too, because it clears the dirty flag, and it returns the word to send as an `Option` so "nothing changed" is explicit (§3-2.4.9). This keeps maintenance easy: adding a field only adds setters and decoders of the same shapes, and a search for `edits:` lists every place the register can change. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness sets averaging and conversion-mode bits, decodes them and flushes only when dirty.
+@@@LIB
+@mode(portable)
+
+pub enum Mode { Continuous, Shutdown, OneShot }
+
+## RAM shadow of the TMP117 configuration register.
+pub struct Shadow {
+    pub var bits: int;
+    pub var dirty: bool;
+}
+
+## Setters change bits: `edits`.
+pub func setAveraging(edits s: Shadow, code: int): void {
+    s.bits = (s.bits / 128) * 128 + code * 32 + s.bits % 32;
+    s.dirty = true;
+}
+
+pub func setMode(edits s: Shadow, m: Mode): void {
+    let code = match m {
+        Mode.Continuous => 0,
+        Mode.Shutdown => 1,
+        Mode.OneShot => 3,
+    };
+    s.bits = (s.bits / 4096) * 4096 + code * 1024 + s.bits % 1024;
+    s.dirty = true;
+}
+
+## Decoders only read.
+pub func averaging(s: Shadow): int {
+    return (s.bits / 32) % 4;
+}
+
+pub func modeCode(s: Shadow): int {
+    return (s.bits / 1024) % 4;
+}
+
+## Flush clears the dirty flag, so it edits too; returns the word to send, or None.
+pub func flush(edits s: Shadow): Option[int] {
+    if (not s.dirty) {
+        return None;
+    }
+    s.dirty = false;
+    return Some(s.bits);
+}
+@@@CODE
+@mode(host.scripted)
+
+from tmp117 import (Mode, Shadow, setAveraging, setMode, averaging, modeCode, flush);
+
+func show(word: Option[int]): string {
+    return match word {
+        Some(w) => i"I2C write word {$ w $}",
+        None => "nothing to write",
+    };
+}
+
+var shadow = Shadow(bits = 0x0220, dirty = false);
+println(i"flush 1: {$ show(flush(edits: shadow)) $}");
+setAveraging(edits: shadow, 2);
+setMode(edits: shadow, Mode.OneShot);
+println(i"averaging={$ averaging(shadow) $} mode={$ modeCode(shadow) $}");
+println(i"flush 2: {$ show(flush(edits: shadow)) $}");
+println(i"flush 3: {$ show(flush(edits: shadow)) $}");
+@@@END
+@@@ROW c00fbb0f-fb3c-59c3-a51c-161e2b561159
+@@@LOUP_TOPIC observing borrow versus copy behaviour while debugging
+@@@CHECK run
+@@@INSTRUCTION
+I can't tell whether my mesh code is copying the vertex buffer or not, and I'm out of memory headroom. Is there a way to *see*, by running a small experiment, which Loup operations on a `Mesh` struct share the caller's data and which make an independent copy?
+@@@EXPLANATION
+Yes: change the value through one path and look at it through the other. A `reads` or `borrow` parameter is the caller's value, but it cannot be changed, so it is costless and never diverges. An `edits` parameter is the caller's value and changes made through it are visible to the caller (§3-2.4.9). Binding with `let`/`var`, storing into a list or reading an element into a binding produce independent copies (§1-10.3), visible because later changes do not propagate. The program runs each experiment on a tiny mesh and prints whether the change reached the original, which is a reliable way to locate hidden copies while debugging.
+@@@CODE
+@mode(host.scripted)
+
+struct Mesh {
+    var xs: list[int];
+}
+
+func nudge(edits m: Mesh): void {
+    m.xs[0] = m.xs[0] + 1;
+}
+
+func firstX(borrow m: Mesh): int {
+    return m.xs[0];
+}
+
+var mesh = Mesh(xs = [10, 20, 30]);
+
+nudge(edits: mesh);
+println(i"after edits call:      original x0 = {$ firstX(mesh) $}  (shared)");
+
+var bound = mesh;
+bound.xs[0] = 99;
+println(i"after binding + write: original x0 = {$ firstX(mesh) $}  (copy)");
+
+var stored: list[Mesh] = [];
+stored.push(mesh);
+stored[0].xs[0] = 77;
+println(i"after store + write:   original x0 = {$ firstX(mesh) $}  (copy)");
+
+nudge(edits: stored[0]);
+println(i"stored element x0 = {$ stored[0].xs[0] $}, original x0 = {$ firstX(mesh) $}");
+@@@END
+@@@ROW c5e699fc-d7e3-5f0d-8ec6-420657f5a941
+@@@LOUP_TOPIC returning response values from read-only request handlers
+@@@CHECK run
+@@@INSTRUCTION
+What does an idiomatic Loup request handler look like for a weather API endpoint `/forecast?city=...`? I've seen designs that pass a mutable response object around and designs that return the response; which fits Loup's borrowing rules better for a high-traffic service, and why?
+@@@EXPLANATION
+For a single handler, the idiomatic shape is `func handle(req: Request, data: dict[...]): Response`: inputs are `reads` borrows that cannot be changed, and the response is a new struct value returned to the caller (§3-2.4.9, §1-10.3). Nothing is shared between concurrent requests, which is what you want under heavy traffic. Passing an `edits` response is the better fit when several stages must contribute to one response, as in a middleware chain, since each stage then shows `edits:` at its call. The program implements the returning style and serves three requests.
+@@@CODE
+@mode(host.scripted)
+
+struct Request {
+    path: string;
+    query: dict[string, string];
+}
+
+struct Response {
+    status: int;
+    body: string;
+}
+
+func forecast(req: Request, table: dict[string, list[int]]): Response {
+    let city = req.query.get("city") ?? "";
+    if (city.length() == 0) {
+        return Response(status = 400, body = "city is required");
+    }
+    match table.get(city.toLowerCase()) {
+        Some(temps) => return Response(status = 200, body = i"{$ city $}: {$ temps $} C"),
+        None => return Response(status = 404, body = i"unknown city {$ city $}"),
+    }
+}
+
+let table: dict[string, list[int]] = {"lisbon": [21, 22, 19], "oslo": [3, 1, -2]};
+let reqs = [
+    Request(path = "/forecast", query = {"city": "Lisbon"}),
+    Request(path = "/forecast", query = {}),
+    Request(path = "/forecast", query = {"city": "Quito"}),
+];
+for (r in reqs) {
+    let resp = forecast(r, table);
+    println(i"{$ resp.status $} {$ resp.body $}");
+}
+@@@END
+@@@ROW c78cf876-f155-586d-adad-ed3f83c68af6
+@@@LOUP_TOPIC getters return copies of collection fields
+@@@CHECK run
+@@@INSTRUCTION
+Debugging a metrics library: `h.buckets().push(0)` refuses to compile and `var b = h.buckets(); b[2] = 5;` compiles but leaves the histogram unchanged. Users think the library is broken. Explain what Loup's borrowing and value rules are doing, and how the library should expose mutation memory-efficiently.
+@@@EXPLANATION
+A method's result is the caller's own value: a getter that returns a collection field hands back a copy, so `var b = h.buckets()` gets an independent list, and writing to it cannot reach the histogram (§1-10.3). Writing straight through the temporary, `h.buckets().push(0)`, would act on a copy and be lost, so the compiler rejects it with `E_WRITE_THROUGH_TEMPORARY`. The fix is to expose intent: a `modifier` method such as `observe` that changes the field in place, and a read-only accessor for single values so callers do not copy the whole list to read one bucket. The program shows the copy behaviour and the corrected API.
+@@@CODE
+@mode(host.scripted)
+
+class Histogram {
+    var counts: list[int] = [0, 0, 0, 0];
+    pub let bounds: list[int] = [10, 100, 1000];
+
+    ## Returns a copy of the buckets.
+    pub func buckets(): list[int] {
+        return this.counts;
+    }
+
+    ## Reads one bucket without copying the list.
+    pub func bucket(i: int): int {
+        return this.counts[i];
+    }
+
+    ## Mutation goes through a modifier.
+    pub modifier func observe(ms: int): void {
+        var i = 0;
+        while (i < this.bounds.length() and ms > this.bounds[i]) {
+            i = i + 1;
+        }
+        this.counts[i] = this.counts[i] + 1;
+    }
+}
+
+let h = Histogram();
+var b = h.buckets();
+b[2] = 5;
+println(i"after writing a copy: {$ h.buckets() $}");
+# h.buckets().push(0);   // E_WRITE_THROUGH_TEMPORARY: the write would be lost
+safe {
+    for (ms in [4, 40, 400, 4000, 70]) {
+        h.observe(ms);
+    }
+}
+println(i"after observe: {$ h.buckets() $}, bucket 1 = {$ h.bucket(1) $}");
+@@@END
+@@@ROW e25720ea-2116-53ea-bb7a-9637f6a49f8f
+@@@EXT lphc
+@@@LOUP_TOPIC synchronized classes for thread-shared objects
+@@@CHECK run
+@@@INSTRUCTION
+Our office print spooler accepts jobs from several client threads and a printer thread drains them. I'd rather not hand-roll locks around a list. How does a `synchronized class` fit Loup's borrowing rules, and does it let me add new operations later without revisiting locking?
+@@@EXPLANATION
+`safe` contexts are compile-time proofs for one thread; a `synchronized class` extends them across threads by taking the instance's lock in every `modifier` method (§3-2.4.13). Declared `implements Sendable`, it can be captured by thread closures, and its callers need no `safe { }`. Any method that reads a `var` field must itself be `modifier`, otherwise the compiler reports `E_MODIFIER_REQUIRED` (§3-2.4.13, guarded-field reads), so a new operation added later is automatically locked or rejected. The lock is not reentrant, so a modifier must not call another modifier on the same object. The program has three clients submit jobs and then drains the queue.
+@@@CODE
+@mode(host.native)
+
+synchronized class Spooler implements Sendable {
+    var queue: list[string] = [];
+    var printed: int = 0;
+
+    pub modifier func submit(job: string): void {
+        this.queue.push(job);
+    }
+
+    pub modifier func takeNext(): Option[string] {
+        if (this.queue.length() == 0) {
+            return None;
+        }
+        this.printed = this.printed + 1;
+        return Some(this.queue.remove(0));
+    }
+
+    pub modifier func pending(): int {
+        return this.queue.length();
+    }
+}
+
+func main(): void {
+    let spool = Spooler();
+    var clients: list[Thread] = [];
+    for (who in ["finance", "hr", "legal"]) {
+        clients.push(Thread.spawn(func(): void {
+            spool.submit(i"{$ who $}-report.pdf");
+            spool.submit(i"{$ who $}-memo.pdf");
+        }));
+    }
+    for (c in clients) {
+        c.join();
+    }
+    println(i"pending: {$ spool.pending() $}");
+    var done = 0;
+    while (spool.takeNext().is_some()) {
+        done = done + 1;
+    }
+    println(i"printed {$ done $}, pending {$ spool.pending() $}");
+}
+@@@END
+@@@ROW e4a7b960-9639-5fde-ad66-f3872dac54cd
+@@@EXT lphc
+@@@LOUP_TOPIC borrowing a large catalog while serializing responses
+@@@CHECK run
+@@@INSTRUCTION
+An e-commerce API serializes product listings straight from an in-memory catalog of class instances. In a `host.native` build, how do Loup's borrowing rules let serialization be zero-cost with respect to the catalog, and what stays allocated?
+@@@EXPLANATION
+The serializer takes each product, and the catalog, through `borrow` parameters: the native compiler passes the caller's references without retain or release and the serializer cannot modify them (§3-2.4.1). Iterating with `for (p in catalog.items)` borrows each element where it lies, so no product object is copied or counted. The only allocations are the output strings, which the response needs anyway. The program serializes the products under a price limit into a compact JSON-like line.
+@@@CODE
+@mode(host.native)
+
+class Product {
+    pub let sku: string;
+    pub let name: string;
+    pub let cents: int;
+    new(sku: string, name: string, cents: int) {
+        this.sku = sku;
+        this.name = name;
+        this.cents = cents;
+    }
+}
+
+class Catalog {
+    pub var items: list[Product] = [];
+}
+
+func encode(borrow p: Product): string {
+    let q = "\"";
+    return "{" + q + "sku" + q + ":" + q + p.sku + q + "," + q + "price" + q + ":" + i"{$ p.cents $}" + "}";
+}
+
+func listing(borrow c: Catalog, maxCents: int): string {
+    var parts: list[string] = [];
+    for (p in c.items) {
+        if (p.cents <= maxCents) {
+            parts.push(encode(borrow p));
+        }
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+func main(): void {
+    let catalog = Catalog();
+    safe {
+        catalog.items.push(Product("K-100", "kettle", 2999));
+        catalog.items.push(Product("T-200", "toaster", 4599));
+        catalog.items.push(Product("M-300", "mug", 899));
+    }
+    println(listing(borrow catalog, 3000));
+}
+@@@END
+@@@ROW efe2bde8-5836-506c-91f0-6ef620093306
+@@@LOUP_TOPIC takes-consumed handles in a file-descriptor table design
+@@@CHECK run
+@@@INSTRUCTION
+Design exercise for a toy OS: a per-process file-descriptor table where `open` returns a handle, `read` borrows it, and `close` consumes it. How do Loup's ownership rules help make this design robust against double close and use after close?
+@@@EXPLANATION
+Model the handle as a class and the close operation as a `takes` parameter (or a `takes func` method). After `close(takes: h)` the binding `h` is consumed, so a second `close` or a later `read` through it is the compile error `E_USE_AFTER_TAKE` (§3-2.4.9). Reading takes the handle with the default `reads` verb and therefore cannot change its state. The table itself is changed only by functions taking it `edits`. The design moves both classic descriptor bugs to compile time; the program opens two files, reads, closes, and prints the table, with the rejected double close shown as a comment.
+@@@CODE
+@mode(host.scripted)
+
+class Fd {
+    pub let num: int;
+    pub let path: string;
+    new(num: int, path: string) {
+        this.num = num;
+        this.path = path;
+    }
+}
+
+func openFile(edits table: dict[int, string], path: string): Fd {
+    var n = 3;
+    while (table.contains(n)) {
+        n = n + 1;
+    }
+    table[n] = path;
+    return Fd(n, path);
+}
+
+func readFrom(fd: Fd): string {
+    return i"read 512 bytes from fd {$ fd.num $} ({$ fd.path $})";
+}
+
+func closeFile(edits table: dict[int, string], takes fd: Fd): void {
+    table.remove(fd.num);
+}
+
+var table: dict[int, string] = {};
+let a = openFile(edits: table, "/etc/hosts");
+let b = openFile(edits: table, "/var/log/boot.log");
+println(readFrom(a));
+closeFile(edits: table, takes: a);
+# closeFile(edits: table, takes: a);   // E_USE_AFTER_TAKE: double close rejected
+let c = openFile(edits: table, "/tmp/scratch");
+println(i"fd reused: {$ c.num $}; open: {$ table.length() $}; b is fd {$ b.num $}");
+@@@END
+@@@ROW f443e3fa-62e4-5a9e-83fe-8a4bbf603574
+@@@LOUP_TOPIC sharing one large object by reference instead of copying values
+@@@CHECK run
+@@@INSTRUCTION
+In a map renderer, the same 256×256 elevation tile is used by the terrain layer, the contour layer and the hillshade layer. As a struct, storing it in each layer copies it three times. How do Loup's rules let me wrap it so the layers share one tile and still can't modify it?
+@@@EXPLANATION
+Structs and collections are values: storing one in a field copies it (§1-10.3). Class instances are references, so wrapping the elevation data in a class and storing that object in each layer shares a single copy (§1-8.1.1). Each layer declares the parameter that keeps it as `shares`, so callers see the retention at the call site (§3-2.4.9). Read-only access comes from the class itself: expose only methods that read, with no `modifier` methods and no `pub var` fields, so no layer can change the tile. The program builds three layers over one tile and shows they observe the same object.
+@@@CODE
+@mode(host.scripted)
+
+class Tile {
+    let heights: list[int];
+    pub let id: string;
+    new(id: string, heights: list[int]) {
+        this.id = id;
+        this.heights = heights;
+    }
+    pub func at(i: int): int {
+        return this.heights[i];
+    }
+    pub func size(): int {
+        return this.heights.length();
+    }
+}
+
+class Layer {
+    pub let kind: string;
+    var tile: Option[Tile] = None;
+    new(kind: string) {
+        this.kind = kind;
+    }
+    pub modifier func attach(shares t: Tile): void {
+        this.tile = Some(t);
+    }
+    pub func tileId(): string {
+        return match this.tile {
+            Some(t) => t.id,
+            None => "none",
+        };
+    }
+}
+
+var heights: list[int] = [];
+for (i in 0..65536) {
+    heights.push((i * 13) % 900);
+}
+let tile = Tile("z12/2048/1361", heights);
+let layers = [Layer("terrain"), Layer("contour"), Layer("hillshade")];
+safe {
+    for (l in layers) {
+        l.attach(shares: tile);
+    }
+}
+for (l in layers) {
+    println(i"{$ l.kind $} -> {$ l.tileId() $}");
+}
+println(i"one tile of {$ tile.size() $} samples, peak sample {$ tile.at(69) $}");
+@@@END
+@@@ROW fe655db1-21dc-57b8-a8a9-546b87af7d92
+@@@LOUP_TOPIC takes as a guard against double submission
+@@@CHECK run
+@@@INSTRUCTION
+For our payments service, I want "a payment intent can be submitted to the processor at most once" enforced by the language, not by a runtime flag. How do Loup's ownership rules support that safety goal, and what does the production-ready design look like?
+@@@EXPLANATION
+Declare the submit function's parameter `takes`: the call site writes `submit(takes: intent)` and from then on the binding is consumed, so submitting it again, or mutating it after submission, is the compile error `E_USE_AFTER_TAKE` (§3-2.4.9). The compiler also catches the loop variant, where a second iteration would reuse a consumed value. A runtime status field is still useful for persisted records, but the double submit in code cannot be written. The program submits two intents; the rejected resubmission is shown as a comment.
+@@@CODE
+@mode(host.scripted)
+
+class PaymentIntent {
+    pub let id: string;
+    pub let cents: int;
+    pub let currency: string;
+    new(id: string, cents: int, currency: string) {
+        this.id = id;
+        this.cents = cents;
+        this.currency = currency;
+    }
+}
+
+## Consumes the intent: it cannot be submitted twice.
+func submit(takes intent: PaymentIntent, edits ledger: list[string]): string {
+    ledger.push(i"{$ intent.id $}:{$ intent.cents $}{$ intent.currency $}");
+    return i"submitted {$ intent.id $}";
+}
+
+var ledger: list[string] = [];
+let rent = PaymentIntent("pi_001", 120000, "EUR");
+let power = PaymentIntent("pi_002", 8450, "EUR");
+println(submit(takes: rent, edits: ledger));
+println(submit(takes: power, edits: ledger));
+# submit(takes: rent, edits: ledger);   // E_USE_AFTER_TAKE: 'rent' was consumed
+println(i"ledger: {$ ledger $}");
+@@@END
+@@@ROW ff9472d4-5b0f-5a5d-b74f-ed5f3b680964
+@@@LOUP_TOPIC copying plain values out of objects before spawnBlocking
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a PR that renders PDF reports with `spawnBlocking`, I see the closure captures a `ReportJob` object. The author says it compiled on their branch. How do Loup's borrowing rules apply to closures handed to `spawnBlocking`, and how should the code be restructured to be robust?
+@@@EXPLANATION
+A closure passed to `spawnBlocking` runs on a worker pool, so every value it captures must be Sendable; an ordinary class instance is not, and the capture is rejected with `E_BLOCKING_CAPTURE` (§2-1.9.3). If it compiled on their branch, the closure must have captured something else, so check that `ReportJob` really is a class and that the capture is direct. The robust restructuring is to copy the plain fields the work needs (strings, numbers, lists) into local bindings and capture those; the job object stays on the calling task, where any updates to it happen afterwards in a `safe` block. The program renders two reports this way.
+@@@CODE
+@mode(host.scripted)
+
+class ReportJob {
+    pub let title: string;
+    pub let rows: list[int];
+    pub var status: string = "queued";
+    new(title: string, rows: list[int]) {
+        this.title = title;
+        this.rows = rows;
+    }
+}
+
+## Pure rendering of plain values; safe to run on the blocking pool.
+func render(title: string, rows: list[int]): string {
+    var total = 0;
+    for (r in rows) {
+        total = total + r;
+    }
+    return i"{$ title $}: {$ rows.length() $} rows, total {$ total $}";
+}
+
+let jobs = [ReportJob("Q3 revenue", [120, 340, 95]), ReportJob("Q3 refunds", [12, 4])];
+for (job in jobs) {
+    # Capturing `job` itself would be E_BLOCKING_CAPTURE: copy the Sendable fields out.
+    let title = job.title;
+    let rows = job.rows;
+    let pdf = await spawnBlocking(func() => render(title, rows));
+    safe {
+        job.status = "rendered";
+    }
+    println(i"{$ pdf $} [{$ job.status $}]");
+}
+@@@END
+@@@ROW 7346db6a-ea89-5047-ae6d-157762de7d09
+@@@LOUP_TOPIC removing defensive copies of reads parameters
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer left this comment on my leaderboard code: "`var scores = input;` at the top of `topThree` is a defensive copy you don't need". How do I handle that review comment correctly in Loup? The function sorts to find the top three, so I'm not sure the copy can go.
+@@@EXPLANATION
+The reviewer is half right. Parameters are read-only borrows, so you never need a copy to *protect* the caller (§3-2.4.9); but sorting mutates, so this function does need a list of its own. The zero-cost answer is to avoid sorting the whole list: scan the borrowed input once and keep the best three in a small local list, which reads the caller's data in place and allocates only three entries. If you keep the sort, keep the copy too, but then it is a deliberate working copy, not a defensive one. The program shows the single-pass version.
+@@@CODE
+@mode(host.scripted)
+
+struct Score {
+    player: string;
+    points: int;
+}
+
+## Single pass over the borrowed list; only a 3-entry local list is allocated.
+func topThree(input: list[Score]): list[Score] {
+    var best: list[Score] = [];
+    for (s in input) {
+        best.push(s);
+        var i = best.length() - 1;
+        while (i > 0 and best[i].points > best[i - 1].points) {
+            let tmp = best[i - 1];
+            best[i - 1] = best[i];
+            best[i] = tmp;
+            i = i - 1;
+        }
+        if (best.length() > 3) {
+            best.pop();
+        }
+    }
+    return best;
+}
+
+let board = [
+    Score(player = "kai", points = 820), Score(player = "zoe", points = 1440),
+    Score(player = "ren", points = 300), Score(player = "ama", points = 990),
+    Score(player = "lio", points = 1210),
+];
+for (s in topThree(board)) {
+    println(i"{$ s.player $}: {$ s.points $}");
+}
+println(i"input order unchanged, first is {$ board[0].player $}");
+@@@END
+@@@ROW 7a8db3a2-10b9-554c-87be-ebab90342cef
+@@@LOUP_TOPIC borrowing per-tenant configuration inside handlers
+@@@CHECK run
+@@@INSTRUCTION
+How do I implement tenant-aware request handling in a multi-tenant SaaS backend written in Loup, where each handler needs the tenant's settings (plan, limits, feature flags) but must never be able to change them?
+@@@EXPLANATION
+Load the tenant settings into a struct and pass it to handlers with the default `reads` verb: the handler borrows the caller's struct for the call, and any write, even to a `var` field, is `E_READS_MUTATION` (§3-2.4.9). Settings are changed only by an admin function that takes them `edits`, whose call sites are marked. Because structs are values, a handler that copies the settings into a local can only change its own copy. The program serves requests for two tenants and enforces their limits.
+@@@CODE
+@mode(host.scripted)
+
+struct TenantSettings {
+    name: string;
+    var plan: string;
+    var maxProjects: int;
+    var features: list[string];
+}
+
+## Handlers borrow the settings read-only.
+func createProject(t: TenantSettings, existing: int): string {
+    if (existing >= t.maxProjects) {
+        return i"{$ t.name $}: 403 project limit {$ t.maxProjects $} reached on {$ t.plan $}";
+    }
+    return i"{$ t.name $}: 201 project #{$ existing + 1 $}";
+}
+
+func exportCsv(t: TenantSettings): string {
+    if (not t.features.contains("csv-export")) {
+        return i"{$ t.name $}: 402 upgrade required";
+    }
+    return i"{$ t.name $}: 200 export started";
+}
+
+## Only the admin path can change settings.
+func upgrade(edits t: TenantSettings): void {
+    t.plan = "business";
+    t.maxProjects = 50;
+    t.features.push("csv-export");
+}
+
+var acme = TenantSettings(name = "acme", plan = "starter", maxProjects = 3, features = []);
+let globex = TenantSettings(name = "globex", plan = "business", maxProjects = 50, features = ["csv-export"]);
+println(createProject(acme, 3));
+println(exportCsv(acme));
+println(exportCsv(globex));
+upgrade(edits: acme);
+println(createProject(acme, 3));
+println(exportCsv(acme));
+@@@END
+@@@ROW 7d1c8aa3-4701-58a8-b697-240740aaa426
+@@@LOUP_TOPIC one borrowed pass instead of copied intermediate lists
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer marked our inventory reorder report as "allocates three intermediate lists and walks the data four times". How do I optimize it in Loup without making it fragile? Current approach: filter low-stock items into a list, map them to supplier names into another, dedupe into a third, then count.
+@@@EXPLANATION
+Each intermediate list in the original is a new collection value (§1-10.3). The robust optimization is one pass over the borrowed inventory: a `reads` parameter lets the function walk the caller's list in place without copying and without being able to change it (§3-2.4.9), and the function builds only the final per-supplier dict. Keep the logic in one small function with a clear contract so the optimization does not spread side effects around. The program produces the same reorder summary in a single pass.
+@@@CODE
+@mode(host.scripted)
+
+struct Item {
+    sku: string;
+    supplier: string;
+    onHand: int;
+    reorderAt: int;
+}
+
+## One pass over the borrowed inventory; only the result dict is allocated.
+func reorderSummary(inventory: list[Item]): dict[string, int] {
+    var bySupplier: dict[string, int] = {};
+    for (it in inventory) {
+        if (it.onHand <= it.reorderAt) {
+            bySupplier[it.supplier] = (bySupplier.get(it.supplier) ?? 0) + 1;
+        }
+    }
+    return bySupplier;
+}
+
+let inventory = [
+    Item(sku = "bolt-m4", supplier = "FastenCo", onHand = 40, reorderAt = 100),
+    Item(sku = "nut-m4", supplier = "FastenCo", onHand = 500, reorderAt = 100),
+    Item(sku = "washer", supplier = "FastenCo", onHand = 12, reorderAt = 50),
+    Item(sku = "drill-bit", supplier = "ToolHub", onHand = 2, reorderAt = 5),
+    Item(sku = "saw", supplier = "ToolHub", onHand = 9, reorderAt = 3),
+];
+let summary = reorderSummary(inventory);
+for (s in ["FastenCo", "ToolHub"]) {
+    println(i"{$ s $}: {$ summary.get(s) ?? 0 $} SKUs to reorder");
+}
+@@@END
+@@@ROW 92bd6083-7562-5138-bc60-68dc1d2db516
+@@@LOUP_TOPIC await group children with read-only inputs
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+How do you fetch exchange rates from three providers concurrently in an async Loup function and pick the median, without any child task being able to disturb the request parameters the others are using?
+@@@EXPLANATION
+Start the three fetches as children of an `await group`; each child receives the currency pair as a `reads` parameter, which it cannot modify, and returns its quote into a `var` declared before the group (§2-1.2, §3-2.4.9). The group finishes only when all children have, and an exception in one comes out of the group. Because the inputs are read-only and results come back as values, the children share nothing mutable, so adding a fourth provider scales without coordination. Rates are in hundredths of a cent to stay in integers.
+@@@CODE
+@mode(host.scripted)
+
+async func quote(provider: string, pair: string): Task[int] {
+    if (provider == "ecb") {
+        return 108420;
+    }
+    if (provider == "fixer") {
+        return 108465;
+    }
+    return 108390;
+}
+
+async func medianRate(pair: string): Task[int] {
+    var a = 0;
+    var b = 0;
+    var c = 0;
+    await group {
+        a = spawn quote("ecb", pair);
+        b = spawn quote("fixer", pair);
+        c = spawn quote("openx", pair);
+    }
+    var all = [a, b, c];
+    all.sort(func(x: int, y: int) => x - y);
+    println(i"quotes: {$ all $}");
+    return all[1];
+}
+
+let mid = await medianRate("EUR/USD");
+let rate = (mid as float) / 100000.0;
+println(i"EUR/USD median: {$ rate $}");
+@@@END
+@@@ROW b07b280c-c2b8-590c-b328-8025b9b1f504
+@@@LOUP_TOPIC validating ranges of a shared read-only list on threads
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate 60,000 bank transactions on four threads in Loup without giving each thread its own copy of a quarter of the data? Each transaction needs: positive amount, a 3-letter currency, and a non-empty account.
+@@@EXPLANATION
+Give each thread a range `[lo, hi)` instead of a slice; a slice such as `txs[lo:hi]` would create a new list (§1-5.3). The thread closure captures the list (a Sendable collection of structs) and the bounds, and the validator reads the list through a `reads` parameter, so it cannot change any transaction (§2-1.8.1, §3-2.4.9). Each thread returns only the indexes of invalid rows, which is small. The program injects a few bad rows and reports them.
+@@@CODE
+@mode(host.scripted)
+
+struct Tx {
+    account: string;
+    cents: int;
+    currency: string;
+}
+
+func invalidIn(txs: list[Tx], lo: int, hi: int): list[int] {
+    var bad: list[int] = [];
+    for (i in lo..hi) {
+        let t = txs[i];
+        if (t.cents <= 0 or t.currency.length() != 3 or t.account.length() == 0) {
+            bad.push(i);
+        }
+    }
+    return bad;
+}
+
+var txs: list[Tx] = [];
+for (i in 0..60000) {
+    txs.push(Tx(account = i"AC{$ i % 997 $}", cents = 100 + i % 5000, currency = "EUR"));
+}
+txs[17] = Tx(account = "", cents = 500, currency = "EUR");
+txs[31000] = Tx(account = "AC1", cents = -20, currency = "EUR");
+txs[59999] = Tx(account = "AC2", cents = 70, currency = "EURO");
+
+var handles: list[ThreadHandle[list[int]]] = [];
+let quarter = 15000;
+for (t in 0..4) {
+    let lo = t * quarter;
+    handles.push(Thread.spawnWith(func() => invalidIn(txs, lo, lo + quarter)));
+}
+var bad: list[int] = [];
+for (h in handles) {
+    for (i in h.join()) {
+        bad.push(i);
+    }
+}
+println(i"invalid rows: {$ bad $}");
+@@@END
+@@@ROW b723fd6e-4584-5326-8c46-bc5bfc8a9d52
+@@@LOUP_TOPIC replacing hidden global mutation with an edits parameter
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor this the idiomatic way? Our arcade game's high-score code mutates a module-level list from inside `recordScore`, so nobody can tell from the call where the table changes:
+
+```
+var highScores: list[int] = [];
+func recordScore(points: int): void { highScores.push(points); ... }
+```
+@@@EXPLANATION
+Make the table a parameter and declare it `edits`: `recordScore(edits table, points)` borrows the caller's list mutably, and every call site must write `edits: table`, so the mutation is visible where it happens (§3-2.4.9). The function no longer depends on module state, which also makes it testable with any list. Read-only queries such as `rankOf` take the table without a verb and cannot change it. The program records a series of scores into a top-5 table and asks for a rank.
+@@@CODE
+@mode(host.scripted)
+
+## Inserts `points` keeping the table sorted descending and at most `size` long.
+func recordScore(edits table: list[int], points: int, size: int): bool {
+    table.push(points);
+    var i = table.length() - 1;
+    while (i > 0 and table[i] > table[i - 1]) {
+        let tmp = table[i - 1];
+        table[i - 1] = table[i];
+        table[i] = tmp;
+        i = i - 1;
+    }
+    if (table.length() > size) {
+        let dropped = table.pop();
+        return dropped != points;
+    }
+    return true;
+}
+
+func rankOf(table: list[int], points: int): int {
+    var rank = 1;
+    for (p in table) {
+        if (p > points) {
+            rank = rank + 1;
+        }
+    }
+    return rank;
+}
+
+var highScores: list[int] = [];
+for (s in [4200, 1500, 9900, 300, 7100, 6600, 200]) {
+    let entered = recordScore(edits: highScores, s, 5);
+    println(i"{$ s $}: {$ if (entered) { "on the board" } else { "too low" } $}");
+}
+println(i"board: {$ highScores $}; 5000 would rank {$ rankOf(highScores, 5000) $}");
+@@@END
+@@@ROW cebc296e-093b-5ed5-888e-f70fb7b5d626
+@@@LOUP_TOPIC resolving E_EXCL_BORROW_ALIAS
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug `E_EXCL_BORROW_ALIAS` in Loup? My framebuffer `blit(excl borrow dst: Frame, borrow src: Frame)` works for two different frames but fails to compile when I blit a frame onto itself to scroll it.
+@@@EXPLANATION
+An `excl borrow` parameter guarantees no other borrow of the same value is active during the call, so passing one binding as both `dst` and `src` is rejected with `E_EXCL_BORROW_ALIAS` (§3-2.4.1.1). That is the compiler catching overlapping source and destination, the classic memmove bug. The fix is to make the overlap explicit: take an independent copy of the source first (`let src = frame;` copies, structs are values) or write a dedicated `scroll` with a single `edits` parameter that handles the overlap itself. The mutating path here uses `edits`, so every call that changes the value is marked `edits:` at the call site. The program scrolls a tiny frame both ways.
+@@@CODE
+@mode(host.scripted)
+
+struct Frame {
+    var rows: list[string];
+}
+
+## Exclusive read of dst while reading src: they must be different values.
+func diffRows(excl borrow dst: Frame, borrow src: Frame): int {
+    var n = 0;
+    for (i in 0..dst.rows.length()) {
+        if (dst.rows[i] != src.rows[i]) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+## Overlap handled inside one mutable borrow.
+func scrollUp(edits f: Frame, fill: string): void {
+    for (i in 0..f.rows.length() - 1) {
+        f.rows[i] = f.rows[i + 1];
+    }
+    f.rows[f.rows.length() - 1] = fill;
+}
+
+var screen = Frame(rows = ["line 1", "line 2", "line 3"]);
+# diffRows(screen, screen);   // E_EXCL_BORROW_ALIAS: 'screen' is already exclusively borrowed
+let before = screen;
+scrollUp(edits: screen, "line 4");
+println(screen.rows);
+println(i"rows changed: {$ diffRows(screen, before) $}");
+@@@END
+@@@ROW f0dc36e1-2680-5442-825a-55c276b6c7f4
+@@@EXT lphc
+@@@LOUP_TOPIC Mutex-guarded totals for threaded reconciliation
+@@@CHECK run
+@@@INSTRUCTION
+How do you parallelize nightly payment reconciliation safely in a `host.native` Loup service? Four threads each match a partition of settlements against bank lines and must add mismatched amounts to one running total.
+@@@EXPLANATION
+The partitions are lists of integers, Sendable, so each thread can capture its own; the matcher reads them through `reads` parameters and cannot change them (§2-1.8.1, §3-2.4.9). The one shared value, the running mismatch total, lives in a `Mutex[int]`; `withLock` takes the lock, hands the closure a guard, and releases it when the closure returns or throws. An ordinary `var` counter captured by the threads would be rejected at compile time. Each thread computes its partial sum locally and takes the lock once. The program reconciles four partitions.
+@@@CODE
+@mode(host.native)
+
+## reads: sum of |settled - bank| over one partition.
+func mismatch(settled: list[int], bank: list[int]): int {
+    var diff = 0;
+    for (i in 0..settled.length()) {
+        let d = settled[i] - bank[i];
+        if (d < 0) {
+            diff = diff - d;
+        } else {
+            diff = diff + d;
+        }
+    }
+    return diff;
+}
+
+func main(): void {
+    let total = Mutex.new(0);
+    let settled = [[100, 250], [75, 75, 10], [999], [5, 5, 5, 5]];
+    let bank = [[100, 245], [75, 70, 10], [999], [5, 4, 5, 6]];
+    var workers: list[Thread] = [];
+    for (p in 0..4) {
+        let s = settled[p];
+        let b = bank[p];
+        workers.push(Thread.spawn(func(): void {
+            let part = mismatch(s, b);
+            total.withLock(func(g: MutexGuard[int]): void {
+                g.set(g.get() + part);
+            });
+        }));
+    }
+    for (w in workers) {
+        w.join();
+    }
+    println(i"unreconciled cents: {$ total.withLock(func(g: MutexGuard[int]) => g.get()) $}");
+}
+@@@END
+@@@ROW 6f067bea-8029-5df8-a8bd-bbad149dc510
+@@@LOUP_TOPIC common verb mistakes in a library's orchestration API
+@@@CHECK run
+@@@INSTRUCTION
+We're building a workflow-engine library where users register steps and the engine runs them over a shared context. What are the common pitfalls with Loup's borrowing rules in this kind of API, and how do we avoid them so the library stays maintainable?
+@@@EXPLANATION
+Four pitfalls recur. (1) Mutating a plain parameter: a step signature like `fn(Context): void` makes the context read-only, so steps that set values fail with `E_READS_MUTATION`; declare the function type with the verb, `fn(edits Context): void`. (2) Forgetting the call-site acknowledgement, `E_VERB_REQUIRED`; the engine must call `step(edits: ctx)`. (3) The silent one: a step that copies the context (`var c = ctx;`) and changes the copy, which compiles but loses its writes, because structs are values (§1-10.3). (4) Keeping a step without saying so; registration should declare what it retains. The program shows the lost-write pitfall happening and the corrected step beside it.
+@@@CODE
+@mode(host.scripted)
+
+struct Context {
+    var values: dict[string, string];
+    var log: list[string];
+}
+
+## Pitfall 3: compiles, but changes a private copy.
+func badStep(edits ctx: Context): void {
+    var c = ctx;
+    c.values["user"] = "lost";
+}
+
+func loadUser(edits ctx: Context): void {
+    ctx.values["user"] = "ines";
+    ctx.log.push("loadUser");
+}
+
+func greet(edits ctx: Context): void {
+    let user = ctx.values.get("user") ?? "?";
+    ctx.log.push(i"greet {$ user $}");
+}
+
+## The engine: steps are typed with their verb and called with `edits:`.
+func runAll(steps: list[fn(edits Context): void], edits ctx: Context): void {
+    for (s in steps) {
+        s(edits: ctx);
+    }
+}
+
+var ctx = Context(values = {}, log = []);
+runAll([badStep], edits: ctx);
+println(i"after badStep: user = {$ ctx.values.get("user") ?? "unset" $}");
+runAll([loadUser, greet], edits: ctx);
+println(i"after fixed steps: {$ ctx.log $}");
+@@@END
+@@@ROW af7d6b35-f2d4-5861-9ddc-2bd755ff08d4
+@@@LOUP_TOPIC async pitfalls: frame-bound borrows and check-then-act across await
+@@@CHECK run
+@@@INSTRUCTION
+What goes wrong most often when people manage shared state from async tasks in Loup? I'm building a concert seat-hold cache: tasks check whether a seat is free, await a payment pre-auth, then hold the seat.
+@@@EXPLANATION
+Two pitfalls dominate. The first is signature-level: `excl borrow` and lifetime-labelled borrows are rejected in `async func` parameters (`E_EXCL_BORROW_ASYNC`, `E_BORROW_ASYNC`, §3-2.4.2) because a task can outlive its caller; pass values with `reads`, `edits` on a class, or `takes`. The second is logical: checking "is the seat free?", awaiting the pre-auth, and then holding the seat assumes nothing changed during the `await`, which is the check-then-act race. Loup's `atomic { }` block forbids suspension points inside it (`E_ATOMIC_AWAIT`), so the fix is to await outside, then re-check and act inside one atomic block. The program holds seats correctly, including a second task losing the race cleanly.
+@@@CODE
+@mode(host.scripted)
+
+var holds: dict[string, string] = {};
+
+async func preAuth(customer: string): Task[bool] {
+    return customer != "mallory";
+}
+
+async func holdSeat(seat: string, customer: string): Task[string] {
+    if (holds.contains(seat)) {
+        return i"{$ customer $}: {$ seat $} already held";
+    }
+    let ok = await preAuth(customer);
+    if (not ok) {
+        return i"{$ customer $}: card declined";
+    }
+    atomic {
+        # Re-check after the await: another task may have taken the seat meanwhile.
+        if (holds.contains(seat)) {
+            return i"{$ customer $}: lost {$ seat $} while paying";
+        }
+        holds[seat] = customer;
+    }
+    return i"{$ customer $}: holding {$ seat $}";
+}
+
+println(await holdSeat("A12", "nadia"));
+println(await holdSeat("A12", "omar"));
+println(await holdSeat("B03", "mallory"));
+println(await holdSeat("B03", "omar"));
+println(i"holds: {$ holds.length() $}");
+@@@END
+@@@ROW d4f64b80-f924-5487-892b-b1065f7e97a4
+@@@LOUP_TOPIC review pitfalls: stale indices and aliased objects
+@@@CHECK run
+@@@INSTRUCTION
+I'm preparing a code-review checklist for our team's to-do app. Which borrowing-related mistakes in Loup compile fine because they are design errors rather than rule violations, so reviewers have to look for them? Show each one happening and the safe design.
+@@@EXPLANATION
+Two deserve a checklist line. First, holding a list index across a removal: the index is a plain number, so after `remove(0)` it is still in range but names a different element, and the code silently works on the wrong task; hold the object itself (a class reference stays valid under ARC) or look the item up by a stable id. Second, aliasing: two bindings to one class instance see each other's changes, so "editing a copy" of a class object edits the original; class instances are references and need an explicit copy method (§1-8.1.1). The compiler does catch `E_READS_MUTATION`, `E_VERB_REQUIRED` and `E_USE_AFTER_TAKE`, so those need no checklist line. The program demonstrates both pitfalls and their fixes.
+@@@CODE
+@mode(host.scripted)
+
+class Todo {
+    pub var title: string;
+    pub var done: bool = false;
+    new(title: string) {
+        this.title = title;
+    }
+    pub func duplicate(): Todo {
+        return Todo(this.title);
+    }
+}
+
+# Pitfall 1: an index held across a removal names a different item afterwards.
+var tasks = [Todo("write spec"), Todo("review"), Todo("deploy")];
+let reviewIndex = 1;
+tasks.remove(0);
+println(i"pitfall 1: index {$ reviewIndex $} now names '{$ tasks[reviewIndex].title $}'");
+
+# Fix: hold the object, not its position.
+var fixedTasks = [Todo("write spec"), Todo("review"), Todo("deploy")];
+let review = fixedTasks[1];
+fixedTasks.remove(0);
+safe {
+    review.done = true;
+}
+println(i"fix 1: held '{$ review.title $}', done={$ fixedTasks[0].done $}");
+
+# Pitfall 2: a second binding to an object is not a copy.
+let original = Todo("ship 1.0");
+let alias = original;
+safe {
+    alias.title = "ship 1.1";
+}
+println(i"pitfall 2: original title is now {$ original.title $}");
+
+# Fix: copy explicitly.
+let copy = original.duplicate();
+safe {
+    copy.title = "ship 2.0";
+}
+println(i"fix 2: original {$ original.title $}, copy {$ copy.title $}");
+@@@END
+@@@ROW 113b0e5e-84c3-5d9a-9f4d-dace46bc31cf
+@@@LOUP_TOPIC ownership transfer into async tasks as a memory-safety tool
+@@@CHECK run
+@@@INSTRUCTION
+Describe how ownership and borrowing relate to memory safety when a video transcoder hands segments to async encode tasks. My first version declared `async func encode[lifetime ~a](borrow[~a] seg: list[int])` and was rejected; I'd like the refactored version and the reasoning.
+@@@EXPLANATION
+Borrowing is safe only while the lender is guaranteed to outlive the borrower. A task created by an `async func` can resume after its caller's frame has ended, so a lifetime-labelled borrow into that frame could dangle; Loup rejects it with `E_BORROW_ASYNC` (§3-2.4.2 rule 5). Ownership resolves it: declaring the segment `takes` moves it into the task, so the task owns its data for as long as it runs, and the caller is prevented from touching it afterwards (`E_USE_AFTER_TAKE`). This costs nothing extra, since the move replaces the borrow rather than adding a copy. The program encodes three segments, each moved into its task.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected: async func encode[lifetime ~a](borrow[~a] seg: list[int]): Task[int]
+#   E_BORROW_ASYNC: an async function may resume after its caller's frame has exited.
+
+## The task owns the segment it encodes.
+async func encode(takes seg: list[int], index: int): Task[int] {
+    var bits = 0;
+    for (sample in seg) {
+        if (sample > 128) {
+            bits = bits + 12;
+        } else {
+            bits = bits + 6;
+        }
+    }
+    println(i"segment {$ index $}: {$ seg.length() $} frames -> {$ bits $} bits");
+    return bits;
+}
+
+var total = 0;
+for (i in 0..3) {
+    var segment: list[int] = [];
+    for (f in 0..8) {
+        segment.push((f * 41 + i * 97) % 256);
+    }
+    total = total + await encode(takes: segment, i);
+}
+println(i"stream size: {$ total $} bits");
+@@@END

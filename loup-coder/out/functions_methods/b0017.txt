@@ -1,0 +1,1185 @@
+@@@ROW 5dd25448-93f4-59dc-b61e-d08b11aed933
+@@@LOUP_TOPIC async lambda pitfalls in serialization loops
+@@@CHECK run
+@@@INSTRUCTION
+What performance pitfalls come up when using async lambdas to serialize records in an async task: building a fresh async lambda per record, capturing the whole batch in each one, and assuming nothing runs until you await? Show the fixed version.
+@@@EXPLANATION
+Building an async lambda per record allocates a closure environment per record for no benefit; define the serializer once and call it per record (§1-7.3). Capturing the whole batch in every lambda keeps the batch alive as long as any lambda exists; pass the record as an argument instead. And calling an async lambda starts its task, so "build a list of calls, await later" starts the work at build time (§2-1.1). The fixed version below defines one serializer and awaits it per record, counting closures built.
+@@@CODE
+@mode(host.scripted)
+
+var closuresBuilt = 0;
+
+func makeSerializer(): fn((int, string)): Task[string] {
+    closuresBuilt = closuresBuilt + 1;
+    return async func(rec: (int, string)): string => i"{$ rec.0 $}|{$ rec.1 $}";
+}
+
+let batch = [(1, "alpha"), (2, "beta"), (3, "gamma")];
+
+# Pitfall: for (r in batch) { let s = async func(): string => ...batch...; out.push(await s()); }
+async func serializeAll(records: list[(int, string)]): Task[list[string]] {
+    let serialize = makeSerializer();
+    var out: list[string] = [];
+    for (r in records) {
+        out.push(await serialize(r));
+    }
+    return out;
+}
+
+println(await serializeAll(batch));
+println(i"serializer closures built: {$ closuresBuilt $}");
+@@@END
+
+@@@ROW 5fe66c44-e603-58bb-817a-2223f2e56f0f
+@@@LOUP_TOPIC hidden costs inside reduce and comparator closures
+@@@CHECK run
+@@@INSTRUCTION
+During a code review I'm debugging a slow report: it uses `reduce` with a closure that does `acc + [x]` to build a list, and a sort comparator that parses dates on every call. What are these pitfalls and what does the fast version look like?
+@@@EXPLANATION
+`acc + [x]` inside a `reduce` closure builds a new list each step, copying everything accumulated so far, so building n items costs about n²/2 copies; use a loop with `push`, or `map`/`filter`, which build the result once. A comparator runs O(n log n) times, so parsing inside it repeats work; precompute keys once and compare those. Counting the work makes both problems visible. The program runs the slow and fast forms and prints the operation counts.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+var copies = 0;
+var parses = 0;
+
+func parseDay(d: string): int {
+    parses = parses + 1;
+    return parseInt(d.replace("-", "")).unwrap_or(0);
+}
+
+let values = [5, 3, 8, 1, 9, 2];
+let slow = values.reduce([], func(acc: list[int], x: int): list[int] {
+    global copies;
+    copies = copies + acc.length() + 1;
+    return acc + [x * 10];
+});
+let slowCopies = copies;
+let fast = values.map(func(x: int) => x * 10);
+let sameLength = slow.length() == fast.length();
+let mapCopies = fast.length();
+println(i"same length: {$ sameLength $}; element copies with acc + [x]: {$ slowCopies $}, with map: {$ mapCopies $}");
+
+let dates = ["2026-03-01", "2025-12-24", "2026-01-15", "2025-07-04"];
+var a = dates.clone();
+a.sort(func(x: string, y: string) => parseDay(x) - parseDay(y));
+let slowParses = parses;
+parses = 0;
+var keyed = dates.map(func(d: string) => (parseDay(d), d));
+keyed.sort(func(x: (int, string), y: (int, string)) => x.0 - y.0);
+println(i"sorted: {$ keyed.map(func(k: (int, string)) => k.1) $}; parses {$ slowParses $} vs {$ parses $}");
+@@@END
+
+@@@ROW 834d3363-b577-56c2-8753-f30d4cc65954
+@@@LOUP_TOPIC thread closure pitfalls in a gateway's host service
+@@@HOST_SIDE the frame serializer runs in the gateway's host-side forwarding service
+@@@CHECK run
+@@@INSTRUCTION
+What are the thread-safety pitfalls with closures in our sensor gateway's host-side forwarding service, which serializes frames on worker threads: capturing a driver object, calling a helper closure that writes module state, and assuming results arrive in completion order? Show the safe version.
+@@@EXPLANATION
+Capturing a class instance in a thread closure is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1), so copy out the data. More dangerous is what the capture check cannot see: a thread closure that calls another closure which writes a module-level `var` or dictionary captures nothing objectionable and compiles, yet every thread writes the same state, and module-level mutable state is not thread-safe without synchronization (§2-1.9.5); have threads return values instead. Finally, joining handles in creation order gives deterministic output regardless of completion order (§2-1.8.3). The program shows the safe pattern; the pitfalls are comments.
+@@@CODE
+@mode(host.scripted)
+
+class Driver {
+    pub var frames: list[list[int]] = [[1, 2], [3, 4, 5], [6]];
+}
+
+func encode(frame: list[int]): string {
+    return frame.map(func(b: int) => str(b)).join(".");
+}
+
+let driver = Driver();
+# Pitfall 1: Thread.spawnWith(func() => encode(driver.frames[0]))  -> E_NON_SENDABLE_CAPTURE
+# Pitfall 2: var stats: dict[string, int] = {}; let note = func(k: string): void { stats[k] = 1; };
+#            Thread.spawnWith(func(): string { note("x"); ... })  -- compiles, but all threads write `stats`
+let frames = driver.frames;
+var hs: list[ThreadHandle[string]] = [];
+for (f in frames) {
+    hs.push(Thread.spawnWith(func() => encode(f)));
+}
+# Pitfall 3 avoided: join in creation order, not completion order.
+println(hs.map(func(h: ThreadHandle[string]) => h.join()));
+@@@END
+
+@@@ROW a3692ab2-6bba-5054-89e0-f48ff3f5f7e9
+@@@LOUP_TOPIC design pitfalls with async closures
+@@@CHECK run
+@@@INSTRUCTION
+Our async notification design uses async lambdas heavily. What pitfalls should the design avoid: forgetting to `await` an async lambda's call, closures reading an outer `var` that changes across `await`s, and awaiting a failing task outside the `try` meant to handle it?
+@@@EXPLANATION
+Calling an async lambda returns a `Task[T]`, not a `T`: without `await` you hold the task, which the type checker rejects where a `string` is expected (§2-1.1). A closure reads a captured `var`'s current value whenever it runs (§1-7.3), so a value read after an `await` may differ from the one before; snapshot what you need into a `let` first. Errors: a task's failure is rethrown where it is awaited (§2-1.1), so the `await` belongs inside the `try` that handles it; a task that is never awaited loses its error. The program shows the correct versions.
+@@@CODE
+@mode(host.scripted)
+
+var greeting = "Hello {name}";
+
+let render = async func(name: string): Task[string] => greeting.replace("{name}", name);
+# Pitfall 1: let line: string = render("Ana");  -> a Task[string], not a string; await it
+
+async func changeTemplateLater(): Task[void] {
+    greeting = "Hi {name}!";
+}
+
+async func notify(name: string): Task[string] {
+    # Pitfall 2: reading `greeting` after an await sees the new value; snapshot first.
+    let snapshot = greeting;
+    await changeTemplateLater();
+    return snapshot.replace("{name}", name) + " / live: " + await render(name);
+}
+
+let failing = async func(name: string): string {
+    throw RuntimeError(i"no address for {$ name $}");
+};
+
+println(await notify("Ana"));
+# Pitfall 3: try { ... } then `await failing("Bo")` after it  -> the rethrown failure escapes the handler
+try {
+    await failing("Bo");
+} catch (RuntimeError as e) {
+    println(i"caught: {$ e.message $}");
+}
+@@@END
+
+@@@ROW ea39ece4-2415-5985-9a8a-3801b2d0e209
+@@@LOUP_TOPIC shared validator closures that mutate state
+@@@CHECK run
+@@@INSTRUCTION
+On our multi-threaded web server, a validator closure also "remembers" rejected IPs in a module-level dictionary, and it's called from several worker threads. What thread-safety pitfall is that, why doesn't the compiler stop it, and how should validation be structured instead?
+@@@EXPLANATION
+The workers' thread closures capture only the validator closure, which captures nothing `Sendable`-violating, so `E_NON_SENDABLE_CAPTURE` does not fire; the validator writes a module-level dictionary through its own scope, which the capture check cannot see (§2-1.8.1) and which is not thread-safe without synchronization (§2-1.9.5). Once threads run in parallel, several of them would update that dictionary at once. The fix is to keep validators pure: return a verdict and let each worker report rejections in its result; the main thread merges them. The program uses pure validation and merges rejected IPs after `join()`.
+@@@CODE
+@mode(host.scripted)
+
+# Pitfall: var rejected: dict[string, bool] = {};
+#          let validate = func(ip: string): bool { if (...) { rejected[ip] = true; } ... };
+#          -- shared write from threads
+let validate = func(ip: string): bool => not ip.startsWith("10.66.");
+
+func checkBatch(ips: list[string]): list[string] {
+    return ips.filter(func(ip: string) => not validate(ip));
+}
+
+let batches = [["192.0.2.1", "10.66.0.4"], ["10.66.9.9", "198.51.100.7", "203.0.113.5"]];
+var hs: list[ThreadHandle[list[string]]] = [];
+for (b in batches) {
+    hs.push(Thread.spawnWith(func() => checkBatch(b)));
+}
+var rejected: list[string] = [];
+for (h in hs) {
+    rejected = rejected + h.join();
+}
+println(i"rejected: {$ rejected $}");
+@@@END
+
+@@@ROW f54eb4cc-c39e-577b-a7c9-cf2b0c5e353d
+@@@LOUP_TOPIC design pitfalls: per-request closures and unbounded memo caches
+@@@CHECK run
+@@@INSTRUCTION
+In the design of our web server's request pipeline, closures are rebuilt for every request and a memoizing closure caches every distinct query forever. What are the performance pitfalls here, and what's the better design?
+@@@EXPLANATION
+Rebuilding the same closures per request allocates environments on every request; build them once at start-up and reuse them, passing request data as arguments (§1-7.3). A memoizing closure whose captured cache grows with every distinct key is a memory leak under real traffic; bound it (here with a size cap that evicts the oldest key). Both fixes keep the closures but move their cost out of the per-request path. The program serves a burst of requests with prebuilt handlers and a bounded memo.
+@@@CODE
+@mode(host.scripted)
+
+var built = 0;
+var computed = 0;
+
+func memoBounded(f: fn(string): int, cap: int): fn(string): int {
+    var cache: dict[string, int] = {};
+    var order: list[string] = [];
+    return func(k: string): int {
+        match cache.get(k) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        if (order.length() >= cap) {
+            cache.remove(order.remove(0));
+        }
+        let v = f(k);
+        cache[k] = v;
+        order.push(k);
+        return v;
+    };
+}
+
+func buildHandlers(): dict[string, fn(string): int] {
+    built = built + 1;
+    return {"/search": memoBounded(func(q: string): int {
+        global computed;
+        computed = computed + 1;
+        return q.length() * 7;
+    }, 3)};
+}
+
+let handlers = buildHandlers();
+for (q in ["cat", "zebra", "cat", "ox", "yak", "owl", "cat"]) {
+    let h = handlers["/search"];
+    print(i"{$ h(q) $} ");
+}
+println("");
+println(i"handler tables built: {$ built $}, scores computed: {$ computed $} for 7 requests (cache of 3)");
+@@@END
+
+@@@ROW 0a7448c9-b414-5558-b517-453b78045e78
+@@@LOUP_TOPIC captured locals kept alive beyond their scope
+@@@CHECK run
+@@@INSTRUCTION
+In a systems program, a function builds a closure over a local buffer and returns it. Describe the relationship between closures and memory safety here: why can't the closure end up reading a dead stack variable, as it could with a pointer to a local in C?
+@@@EXPLANATION
+A closure may outlive the scope that created it; the bindings it captures are kept alive by the closure, and in compiled modes captured `var`s are placed on the heap for exactly this reason (§1-7.3 "Closure lifetime"). So the returned closure keeps its own reference to the buffer, and there is no dangling access when the creating function's frame is gone. The design consequence is the opposite risk: memory that stays alive longer than expected, so capture only what you need. The program returns a closure over a local buffer and uses it after the function has returned.
+@@@CODE
+@mode(host.scripted)
+
+func makeReader(): fn(int): int {
+    let buffer = [i * i for i in 0..8];
+    var position = 0;
+    return func(n: int): int {
+        nonlocal position;
+        var sum = 0;
+        for (k in 0..n) {
+            sum = sum + buffer[position];
+            position = position + 1;
+        }
+        return sum;
+    };
+}
+
+let read = makeReader();
+println(read(2));
+println(read(3));
+println(read(3));
+@@@END
+
+@@@ROW 43ac53c9-43ef-5989-a8b4-82e050d24d00
+@@@LOUP_TOPIC async closures and captured state after the creator returns
+@@@CHECK run
+@@@INSTRUCTION
+Describe how memory safety holds for async closures in an imperative design: a function creates an async callback capturing a local counter and returns; later, the callback is awaited several times. Where does the counter live, and is it safe?
+@@@EXPLANATION
+An async lambda is a closure like any other, so its captured `var` lives in the closure's environment, not in the creating function's frame (§1-7.3). Each call of the callback starts a task that reads and updates that same environment, so the counter persists across calls and remains valid after the creator returned. Because tasks only switch at `await`, an update with no `await` in between cannot be interleaved by another task (§2-1.1). The program creates a rate-tracking async callback and awaits it four times.
+@@@CODE
+@mode(host.scripted)
+
+func makeTracker(limit: int): fn(string): Task[string] {
+    var sent = 0;
+    return async func(msg: string): string {
+        nonlocal sent;
+        if (sent >= limit) {
+            return i"dropped '{$ msg $}' (limit {$ limit $})";
+        }
+        sent = sent + 1;
+        return i"sent #{$ sent $}: {$ msg $}";
+    };
+}
+
+let track = makeTracker(3);
+for (m in ["boot", "ready", "tick", "tick"]) {
+    println(await track(m));
+}
+@@@END
+
+@@@ROW 473ec7cc-f154-50a9-aa77-7f495444f321
+@@@LOUP_TOPIC reference cycles between objects and the closures they store
+@@@CHECK run
+@@@INSTRUCTION
+Describe a memory-safety design issue in production code where an object stores a callback closure that captures the object itself. What does reference counting do with such a cycle, and how do we break it?
+@@@EXPLANATION
+Objects are reference-counted (§1-8.1.1): if a `Timer` holds a closure in a field and that closure captures the timer, each keeps the other alive, so neither is freed, which is a leak rather than a crash. The specification also gives ARC modes capture lists such as `func() [weak timer] { ... }` for such cycles (§1-7.3); this program instead breaks the cycle explicitly. It clears the stored callback when the object is shut down. The program builds the cycle, uses it, and breaks it on `stop()`.
+@@@CODE
+@mode(host.scripted)
+
+class Timer {
+    pub let name: string;
+    pub var onTick: Option[fn(): string] = None;
+    pub var ticks: int = 0;
+
+    new(name: string) {
+        this.name = name;
+    }
+
+    pub modifier func tick(): string {
+        this.ticks = this.ticks + 1;
+        return match this.onTick {
+            Some(cb) => cb(),
+            None => "no callback",
+        };
+    }
+
+    pub modifier func stop(): void {
+        this.onTick = None;
+    }
+}
+
+let heartbeat = Timer("heartbeat");
+safe {
+    # The closure captures `heartbeat`, and heartbeat stores the closure: a cycle.
+    heartbeat.onTick = Some(func(): string => i"{$ heartbeat.name $} tick {$ heartbeat.ticks $}");
+    println(heartbeat.tick());
+    println(heartbeat.tick());
+    heartbeat.stop();
+    println(heartbeat.tick());
+}
+@@@END
+
+@@@ROW 557a5981-8023-5947-be30-9c9e80254db3
+@@@LOUP_TOPIC value-only closures crossing threads and serializing results
+@@@CHECK run
+@@@INSTRUCTION
+Describe how closures, threads and memory safety relate when a plugin system serializes report sections on worker threads: plugins provide closures, and the system must guarantee no plugin can share mutable state across workers.
+@@@EXPLANATION
+Every closure handed to `Thread.spawnWith` must capture only `Sendable` values (§2-1.8.1), so a plugin's closure is accepted only if all of its captures are values, which get copied per thread; a plugin closure capturing a class instance is rejected at compile time. Each worker returns its serialized section as a string through `join()`, so the main thread assembles the report from values it owns. Adding plugins never introduces shared mutable memory. The program registers three section plugins and serializes them in parallel.
+@@@CODE
+@mode(host.scripted)
+
+let totals: dict[string, int] = {"north": 120, "south": 95};
+let region = "EMEA";
+
+let plugins: list[(string, fn(): string)] = [
+    ("header", func(): string => i"# Sales report ({$ region $})"),
+    ("totals", func(): string {
+        var lines: list[string] = [];
+        for (k in totals.keys()) {
+            lines.push(i"{$ k $}: {$ totals[k] $}");
+        }
+        return lines.join("\n");
+    }),
+    ("footer", func(): string => i"{$ totals.length() $} regions"),
+];
+
+var hs: list[ThreadHandle[string]] = [];
+for ((_, plugin) in plugins) {
+    hs.push(Thread.spawnWith(func() => plugin()));
+}
+println(hs.map(func(h: ThreadHandle[string]) => h.join()).join("\n"));
+@@@END
+
+@@@ROW 573e30c5-c1e5-577d-94d7-2767846b696f
+@@@LOUP_TOPIC noescape callbacks and borrow parameters together
+@@@CHECK run
+@@@INSTRUCTION
+For a library that exposes `withRows(borrow table, visit)`, describe how `borrow` parameters and `noescape fn` callbacks relate to memory safety: what does each promise, and what would the compiler reject?
+@@@EXPLANATION
+A `borrow` parameter promises the callee will not let the value escape the call: no storing it in a field, a global, or an escaping closure (§1-7.1, `E_BORROW_ESCAPE` on native targets). A `noescape fn` parameter promises the callback is only called during the call and never stored. Together they let the library hand the caller's data to the caller's callback without either outliving the call, which on native targets also removes reference-counting work (§3-2.4.1). The caller can still accumulate results through its own local `var`s. The program sums and inspects rows through such an API.
+@@@CODE
+@mode(host.scripted)
+
+func withRows(borrow table: list[(string, int)], visit: noescape fn(string, int): void): void {
+    for ((name, qty) in table) {
+        visit(name, qty);
+    }
+    # Storing `table` or `visit` somewhere that outlives this call is what the verbs forbid.
+}
+
+func lowStock(table: list[(string, int)], below: int): list[string] {
+    var low: list[string] = [];
+    withRows(table, func(name: string, qty: int): void {
+        if (qty < below) {
+            low.push(name);
+        }
+    });
+    return low;
+}
+
+let inventory = [("bolts", 120), ("nuts", 8), ("washers", 3), ("rivets", 40)];
+println(lowStock(inventory, 10));
+@@@END
+
+@@@ROW 584b4b7d-36b9-5150-818c-dfeba6102f52
+@@@LOUP_TOPIC captured collections and value semantics on snapshots
+@@@CHECK run
+@@@INSTRUCTION
+Describe how memory safety interacts with closures that capture collections on a web server: if a cache-warming closure captures the server's live route list, can a later edit to that list surprise it? How do value semantics of collections help manage this?
+@@@EXPLANATION
+A closure captures the binding, by reference, so if it captures a `var` holding a list it sees whatever list that variable holds when it runs, including later edits (§1-7.3). Collections themselves are values: assigning a list to a new `let` makes an independent copy (§1-10.3). So when a closure must work from a stable view, copy the list into a `let` and capture the copy. Nothing can be freed out from under either closure; the difference is which data it sees. The program shows both closures after the route list changes.
+@@@CODE
+@mode(host.scripted)
+
+var routes = ["/", "/pricing"];
+
+let warmLive = func(): string => i"warming {$ routes.length() $} routes: {$ routes $}";
+let frozen = routes;
+let warmSnapshot = func(): string => i"warming {$ frozen.length() $} routes: {$ frozen $}";
+
+routes.push("/beta-feature");
+println(warmLive());
+println(warmSnapshot());
+@@@END
+
+@@@ROW 7a5867ed-6dcb-5686-a5b6-86a8ce84c099
+@@@LOUP_TOPIC per-request serializer closures with no shared mutable state
+@@@CHECK run
+@@@INSTRUCTION
+Describe how closures help a web server scale serialization safely: each response is serialized by a closure built for that request, capturing only that request's fields, so nothing is shared between concurrent responses. Show it on worker threads.
+@@@EXPLANATION
+A closure built per request captures only that request's values, which are `Sendable` and copied into the closure's environment (§1-7.3, §2-1.8.1). Concurrent responses therefore share nothing mutable and need no locks, which is what lets the design scale with threads. Shared configuration is captured as an immutable value. The program serializes four responses in parallel and prints them in request order.
+@@@CODE
+@mode(host.scripted)
+
+let API_VERSION = "2026-11";
+
+func serializerFor(id: int, status: int, items: list[string]): fn(): string {
+    return func(): string => "{\"v\":\"" + API_VERSION + "\",\"id\":" + str(id)
+        + ",\"status\":" + str(status) + ",\"items\":" + str(items.length()) + "}";
+}
+
+let requests = [(1, 200, ["a", "b"]), (2, 404, []), (3, 200, ["c"]), (4, 500, [])];
+var hs: list[ThreadHandle[string]] = [];
+for ((reqId, reqStatus, reqItems) in requests) {
+    hs.push(Thread.spawnWith(serializerFor(reqId, reqStatus, reqItems)));
+}
+for (h in hs) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 82d0a0df-ba54-564c-8f2b-3fb03e9a0026
+@@@LOUP_TOPIC visible mutation through edits parameters on handler closures
+@@@CHECK run
+@@@INSTRUCTION
+How do ownership verbs on closure parameters relate to memory safety in a web server's response pipeline? Show handler closures that may modify the response only through an `edits` parameter, while a read-only inspector closure cannot.
+@@@EXPLANATION
+A lambda can declare verbs on its parameters like a named function: `func(edits resp: Response): void` may change the caller's response and requires `edits:` at the call, whereas a parameter without a verb is a read-only borrow, and mutating it would be `E_READS_MUTATION` (§3-2.4.9). Typing the pipeline stages as `fn(edits Response): void` and the inspectors as `fn(Response): string` makes it impossible for an inspector to alter the response, and every mutation is visible where it is invoked. The program runs two mutating stages and one inspector.
+@@@CODE
+@mode(host.scripted)
+
+struct Response {
+    status: int;
+    headers: list[string];
+    body: string;
+}
+
+let stages: list[fn(edits Response): void] = [
+    func(edits r: Response): void {
+        r.headers.push("X-Frame-Options: DENY");
+    },
+    func(edits r: Response): void {
+        if (r.body.length() > 20) {
+            r.headers.push("Content-Encoding: gzip");
+        }
+    },
+];
+
+let inspect = func(r: Response): string => i"{$ r.status $} with {$ r.headers.length() $} headers";
+# A stage typed fn(Response): void that did r.headers.push(...) would be E_READS_MUTATION.
+
+var resp = Response(status = 200, headers = ["Content-Type: text/html"], body = "<html>" + "x".repeat(30) + "</html>");
+for (s in stages) {
+    s(edits: resp);
+}
+println(inspect(resp));
+println(resp.headers);
+@@@END
+
+@@@ROW a65d37ba-af54-5058-b138-6f89e08cdb04
+@@@LOUP_TOPIC wrapping a non-Sendable object as a Sendable snapshot for closures
+@@@CHECK run
+@@@INSTRUCTION
+Describe the relationship between closures, threads and memory safety when you need a thread to work with data held by a live `Account` object. Show the wrapping step that makes a closure acceptable to `Thread.spawnWith`.
+@@@EXPLANATION
+A thread closure may capture only `Sendable` values; a class instance is shared and mutable, so capturing the `Account` is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The wrapping step copies the fields the thread needs into a struct, which is `Sendable`, and the closure captures that snapshot. The thread then computes on its own copy while the account keeps changing on the main thread, and neither can corrupt the other. The program computes interest on a snapshot while the live account receives a deposit.
+@@@CODE
+@mode(host.scripted)
+
+class Account {
+    pub let id: string;
+    pub var cents: int;
+    pub var ratePermille: int;
+
+    new(id: string, cents: int, ratePermille: int) {
+        this.id = id;
+        this.cents = cents;
+        this.ratePermille = ratePermille;
+    }
+
+    pub modifier func deposit(n: int): void {
+        this.cents = this.cents + n;
+    }
+}
+
+struct AccountSnapshot {
+    id: string;
+    cents: int;
+    ratePermille: int;
+}
+
+func monthlyInterest(s: AccountSnapshot): int {
+    return s.cents * s.ratePermille // 12000;
+}
+
+let acct = Account("acc-9", 1200000, 36);
+let snap = AccountSnapshot(id = acct.id, cents = acct.cents, ratePermille = acct.ratePermille);
+# Rejected: Thread.spawnWith(func() => acct.cents * acct.ratePermille)  -> E_NON_SENDABLE_CAPTURE
+let worker = Thread.spawnWith(func() => monthlyInterest(snap));
+safe {
+    acct.deposit(50000);
+}
+println(i"interest on snapshot: {$ worker.join() $}; live balance now {$ acct.cents $}");
+@@@END
+
+@@@ROW bb909859-2a7a-5525-be41-60198f353b8d
+@@@LOUP_TOPIC debugging retained objects through closure registries
+@@@CHECK run
+@@@INSTRUCTION
+In production our service's memory grows with every connected client, even after clients disconnect. Describe how closures relate to that kind of retention under reference counting, and show a debug report that finds the callbacks still holding disconnected clients.
+@@@EXPLANATION
+Reference counting frees an object when its last reference disappears (§1-8.1.1); a callback closure stored in a registry that captured a client keeps that client alive indefinitely, even after the client "disconnects". The debug report walks the registry and asks each entry which client it holds and whether that client is still connected, which pinpoints leaked entries; the fix is to remove a client's callbacks when it disconnects. The program registers three clients, disconnects two, reports the leak, and then cleans up.
+@@@CODE
+@mode(host.scripted)
+
+class Client {
+    pub let id: string;
+    pub var connected: bool = true;
+
+    new(id: string) {
+        this.id = id;
+    }
+}
+
+var registry: list[(Client, fn(string): string)] = [];
+
+func subscribe(c: Client): void {
+    registry.push((c, func(msg: string): string => i"to {$ c.id $}: {$ msg $}"));
+}
+
+func leakReport(): list[string] {
+    var leaked: list[string] = [];
+    for ((c, _) in registry) {
+        if (not c.connected) {
+            leaked.push(c.id);
+        }
+    }
+    return leaked;
+}
+
+let clients = [Client("c1"), Client("c2"), Client("c3")];
+for (client in clients) {
+    subscribe(client);
+}
+
+safe {
+    clients[0].connected = false;
+    clients[2].connected = false;
+}
+
+println(i"callbacks still holding disconnected clients: {$ leakReport() $}");
+registry = registry.filter(func(e: (Client, fn(string): string)) => e.0.connected);
+println(i"after cleanup: {$ registry.length() $} callback(s), leaks {$ leakReport() $}");
+@@@END
+
+@@@ROW cb1dcbc2-bdc9-5f3b-b2e5-a4719c911257
+@@@LOUP_TOPIC compile-time capture rules for spawnBlocking closures
+@@@CHECK run
+@@@INSTRUCTION
+Describe how memory safety is enforced when an async task parallelizes CPU work imperatively by creating `spawnBlocking` closures in a loop: what may each closure capture, why can't it `await`, and what does a correct loop look like?
+@@@EXPLANATION
+Each `spawnBlocking` closure runs on the blocking pool, so it may capture only `Sendable` values (`E_BLOCKING_CAPTURE` otherwise) and it cannot suspend, so `await` inside it is `E_AWAIT_IN_BLOCKING` (§2-1.8.1, §2-1.8.5, §2-1.9.3). Inside a `for (x in xs)` loop each iteration's binding is fresh, so each closure captures its own chunk (§1-7.3). The async loop starts all closures and then awaits their tasks, doing any awaiting outside the closures. The program checksums four chunks this way.
+@@@CODE
+@mode(host.scripted)
+
+func fletcher(chunk: list[int]): int {
+    var a = 0;
+    var b = 0;
+    for (x in chunk) {
+        a = (a + x) % 255;
+        b = (b + a) % 255;
+    }
+    return (b << 8) | a;
+}
+
+async func checksumAll(chunks: list[list[int]]): Task[list[int]] {
+    var tasks: list[Task[int]] = [];
+    for (c in chunks) {
+        # spawnBlocking(func() => fletcher(await loadChunk()))  -> E_AWAIT_IN_BLOCKING
+        tasks.push(spawnBlocking(func() => fletcher(c)));
+    }
+    var out: list[int] = [];
+    for (t in tasks) {
+        out.push(await t);
+    }
+    return out;
+}
+
+println(await checksumAll([[1, 2, 3], [4, 5], [250, 251, 252], [0]]));
+@@@END
+
+@@@ROW 085c2b8a-4eed-584f-8154-aa3b45c7dc08
+@@@LOUP_TOPIC instrumenting allocation closures to track peak buffer use in a portable library
+@@@LIB_NAME memtrack
+@@@CHECK run
+@@@INSTRUCTION
+Show me an imperative debugging aid for a memory-capped firmware module: wrap the `allocate` and `release` operations in closures that track current and peak buffer usage, and print the peak after a workload to see how close we get to the 512-byte cap.
+@@@EXPLANATION
+A factory returns three closures that share captured counters for current and peak bytes; `allocate` raises the current total and updates the peak, `release` lowers it, and `usage` reads everything back as a `Usage` struct (§1-7.3). Because the counters live in the closures' shared environment, any code that is given these closures is instrumented, without module state. An allocation that would exceed the cap is refused and counted, which is what the debug session needs to see. The tracker is a `@mode(portable)` library compiled into the firmware module (§1-2.4.7); the host harness runs a workload and prints the peak.
+@@@LIB
+@mode(portable)
+
+pub struct Usage {
+    pub current: int;
+    pub peak: int;
+    pub cap: int;
+    pub refused: int;
+}
+
+pub func makeTracker(cap: int): (fn(int): bool, fn(int): void, fn(): Usage) {
+    var current = 0;
+    var peak = 0;
+    var refused = 0;
+    let allocate = func(n: int): bool {
+        nonlocal current;
+        nonlocal peak;
+        nonlocal refused;
+        if (current + n > cap) {
+            refused = refused + 1;
+            return false;
+        }
+        current = current + n;
+        if (current > peak) {
+            peak = current;
+        }
+        return true;
+    };
+    let release = func(n: int): void {
+        nonlocal current;
+        current = current - n;
+    };
+    let usage = func(): Usage => Usage(current = current, peak = peak, cap = cap, refused = refused);
+    return (allocate, release, usage);
+}
+@@@CODE
+@mode(host.scripted)
+
+from memtrack import (makeTracker, Usage);
+
+let (alloc, free, usage) = makeTracker(512);
+alloc(128);
+alloc(256);
+free(128);
+alloc(200);
+alloc(100);
+free(256);
+let u = usage();
+println(i"current {$ u.current $}, peak {$ u.peak $}/{$ u.cap $}, refused {$ u.refused $}");
+@@@END
+
+@@@ROW 20eb4405-6c0f-5890-aa98-2ab59ded8584
+@@@LOUP_TOPIC fusing a map/filter chain into one fold
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-efficiency refactor from a code review: `orders.filter(...).map(...).filter(...)` builds two intermediate lists over 100k orders. Rewrite it as one pass that applies the same closures without building the intermediates.
+@@@EXPLANATION
+Each `filter` and `map` call builds a complete new list, so a three-step chain allocates two lists that are thrown away. Keeping the three steps as closures but applying them inside one loop produces only the final list, and the closures stay individually readable and testable. The refactor does not change results, which the program checks by comparing lengths and contents as joined strings. The program counts intermediate elements built by each form.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    id: int;
+    cents: int;
+    paid: bool;
+}
+
+let isPaid = func(o: Order) => o.paid;
+let toEuros = func(o: Order) => o.cents // 100;
+let isLarge = func(e: int) => e >= 50;
+
+let orders = [Order(id = i, cents = i * 1100, paid = i % 3 != 0) for i in 0..12];
+
+let step1 = orders.filter(isPaid);
+let step2 = step1.map(toEuros);
+let chained = step2.filter(isLarge);
+let intermediates = step1.length() + step2.length();
+
+var fused: list[int] = [];
+for (o in orders) {
+    if (isPaid(o)) {
+        let e = toEuros(o);
+        if (isLarge(e)) {
+            fused.push(e);
+        }
+    }
+}
+println(i"chained {$ chained $} built {$ intermediates $} intermediate elements");
+println(i"fused   {$ fused $} built 0; same: {$ chained.join(",") == fused.join(",") $}");
+@@@END
+
+@@@ROW 2611325c-7779-5542-927e-61809accfe94
+@@@LOUP_TOPIC declarative exception-to-response mapping with closures
+@@@CHECK run
+@@@INSTRUCTION
+For a code review of our API's error handling, show a declarative table that maps exceptions to responses: each row is a predicate closure on the exception and a closure that builds the response, with a final catch-all row.
+@@@EXPLANATION
+Each row pairs `fn(Exception): bool` with `fn(Exception): string`; the handler walks the rows and uses the first whose predicate matches, so the mapping reads top to bottom like a policy and reviewers can check ordering at a glance (§1-7.2). Predicates use `is` to test the exception's class (§1-8.3). The last row matches everything, so no error escapes unmapped. The program maps four different failures.
+@@@CODE
+@mode(host.scripted)
+
+class NotFound : Exception {}
+class Conflict : Exception {}
+
+let ERROR_MAP: list[(fn(Exception): bool, fn(Exception): string)] = [
+    (func(e: Exception) => e is NotFound, func(e: Exception) => i"404 {$ e.message $}"),
+    (func(e: Exception) => e is Conflict, func(e: Exception) => i"409 {$ e.message $}"),
+    (func(e: Exception) => e is ValueError, func(e: Exception) => i"400 invalid input: {$ e.message $}"),
+    (func(e: Exception) => true, func(e: Exception) => "500 internal error"),
+];
+
+func toResponse(e: Exception): string {
+    for ((matches, build) in ERROR_MAP) {
+        if (matches(e)) {
+            return build(e);
+        }
+    }
+    return "500";
+}
+
+let failures: list[fn(): void] = [
+    func(): void { throw NotFound("order 77"); },
+    func(): void { throw Conflict("email taken"); },
+    func(): void { throw ValueError("qty must be positive"); },
+    func(): void { throw RuntimeError("disk on fire"); },
+];
+for (f in failures) {
+    try {
+        f();
+    } catch (Exception as e) {
+        println(toResponse(e));
+    }
+}
+@@@END
+
+@@@ROW 284fd85e-b761-518c-a40b-5d65abd19cd6
+@@@LOUP_TOPIC context-specific escaping closures for safe output
+@@@CHECK run
+@@@INSTRUCTION
+Show a safe serialization example for a templating library: values are escaped by a closure chosen per output context (HTML text, HTML attribute, URL query), so a template author can't accidentally use the wrong escaping.
+@@@EXPLANATION
+Each context has an escaping closure `fn(string): string`; `render` takes the context name, looks up the closure once and applies it to every value, so the wrong escaper cannot be mixed in per value (§1-7.2). Unknown contexts are rejected rather than defaulting to "no escaping", which is the safe failure mode. The escapers are pure, so they are easy to test against attack strings. The program renders the same untrusted value into three contexts.
+@@@CODE
+@mode(host.scripted)
+
+func escapeHtml(s: string): string {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+}
+
+let ESCAPERS: dict[string, fn(string): string] = {
+    "html": escapeHtml,
+    "attr": func(s: string) => escapeHtml(s).replace("\"", "&quot;"),
+    "query": func(s: string) => s.replace(
+        "%",
+        "%25",
+    ).replace(" ", "%20").replace("&", "%26").replace("=", "%3D").replace("<", "%3C").replace(">", "%3E").replace(
+        "\"",
+        "%22",
+    ),
+};
+
+func render(context: string, pattern: string, value: string): string {
+    match ESCAPERS.get(context) {
+        Some(escape) => { return pattern.replace("{v}", escape(value)); }
+        None => { throw ValueError(i"unknown escaping context '{$ context $}'"); }
+    }
+}
+
+let untrusted = "<script>\"x\" & y=1";
+println(render("html", "<p>{v}</p>", untrusted));
+println(render("attr", "<input value=\"{v}\">", untrusted));
+println(render("query", "/search?q={v}", untrusted));
+try {
+    render("css", "{v}", untrusted);
+} catch (ValueError as e) {
+    println(e.message);
+}
+@@@END
+
+@@@ROW 335e3ed4-977a-5e57-87b1-7f320b449fb8
+@@@LOUP_TOPIC composing user-selected text transforms in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level CLI refactor: `textutil --ops trim,upper,reverse` used to be a long `if` chain applying operations in a fixed order. Rewrite it so each op is a closure in a table and the user's list is composed in the order given.
+@@@EXPLANATION
+A dictionary maps op names to `fn(string): string` closures; the CLI validates the requested names first, then folds the input through the selected closures in the user's order (§1-7.2). Order now follows the command line, unknown ops are reported before any work is done, and adding an op is one table entry. Reversing uses `system.text`'s `reverse`. The program runs two different op lists on the same input.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (reverse);
+
+let OPS: dict[string, fn(string): string] = {
+    "trim": func(s: string) => s.trim(),
+    "upper": func(s: string) => s.toUpperCase(),
+    "reverse": func(s: string) => reverse(s),
+    "dedupe-spaces": func(s: string) => s.replace("  ", " "),
+};
+
+func run(opsArg: string, input: string): string {
+    let names = opsArg.split(",");
+    for (n in names) {
+        if (not OPS.contains(n)) {
+            return i"error: unknown op '{$ n $}' (known: {$ OPS.keys() $})";
+        }
+    }
+    var text = input;
+    for (n in names) {
+        let op = OPS[n];
+        text = op(text);
+    }
+    return text;
+}
+
+let input = "  hello  loup  ";
+println(i"[{$ run("trim,upper", input) $}]");
+println(i"[{$ run("dedupe-spaces,trim,reverse", input) $}]");
+println(run("trim,shout", input));
+@@@END
+
+@@@ROW 34984a46-f828-525e-97c8-f1e1df2ebed8
+@@@LOUP_TOPIC memoizeBy with a key-extraction closure
+@@@CHECK run
+@@@INSTRUCTION
+Show a performance optimization for a library: `memoizeBy(key, f)` caches results of an expensive function using a key-extraction closure, so calls with structurally equal arguments (a struct with the same coordinates) hit the cache.
+@@@EXPLANATION
+The cache is keyed by a string produced by the caller-supplied `key` closure, so any argument type can be memoized as long as it can be reduced to a stable key (§1-7.3). Using an explicit key also sidesteps identity-based comparison of objects and keeps dictionary keys simple. The returned closure captures the cache, the key function and `f`. The program memoizes a tile-rendering function keyed by zoom and coordinates and counts real renders.
+@@@CODE
+@mode(host.scripted)
+
+struct Tile {
+    z: int;
+    x: int;
+    y: int;
+}
+
+var renders = 0;
+
+func memoizeBy(key: fn(Tile): string, f: fn(Tile): string): fn(Tile): string {
+    var cache: dict[string, string] = {};
+    return func(t: Tile): string {
+        let k = key(t);
+        match cache.get(k) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let v = f(t);
+        cache[k] = v;
+        return v;
+    };
+}
+
+func renderTile(t: Tile): string {
+    renders = renders + 1;
+    return i"png({$ t.z $}/{$ t.x $}/{$ t.y $})";
+}
+
+let tile = memoizeBy(func(t: Tile) => i"{$ t.z $}:{$ t.x $}:{$ t.y $}", renderTile);
+for (t in [
+    Tile(z = 3, x = 1, y = 2),
+    Tile(z = 3, x = 1, y = 2),
+    Tile(z = 4, x = 0, y = 0),
+    Tile(z = 3, x = 1, y = 2),
+]) {
+    println(tile(t));
+}
+println(i"renders: {$ renders $}");
+@@@END
+
+@@@ROW 3cff331c-799b-5707-b3e7-1a9d02ec3119
+@@@LOUP_TOPIC versioned frame encoders produced by a closure factory in a portable library
+@@@LIB_NAME uplink
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level serialization example for an embedded fleet with two protocol versions: a factory returns the right frame-encoder closure for a device's firmware version, so the uplink code never branches on versions itself.
+@@@EXPLANATION
+`encoderFor(version)` returns `Option[fn(int, int, fn(int): void): void]`: a closure that encodes a reading in that version's layout and hands each byte to an `emit` callback; v1 sends one temperature byte, v2 adds a flag byte and a 16-bit value (§1-7.3). The uplink code asks for the encoder once per device and then calls it per reading, so version handling lives in one place, and an unknown version is `None` rather than a guessed encoding (§1-9.3). The factory is a `@mode(portable)` library compiled into the device firmware, which is why bytes go to a callback instead of into a list (§1-2.4.7); the host harness collects them for a v1 and a v2 device.
+@@@LIB
+@mode(portable)
+
+pub func encoderFor(version: int): Option[fn(int, int, fn(int): void): void] {
+    if (version == 1) {
+        return Some(func(deciC: int, flags: int, emit: fn(int): void): void {
+            emit(1);
+            emit((deciC // 10) & 255);
+        });
+    }
+    if (version == 2) {
+        return Some(func(deciC: int, flags: int, emit: fn(int): void): void {
+            emit(2);
+            emit(flags & 255);
+            emit((deciC >> 8) & 255);
+            emit(deciC & 255);
+        });
+    }
+    return None;
+}
+@@@CODE
+@mode(host.scripted)
+
+from uplink import (encoderFor);
+
+for ((name, version) in [("sensor-a", 1), ("sensor-b", 2), ("sensor-c", 3)]) {
+    match encoderFor(version) {
+        Some(encode) => {
+            var frame: list[int] = [];
+            encode(215, 3, func(b: int): void { frame.push(b); });
+            println(i"{$ name $} (v{$ version $}): {$ frame $}");
+        },
+        None => println(i"{$ name $}: no encoder for protocol v{$ version $}"),
+    }
+}
+@@@END
+
+@@@ROW 504047c8-0df4-5824-ab95-572de5a3d098
+@@@LOUP_TOPIC concise validation with all/any and lambdas
+@@@CHECK run
+@@@INSTRUCTION
+Concise production example: validate a batch of shipping labels with `all`/`any` and short lambdas: every label must have a non-empty postcode and a weight under 30 kg, and the batch is flagged if any label is international.
+@@@EXPLANATION
+`list.all(predicate)` and `list.any(predicate)` take a lambda and short-circuit, so whole-batch checks fit on one line each. `all` on an empty list is `true` and `any` is `false`, which matches what an empty batch should report. When a check fails, a `filter` with the negated lambda lists the offending labels. The program validates one good and one bad batch.
+@@@CODE
+@mode(host.scripted)
+
+struct Label {
+    id: string;
+    postcode: string;
+    grams: int;
+    country: string;
+}
+
+func check(batch: list[Label]): string {
+    let valid = batch.all(func(l: Label) => l.postcode.length() > 0 and l.grams < 30000);
+    let international = batch.any(func(l: Label) => l.country != "NO");
+    if (not valid) {
+        let bad = batch
+            .filter(func(l: Label) => l.postcode.length() == 0 or l.grams >= 30000)
+            .map(func(l: Label) => l.id);
+        return i"invalid labels: {$ bad $}";
+    }
+    return i"ok ({$ batch.length() $} labels, international: {$ international $})";
+}
+
+println(check([
+    Label(id = "L1", postcode = "0150", grams = 1200, country = "NO"),
+    Label(id = "L2", postcode = "11122", grams = 800, country = "SE"),
+]));
+println(check([
+    Label(id = "L3", postcode = "", grams = 500, country = "NO"),
+    Label(id = "L4", postcode = "5003", grams = 31000, country = "NO"),
+]));
+@@@END
+
+@@@ROW 50b72abb-4db6-5376-9939-32e48e6ee086
+@@@LOUP_TOPIC async job handlers as a dictionary of async lambdas
+@@@CHECK run
+@@@INSTRUCTION
+Show a declarative async job queue: job types (`email`, `thumbnail`, `webhook`) map to async lambdas in a dictionary, and a worker loop drains a queue of `(type, payload)` items, awaiting the right handler and recording unknown types.
+@@@EXPLANATION
+The dictionary declares which async lambda handles which job type; the worker looks up each job's type, awaits the handler, and records unknown types instead of failing the whole drain (§1-7.2, §2-1.1). Handlers share the type `fn(string): Task[string]`, so new job types are added declaratively. The queue is processed in order, one job at a time, keeping memory to one job's state. The program drains five jobs including an unknown type.
+@@@CODE
+@mode(host.scripted)
+
+let HANDLERS: dict[string, fn(string): Task[string]] = {
+    "email": async func(p: string): string => i"mailed {$ p $}",
+    "thumbnail": async func(p: string): string => i"thumbnailed {$ p $} at 320px",
+    "webhook": async func(p: string): string => i"POSTed to {$ p $}",
+};
+
+async func drain(queue: list[(string, string)]): Task[list[string]] {
+    var unknown: list[string] = [];
+    for ((kind, payload) in queue) {
+        match HANDLERS.get(kind) {
+            Some(handler) => println(await handler(payload)),
+            None => unknown.push(kind),
+        }
+    }
+    return unknown;
+}
+
+let leftovers = await drain([
+    ("email", "ana@x.io"),
+    ("thumbnail", "cat.jpg"),
+    ("sms", "+4790000000"),
+    ("webhook", "https://hooks.example/a"),
+    ("email", "bo@x.io"),
+]);
+println(i"unknown job types: {$ leftovers $}");
+@@@END
+
+@@@ROW 78c377d8-57ef-5324-a2c3-dc11531af166
+@@@LOUP_TOPIC wrapping every route handler with an instrumentation closure
+@@@CHECK run
+@@@INSTRUCTION
+Show how to debug a high-traffic web server by wrapping every route handler at registration time with an instrumentation closure that counts calls and failures per route, then printing a per-route report after a burst of traffic.
+@@@EXPLANATION
+`register(path, handler)` stores not the handler itself but a wrapper closure that updates per-route counters and rethrows failures after counting them (§1-7.3). Because the wrapping happens at registration, every route is instrumented and handlers stay unchanged. The counters live in a module-level dictionary updated through the wrapper. The program serves a burst of requests, some of which fail, and prints the report.
+@@@CODE
+@mode(host.scripted)
+
+var stats: dict[string, (int, int)] = {};
+var routes: dict[string, fn(string): string] = {};
+
+func register(path: string, handler: fn(string): string): void {
+    stats[path] = (0, 0);
+    routes[path] = func(q: string): string {
+        let (calls, failures) = stats[path];
+        try {
+            let out = handler(q);
+            stats[path] = (calls + 1, failures);
+            return out;
+        } catch (Exception as e) {
+            stats[path] = (calls + 1, failures + 1);
+            throw e;
+        }
+    };
+}
+
+register("/search", func(q: string): string {
+    if (q.length() == 0) {
+        throw ValueError("empty query");
+    }
+    return i"results for {$ q $}";
+});
+register("/health", func(q: string) => "ok");
+
+for ((route, query) in [("/search", "loup"), ("/health", ""), ("/search", ""), ("/search", "async"), ("/search", "")]) {
+    try {
+        let h = routes[route];
+        h(query);
+    } catch (ValueError) {
+        # already counted by the route's wrapper
+    }
+}
+for (p in stats.keys()) {
+    let (calls, failures) = stats[p];
+    println(i"{$ p $}: {$ calls $} calls, {$ failures $} failures");
+}
+@@@END
+
+@@@ROW a677049c-0423-5a2c-94b2-087d930c2a3c
+@@@LOUP_TOPIC prioritised plugin hooks sorted by priority
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable plugin-hook manager for a CLI: plugins register `(priority, name, hook)` entries, the manager runs hooks in ascending priority order (ties by registration order), and lists the effective order for debugging.
+@@@EXPLANATION
+Hooks are stored with their priority and registration index; before running, the manager sorts a copy by `(priority, index)` with an explicit comparator, so ties keep registration order. Each hook is a closure `fn(string): string` applied in that order, and the manager can print the effective order without running anything. Keeping registration order as the tie-breaker makes the behaviour predictable when two plugins choose the same priority. The program registers four hooks out of order and runs them.
+@@@CODE
+@mode(host.scripted)
+
+var hooks: list[(int, int, string, fn(string): string)] = [];
+
+func addHook(priority: int, name: string, hook: fn(string): string): void {
+    hooks.push((priority, hooks.length(), name, hook));
+}
+
+func ordered(): list[(int, int, string, fn(string): string)] {
+    var copy = hooks.clone();
+    copy.sort(func(a: (int, int, string, fn(string): string), b: (int, int, string, fn(string): string)): int {
+        if (a.0 != b.0) {
+            return a.0 - b.0;
+        }
+        return a.1 - b.1;
+    });
+    return copy;
+}
+
+addHook(50, "add-footer", func(s: string) => s + "\n-- sent by cli");
+addHook(10, "expand-vars", func(s: string) => s.replace("$USER", "ana"));
+addHook(50, "sign", func(s: string) => s + "\n[signed]");
+addHook(20, "trim", func(s: string) => s.trim());
+
+println(i"order: {$ ordered().map(func(h: (int, int, string, fn(string): string)) => h.2) $}");
+var msg = "  hello $USER  ";
+for ((_, _, _, hook) in ordered()) {
+    msg = hook(msg);
+}
+println(msg);
+@@@END
+
+@@@ROW b1e443c3-6f8b-5750-8f6b-1aa75556f067
+@@@LOUP_TOPIC thunks deferring expensive values until needed
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-efficient orchestration in a production report job: each report section is a thunk (`fn(): string`) that is only evaluated if the requested report profile includes it, so unused sections are never computed or held in memory.
+@@@EXPLANATION
+A thunk is a zero-argument closure standing in for a value; the job stores thunks, not strings, and evaluates only those the profile selects (§1-7.2). Unrequested sections cost one small closure each, never their content. Evaluation happens just before output, so each section's text is produced and printed one at a time. A counter shows which sections ran. The program renders a "summary" profile and a "full" profile.
+@@@CODE
+@mode(host.scripted)
+
+var evaluated: list[string] = [];
+
+func section(name: string, size: int): (string, fn(): string) {
+    return (name, func(): string {
+        evaluated.push(name);
+        return i"[{$ name $}: {$ size $} lines]";
+    });
+}
+
+let SECTIONS = [
+    section("overview", 5),
+    section("transactions", 50000),
+    section("audit-trail", 120000),
+    section("totals", 3),
+];
+let PROFILES: dict[string, list[string]] = {
+    "summary": ["overview", "totals"],
+    "full": ["overview", "transactions", "audit-trail", "totals"],
+};
+
+func render(profile: string): void {
+    evaluated = [];
+    let wanted = PROFILES[profile];
+    for ((name, thunk) in SECTIONS) {
+        if (wanted.contains(name)) {
+            println(thunk());
+        }
+    }
+    println(i"{$ profile $}: evaluated {$ evaluated $}");
+}
+
+render("summary");
+render("full");
+@@@END
+
+@@@ROW b22dcc1c-c04f-59f9-bfd3-b7d906ae28d7
+@@@LOUP_TOPIC named closure tasks with per-task failure capture on threads
+@@@CHECK run
+@@@INSTRUCTION
+Show an extensible thread-pool example for debugging: tasks are registered as `(name, closure)`, each runs on a thread inside a wrapper that captures its exception, and the final report attributes every failure to the task's name.
+@@@EXPLANATION
+Registering tasks with names gives each closure an identity for reporting; the runner wraps every closure in a thread body that catches exceptions and returns `(name, ok, detail)`, so `join()` never rethrows and the report is complete (§2-1.8.3). New tasks are added by registration only. Task closures capture `Sendable` values, so the runner can hand them to threads (§2-1.8.1). The program runs four named tasks, two of which fail differently.
+@@@CODE
+@mode(host.scripted)
+
+var tasks: list[(string, fn(): string)] = [];
+
+func task(name: string, body: fn(): string): void {
+    tasks.push((name, body));
+}
+
+func runAll(): list[(string, bool, string)] {
+    var hs: list[ThreadHandle[(string, bool, string)]] = [];
+    for ((name, body) in tasks) {
+        hs.push(Thread.spawnWith(func(): (string, bool, string) {
+            try {
+                return (name, true, body());
+            } catch (Exception as e) {
+                return (name, false, e.message);
+            }
+        }));
+    }
+    return hs.map(func(h: ThreadHandle[(string, bool, string)]) => h.join());
+}
+
+let quota = 3;
+task("index-docs", func(): string => "indexed 120 docs");
+task("resize-images", func(): string {
+    throw RuntimeError("libvips not found");
+});
+task("send-digest", func(): string => i"sent to {$ quota $} lists");
+task("vacuum-db", func(): string {
+    throw ValueError("lock timeout");
+});
+
+for ((taskName, ok, detail) in runAll()) {
+    let mark = if (ok) { "ok  " } else { "FAIL" };
+    println(i"{$ mark $} {$ taskName $}: {$ detail $}");
+}
+@@@END

@@ -1,0 +1,1315 @@
+@@@ROW 72a4403c-779c-5c06-b06b-3c446616f07c
+@@@LOUP_TOPIC dicts handed to threads as values, with results returned through join
+@@@CHECK run
+@@@INSTRUCTION
+During code review of a parallel log-enrichment step, a colleague asks: "Can these worker threads corrupt the GeoIP lookup dict they all use, or leave it half-updated?" Explain how Loup's memory-safety rules for dicts and threads answer that, using an imperative example.
+@@@EXPLANATION
+The workers receive the lookup dict as a function parameter, and a parameter without a verb is a read-only borrow (§3-2.4.9): a worker that tried `geo[ip] = ...` would not compile (`E_READS_MUTATION`). A worker that needs a modified map makes its own copy, because dicts are values and assignment copies them (§1-10.3; the runtime may share storage until the first write). Results travel back as the return value of `join()`, not through shared state, so there is no half-updated map to observe. What Loup does not give you for free is protection for module-level `var`s written from several threads; the review rule is to keep thread inputs as parameters and outputs as return values, as here.
+@@@CODE
+@mode(host.scripted)
+
+func enrich(geo: dict[string, string], lines: list[string]): list[string] {
+    var out: list[string] = [];
+    for (line in lines) {
+        let ip = line.split(" ")[0];
+        let country = geo.get(ip) ?? "??";
+        out.push(i"{$ line $} [{$ country $}]");
+    }
+    # geo[ip] = "x";   # would be E_READS_MUTATION: geo is a read-only borrow
+    return out;
+}
+
+func withOverride(geo: dict[string, string]): dict[string, string] {
+    var mine = geo;                 # a private copy
+    mine["10.0.0.1"] = "LAB";
+    return mine;
+}
+
+let geo = {"81.2.69.160": "GB", "8.8.8.8": "US"};
+let parts = [["8.8.8.8 GET /", "10.0.0.1 GET /admin"], ["81.2.69.160 POST /cart"]];
+
+var handles: list[ThreadHandle[list[string]]] = [];
+for (p in parts) {
+    handles.push(Thread.spawnWith(func() => enrich(geo, p)));
+}
+handles.push(Thread.spawnWith(func() => enrich(withOverride(geo), ["10.0.0.1 GET /lab"])));
+
+for (h in handles) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+println(i"shared lookup still has {$ geo.length() $} entries");
+@@@END
+
+@@@ROW 764dbc18-7e5d-5e14-b46b-fd68fcffb90b
+@@@LOUP_TOPIC JSON serialization of dicts and checked access to parsed Any values
+@@@CHECK run
+@@@INSTRUCTION
+When a systems daemon serializes its state dict to JSON and later reads it back, what does Loup guarantee about memory and type safety on the way in and out? Show a round trip where the file on disk has been tampered with.
+@@@EXPLANATION
+Serializing with `system.json.stringify` produces a new `string`; nothing in it refers back to the live dict, so the daemon can keep changing its state while the snapshot is written. Reading back, `parse` returns `Result[Any, string]`: malformed text is an `Err`, not a crash or a half-built object. The parsed value is `Any`, and the typed accessors (`getInt`, `getString`, `getObject`) each return a `Result`, so a field whose type was changed on disk is reported instead of being reinterpreted. There is no unchecked cast from bytes to a structure anywhere in this path.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify, parse, getInt, getString);
+from io.fs import (remove);
+
+let state: dict[string, Any] = {"pid": 4242, "mode": "active", "restarts": 3};
+let path = "b16_state.json";
+writeText(path, stringify(state));
+println(i"saved: {$ readText(path) $}");
+
+func load(text: string): string {
+    let v = match parse(text) {
+        Ok(doc) => doc,
+        Err(msg) => { return i"rejected: {$ msg $}"; }
+    };
+    match getInt(v, "restarts") {
+        Ok(n) => {
+            let mode = getString(v, "mode").unwrap_or("?");
+            return i"loaded: mode={$ mode $} restarts={$ n $}";
+        }
+        Err(msg) => { return i"rejected field: {$ msg $}"; }
+    }
+}
+
+println(load(readText(path)));
+println(load("{\"pid\": 4242, \"mode\": \"active\", \"restarts\": \"lots\"}"));
+println(load("{\"pid\": 42"));
+remove(path);
+@@@END
+
+@@@ROW 9ea6b8c2-3db8-58a0-842c-5e39414d997f
+@@@LOUP_TOPIC copy-on-write dict values versus aliasing
+@@@CHECK run
+@@@INSTRUCTION
+Review question on a pricing service: a function receives a 100k-entry price map, applies a discount to a few SKUs and returns the result. A reviewer fears this either copies 100k entries on every call or, worse, mutates the caller's map. How do Loup's value semantics make this both safe and scalable?
+@@@EXPLANATION
+Collections are values (§1-10.3, ruling COLL-1): `var discounted = prices;` creates a logically independent map, so writes to it can never reach the caller's map, which rules out the aliasing bug. Passing the map costs nothing (an argument is a borrow, Vol 3 §3-2.4.9), and §1-10.3 lets the implementation share storage until one side writes, so the copy need only happen at the first write inside the function. The function's signature (a plain parameter, a returned dict) tells the reviewer everything: no `edits` verb means the caller's map cannot change. The program verifies both sides after the call.
+@@@CODE
+@mode(host.scripted)
+
+func applyPromo(prices: dict[string, int], skus: list[string], pct: int): dict[string, int] {
+    var discounted = prices;              # independent value
+    for (sku in skus) {
+        match discounted.get(sku) {
+            Some(p) => { discounted[sku] = p * (100 - pct) // 100; }
+            None => {}
+        }
+    }
+    return discounted;
+}
+
+var prices: dict[string, int] = {};
+for (i in 0..100000) {
+    prices[i"SKU-{$ i $}"] = 1000 + i % 500;
+}
+
+let promo = applyPromo(prices, ["SKU-7", "SKU-99"], 20);
+println(i"caller's SKU-7: {$ prices["SKU-7"] $}");
+println(i"promo SKU-7:    {$ promo["SKU-7"] $}");
+println(i"both still have {$ prices.length() $} / {$ promo.length() $} entries");
+@@@END
+
+@@@ROW a40a0efb-027c-5402-af1c-20cf7574b85f
+@@@LOUP_TOPIC encapsulated dict field returned by value from a class
+@@@CHECK run
+@@@INSTRUCTION
+In a feature-flag library, the FlagStore class keeps its flags in a private dict and offers an all() method for diagnostics. Can a caller who gets that dict back modify the store's internal state? Explain the memory-safety relationship and show it.
+@@@EXPLANATION
+No. Returning `this.flags` from a method returns the dict as a value, so the caller receives its own copy and any write to it stays with the caller. That gives encapsulation without a defensive-copy idiom, and §1-10.3 lets the runtime defer the actual copy until the caller writes. The store's own state can only change through its `modifier` methods, which callers must invoke inside `safe { }`. The program changes the returned dict and then shows the store unaffected.
+@@@CODE
+@mode(host.scripted)
+
+class FlagStore {
+    var flags: dict[string, bool] = {};
+
+    pub modifier func set(name: string, on: bool): void {
+        this.flags[name] = on;
+    }
+
+    pub func isOn(name: string): bool {
+        return this.flags.get(name) ?? false;
+    }
+
+    pub func all(): dict[string, bool] {
+        return this.flags;
+    }
+}
+
+let store = FlagStore();
+safe {
+    store.set("new-checkout", false);
+    store.set("dark-mode", true);
+}
+
+var snapshot = store.all();
+snapshot["new-checkout"] = true;          # caller edits its copy
+snapshot["beta-search"] = true;
+
+println(i"caller's copy: {$ snapshot $}");
+println(i"store says new-checkout = {$ store.isOn("new-checkout") $}");
+println(i"store has {$ store.all().length() $} flags");
+@@@END
+
+@@@ROW c1829808-ad8d-530d-80d1-287a65e81d22
+@@@LOUP_TOPIC dict[string, Any] payloads narrowed with as? and is
+@@@CHECK run
+@@@INSTRUCTION
+Our plugin system passes event payloads around as dict[string, Any] so new plugins can add fields freely. Explain how that stays memory-safe in Loup when a plugin reads a field of the wrong type, and show the checked way to read one.
+@@@EXPLANATION
+A `dict[string, Any]` stores each value with its runtime type; reading one gives back an `Any`, which supports almost nothing until you narrow it. `value as? int` returns `Option[int]`, `None` when the value is something else, and `is` tests a type inside a condition. Either way a wrong-typed field is detected and handled; it is never reinterpreted as another type's memory. Plain `value as int` throws `TypeError` on a mismatch (§1-4.3), so extensible code that wants to continue uses `as?` and handles `None`.
+@@@CODE
+@mode(host.scripted)
+
+func readRetries(payload: dict[string, Any]): string {
+    match payload.get("retries") {
+        None => { return "retries: absent, default 3"; }
+        Some(v) => {
+            match v as? int {
+                Some(n) => { return i"retries: {$ n $}"; }
+                None => { return i"retries: wrong type ({$ repr(v) $}), default 3"; }
+            }
+        }
+    }
+}
+
+let fromCore: dict[string, Any] = {"event": "upload", "retries": 2};
+let fromPlugin: dict[string, Any] = {"event": "upload", "retries": "2", "tag": "x"};
+let minimal: dict[string, Any] = {"event": "ping"};
+
+for (p in [fromCore, fromPlugin, minimal]) {
+    println(readRetries(p));
+}
+
+let tag = fromPlugin.get("tag") ?? "";
+if (tag is string) {
+    println("tag is a string field");
+}
+@@@END
+
+@@@ROW dbfa3ed2-f659-513d-9d0b-ca62a5b3d4a9
+@@@LOUP_TOPIC removing dict entries and ARC lifetime of stored objects
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-starved kiosk, a media cache dict holds decoded Image objects. When I remove() an entry or clear() the cache, is the memory actually released, and can code that still holds an Image crash afterwards? Describe how Loup manages this.
+@@@EXPLANATION
+Class instances are reference-counted (§1-8.1.1): an `Image` lives as long as something refers to it. When the cache entry is removed, the dict drops its reference; if nothing else holds the image, it is released at that point, with no garbage-collection pause to wait for. If some caller still holds the image, that reference keeps it alive and valid, so there is no use-after-free. `clear()` drops every reference the dict holds in one call. The program uses `del` on the last outside reference, which calls the class's `finalize()` hook, to make the release visible.
+@@@CODE
+@mode(host.scripted)
+
+class Image {
+    pub let name: string;
+    pub let bytes: int;
+    new(name: string, bytes: int) {
+        this.name = name;
+        this.bytes = bytes;
+    }
+    func finalize(): void {
+        println(i"  released {$ this.name $}");
+    }
+}
+
+var cache: dict[string, Image] = {};
+cache["logo"] = Image("logo", 40_000);
+cache["banner"] = Image("banner", 900_000);
+
+func cachedBytes(c: dict[string, Image]): int {
+    var total = 0;
+    for (img in c.values()) {
+        total = total + img.bytes;
+    }
+    return total;
+}
+
+println(i"cached: {$ cachedBytes(cache) $} bytes");
+let showing = cache["banner"];          # the screen still displays it
+cache.remove("banner");
+println(i"after remove: {$ cachedBytes(cache) $} bytes; screen still has {$ showing.name $}");
+cache.clear();
+println(i"after clear: {$ cache.length() $} entries");
+del showing;
+println("done");
+@@@END
+
+@@@ROW 02e60421-738e-5574-94f6-4b3b3508dbd9
+@@@LOUP_TOPIC refactoring a list-of-pairs lookup into a bounded dict
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this barcode-scanner lookup, which scans a growing list of (code, product) pairs on every scan, into a dict that is capped at a fixed number of entries for a handheld device with very little RAM:
+
+    var recent: list[(string, string)] = [];
+    func find(code: string): string { for ((c, p) in recent) { if (c == code) { return p; } } return "?"; }
+@@@EXPLANATION
+A `dict[string, string]` replaces the linear scan with one hashed `get`. To keep memory bounded, `remember` evicts the oldest entry once the cap is reached; dicts keep insertion order, so the oldest key is `keys()[0]`. Re-inserting an existing code removes it first so it moves to the back and counts as recent. The lookup returns `Option` so the caller decides what an unknown barcode means instead of getting a magic `"?"`.
+@@@CODE
+@mode(host.scripted)
+
+let CAP = 3;
+var recent: dict[string, string] = {};
+
+func remember(edits cache: dict[string, string], code: string, product: string): void {
+    if (cache.contains(code)) {
+        cache.remove(code);              # move to the back
+    } else if (cache.length() >= CAP) {
+        let oldest = cache.keys()[0];
+        cache.remove(oldest);
+        println(i"  evicted {$ oldest $}");
+    }
+    cache[code] = product;
+}
+
+func find(cache: dict[string, string], code: string): Option[string] {
+    return cache.get(code);
+}
+
+let scans = [("400123", "milk"), ("500987", "bread"), ("400123", "milk"), ("611100", "eggs"), ("722200", "jam")];
+for ((code, product) in scans) {
+    remember(edits: recent, code, product);
+}
+println(i"cache: {$ recent $}");
+println(i"400123 -> {$ find(recent, "400123") ?? "unknown" $}");
+println(i"500987 -> {$ find(recent, "500987") ?? "unknown" $}");
+@@@END
+
+@@@ROW 078f8ff1-be2c-5727-aa3c-4affe893c555
+@@@LOUP_TOPIC pure functions over dict values as a library API
+@@@CHECK run
+@@@INSTRUCTION
+Design a small, scalable inventory API for a Loup library where stock levels live in a dict[string, int]: receive, ship and a low-stock report. I'd like functions that take the current stock and return the new stock, so callers can keep history and test easily.
+@@@EXPLANATION
+Each operation is a pure function: it takes the stock dict as a read-only parameter, copies it into a local `var`, changes the copy and returns it. Because dicts are values, callers can keep every intermediate version (handy for undo or audit), and nothing can be changed behind their back. Errors that are part of the domain, such as shipping more than is on hand, come back as `Result` rather than as an exception. `lowStock` is a comprehension over `entries()`, so the report stays one line as the catalogue grows.
+@@@CODE
+@mode(host.scripted)
+
+func receive(stock: dict[string, int], sku: string, qty: int): dict[string, int] {
+    var next = stock;
+    next[sku] = (next.get(sku) ?? 0) + qty;
+    return next;
+}
+
+func ship(stock: dict[string, int], sku: string, qty: int): Result[dict[string, int], string] {
+    let have = stock.get(sku) ?? 0;
+    if (qty > have) {
+        return Err(i"cannot ship {$ qty $} x {$ sku $}: only {$ have $} on hand");
+    }
+    var next = stock;
+    next[sku] = have - qty;
+    return Ok(next);
+}
+
+func lowStock(stock: dict[string, int], threshold: int): list[string] {
+    return [sku for (sku, n) in stock.entries() if n < threshold];
+}
+
+let v0: dict[string, int] = {};
+let v1 = receive(v0, "bolt-m6", 120);
+let v2 = receive(v1, "nut-m6", 15);
+match ship(v2, "bolt-m6", 200) {
+    Ok(_) => println("shipped"),
+    Err(msg) => println(msg),
+}
+let v3 = ship(v2, "bolt-m6", 110).unwrap();
+println(i"history: {$ v1 $} -> {$ v2 $} -> {$ v3 $}");
+println(i"low stock: {$ lowStock(v3, 20) $}");
+@@@END
+
+@@@ROW 10942481-199e-5824-b06e-b56ba5d1fa70
+@@@LOUP_TOPIC parallel inverted-index construction with per-thread dicts
+@@@CHECK run
+@@@INSTRUCTION
+Build an inverted index (word to list of document IDs) for a man-page search tool, with documents split across threads. Each thread should index its own documents and the main thread should merge the partial indexes.
+@@@EXPLANATION
+The worker takes a list of `(id, text)` pairs and returns a `dict[string, list[int]]`; inside, `index[w].push(id)` appends to the stored list in place, and a per-document `set` stops a word that appears twice in one document from listing that document twice. Every thread owns its partial index, so there is no shared state while indexing. The merge is `system.collections.mergeWith`, concatenating the posting lists of shared words with `+`, and since each thread handled a disjoint range of IDs, no deduplication is needed during the merge.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (mergeWith);
+
+func indexDocs(docs: list[(int, string)]): dict[string, list[int]] {
+    var index: dict[string, list[int]] = {};
+    for ((id, text) in docs) {
+        var seen: set[string] = {};
+        for (w in text.toLowerCase().split(" ")) {
+            if (w.length() == 0 or seen.contains(w)) {
+                continue;
+            }
+            seen.add(w);
+            if (index.contains(w)) {
+                index[w].push(id);
+            } else {
+                index[w] = [id];
+            }
+        }
+    }
+    return index;
+}
+
+let shards = [
+    [(1, "copy files and directories"), (2, "list directory contents")],
+    [(3, "remove files or directories"), (4, "copy files over ssh copy")],
+];
+
+var handles: list[ThreadHandle[dict[string, list[int]]]] = [];
+for (s in shards) {
+    handles.push(Thread.spawnWith(func() => indexDocs(s)));
+}
+
+var index: dict[string, list[int]] = {};
+for (h in handles) {
+    index = mergeWith(index, h.join(), func(a: list[int], b: list[int]): list[int] { return a + b; });
+}
+for (q in ["copy", "files", "directory", "grep"]) {
+    let empty: list[int] = [];
+    println(i"{$ q $}: {$ index.get(q) ?? empty $}");
+}
+@@@END
+
+@@@ROW 3491f8e5-69d1-5912-8b5a-da9180b00631
+@@@LOUP_TOPIC tracing dict state across await points
+@@@CHECK run
+@@@INSTRUCTION
+My async order-matching task ends with an order book dict that's missing a price level, and I can't tell which step dropped it. Show an imperative debugging approach that traces the dict after each awaited step.
+@@@EXPLANATION
+A small `trace` helper prints a label, the size and a stable `repr` of the book after every awaited step, so the step that loses the level is the first line where it disappears. Because each step returns a new book value rather than mutating a shared one, the trace shows exactly what each step produced. Here the bug is in `cancel`: it removes the whole price level instead of reducing its quantity, which the trace exposes at the third line. The fixed step is shown at the end.
+@@@CODE
+@mode(host.scripted)
+
+func trace(label: string, book: dict[int, int]): void {
+    var levels = book.keys();
+    levels.sort(func(a: int, b: int) => a - b);
+    var parts: list[string] = [];
+    for (p in levels) {
+        parts.push(i"{$ p $}:{$ book[p] $}");
+    }
+    println(i"{$ label $} ({$ book.length() $} levels) {$ parts.join(" ") $}");
+}
+
+async func add(book: dict[int, int], price: int, qty: int): Task[dict[int, int]] {
+    var b = book;
+    b[price] = (b.get(price) ?? 0) + qty;
+    return b;
+}
+
+async func cancelBuggy(book: dict[int, int], price: int, qty: int): Task[dict[int, int]] {
+    var b = book;
+    b.remove(price); # BUG: drops the whole level
+    return b;
+}
+
+async func cancelFixed(book: dict[int, int], price: int, qty: int): Task[dict[int, int]] {
+    var b = book;
+    let left = (b.get(price) ?? 0) - qty;
+    if (left > 0) {
+        b[price] = left;
+    } else {
+        b.remove(price);
+    }
+    return b;
+}
+
+var book: dict[int, int] = {};
+book = await add(book, 101, 5);
+trace("after add 101x5", book);
+book = await add(book, 101, 3);
+trace("after add 101x3", book);
+let buggy = await cancelBuggy(book, 101, 2);
+trace("after buggy cancel 2", buggy);
+let fixed = await cancelFixed(book, 101, 2);
+trace("after fixed cancel 2", fixed);
+@@@END
+
+@@@ROW 3667d90d-e649-58c6-ac63-8ecb56f56a7e
+@@@LOUP_TOPIC declarative register map dict validated with a set
+@@@HOST_SIDE a workstation or build-server tool that prepares or inspects firmware; it never runs on the device
+@@@CHECK run
+@@@INSTRUCTION
+Our board-support scripts describe a microcontroller's peripheral registers declaratively as a dict from register name to address. Show an example of debugging that table: find two names that accidentally share an address and any address that isn't 4-byte aligned.
+@@@EXPLANATION
+Keeping the map as data means it can be checked as data. A `dict[int, string]` from address to the first name seen detects collisions in one pass: when `contains(addr)` is already true, two registers share it. Alignment is a simple `%` test. The checker reports every problem instead of stopping at the first. This is a host-side script; on the device itself the registers would be `Volatile[T]` MMIO in freestanding mode, where a wrong address is far harder to find.
+@@@CODE
+@mode(host.scripted)
+
+let REGISTERS: dict[string, int] = {
+    "GPIO_MODER": 0x4002_0000,
+    "GPIO_ODR": 0x4002_0014,
+    "GPIO_IDR": 0x4002_0010,
+    "UART_SR": 0x4001_1000,
+    "UART_DR": 0x4001_1004,
+    "UART_BRR": 0x4001_1004,
+    "TIM_CNT": 0x4000_0026,
+};
+
+func hex(n: int): string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = n;
+    while (v > 0) {
+        out = digits[v % 16] + out;
+        v = v // 16;
+    }
+    return "0x" + out;
+}
+
+var owner: dict[int, string] = {};
+var problems: list[string] = [];
+for ((name, addr) in REGISTERS.entries()) {
+    if (addr % 4 != 0) {
+        problems.push(i"{$ name $} at {$ hex(addr) $} is not 4-byte aligned");
+    }
+    match owner.get(addr) {
+        Some(first) => problems.push(i"{$ name $} collides with {$ first $} at {$ hex(addr) $}"),
+        None => { owner[addr] = name; }
+    }
+}
+println(i"{$ REGISTERS.length() $} registers, {$ problems.length() $} problem(s)");
+for (p in problems) {
+    println(i"  {$ p $}");
+}
+@@@END
+
+@@@ROW 3986b44b-79ea-53e0-baf2-77787f18bdc7
+@@@LOUP_TOPIC case-insensitive header map (structures.case_insensitive_dict)
+@@@CHECK run
+@@@INSTRUCTION
+HTTP header names are case-insensitive, but a plain dict treats "Content-Type" and "content-type" as different keys. Show a request-routing example for a busy API gateway that stores headers in Loup's CaseInsensitiveDictionary and orchestrates a couple of routing decisions from them.
+@@@EXPLANATION
+`structures.case_insensitive_dict.CaseInsensitiveDictionary` is a stdlib class whose `set`, `get`, `contains` and `remove` ignore key case, which matches the HTTP rule. Its values are `Any`, so the gateway narrows them with `as? string` before use. Because it is a class, `set` is a `modifier` call and goes in a `safe` block. The routing function then reads `x-api-version` and `ACCEPT` regardless of how the client spelled them; a plain `dict` lookup on the same data misses, which the last line shows.
+@@@CODE
+@mode(host.scripted)
+
+from structures.case_insensitive_dict import (CaseInsensitiveDictionary);
+
+func headerText(h: CaseInsensitiveDictionary, name: string): string {
+    return match h.get(name) {
+        Some(v) => (v as? string) ?? "",
+        None => "",
+    };
+}
+
+func route(h: CaseInsensitiveDictionary): string {
+    let version = headerText(h, "x-api-version");
+    let accept = headerText(h, "ACCEPT");
+    let backend = if (version == "2") { "orders-v2" } else { "orders-v1" };
+    let format = if (accept.contains("json")) { "json" } else { "xml" };
+    return i"-> {$ backend $} ({$ format $})";
+}
+
+let incoming = [("X-API-Version", "2"), ("Accept", "application/json"), ("Host", "api.shop")];
+let headers = CaseInsensitiveDictionary();
+safe {
+    for ((name, value) in incoming) {
+        headers.set(name, value);
+    }
+}
+println(route(headers));
+println(i"has HOST: {$ headers.contains("HOST") $}, {$ headers.len() $} headers");
+
+var plain: dict[string, string] = {};
+for ((name, value) in incoming) {
+    plain[name] = value;
+}
+println(i"plain dict get(accept): {$ plain.get("accept") ?? "<miss>" $}");
+@@@END
+
+@@@ROW 3c03f953-e5b6-580f-a457-05a95e6de173
+@@@LOUP_TOPIC replacing if/else chains with a dict lookup table
+@@@CHECK run
+@@@INSTRUCTION
+Here's a VAT function from our invoicing service that's turned into a twelve-branch if/else ladder. Please show it refactored idiomatically around a dict, keeping the "unknown country" behaviour explicit.
+@@@EXPLANATION
+The rates are data, so they belong in a `dict[string, int]` (basis points, to keep money math in integers). The function shrinks to one `get`, and the unknown-country case is an explicit `Option` handled by `match`, returning a `Result` so the caller cannot ignore it. Adding a country is now a one-line data change that a reviewer can check at a glance. The program prints the computed VAT for a few invoices.
+@@@CODE
+@mode(host.scripted)
+
+let VAT_BPS: dict[string, int] = {
+    "DE": 1900, "FR": 2000, "NL": 2100, "IE": 2300,
+    "LU": 1700, "SE": 2500, "ES": 2100, "IT": 2200,
+};
+
+func vatCents(country: string, netCents: int): Result[int, string] {
+    match VAT_BPS.get(country.toUpperCase()) {
+        Some(bps) => { return Ok(netCents * bps // 10000); }
+        None => { return Err(i"no VAT rate configured for '{$ country $}'"); }
+    }
+}
+
+for ((country, net) in [("de", 10000), ("SE", 4990), ("ch", 2500)]) {
+    match vatCents(country, net) {
+        Ok(v) => println(i"{$ country $}: net {$ net $} + VAT {$ v $} = {$ net + v $}"),
+        Err(msg) => println(i"{$ country $}: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW 453d2011-6ea9-58d7-a56b-4a5b9ce0befa
+@@@LOUP_TOPIC LRU cache class wrapping an insertion-ordered dict
+@@@CHECK run
+@@@INSTRUCTION
+Wrap a dict in an LRU cache class for rendered HTML fragments on a high-traffic web server, with a hard limit on entries so memory can't grow without bound. Show hits, misses and evictions.
+@@@EXPLANATION
+Loup dicts keep insertion order, which is enough to build an LRU: on every hit the entry is removed and re-inserted so it moves to the newest end, and when the cache is full the first key in `keys()` is the least recently used. The class keeps `hits`, `misses` and `evictions` counters as `var` fields, so `get` and `put` are `modifier` methods called inside `safe`. Capacity is fixed at construction, which bounds memory regardless of traffic.
+@@@CODE
+@mode(host.scripted)
+
+class LruCache {
+    let capacity: int;
+    var entries: dict[string, string] = {};
+    pub var hits: int = 0;
+    pub var misses: int = 0;
+    pub var evictions: int = 0;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func get(key: string): Option[string] {
+        match this.entries.get(key) {
+            None => {
+                this.misses = this.misses + 1;
+                return None;
+            }
+            Some(html) => {
+                this.hits = this.hits + 1;
+                this.entries.remove(key);
+                this.entries[key] = html;        # now most recently used
+                return Some(html);
+            }
+        }
+    }
+
+    pub modifier func put(key: string, html: string): void {
+        if (this.entries.contains(key)) {
+            this.entries.remove(key);
+        } else if (this.entries.length() >= this.capacity) {
+            this.entries.remove(this.entries.keys()[0]);
+            this.evictions = this.evictions + 1;
+        }
+        this.entries[key] = html;
+    }
+
+    pub func order(): list[string] {
+        return this.entries.keys();
+    }
+}
+
+let cache = LruCache(2);
+safe {
+    for (path in ["/home", "/about", "/home", "/blog", "/about"]) {
+        if (cache.get(path).is_none()) {
+            cache.put(path, i"<main>{$ path $}</main>");
+        }
+    }
+}
+println(i"hits={$ cache.hits $} misses={$ cache.misses $} evictions={$ cache.evictions $}");
+println(i"LRU -> MRU: {$ cache.order() $}");
+@@@END
+
+@@@ROW 4cd64fc2-66cb-5af0-86a3-ebe9d8d3e5b3
+@@@LOUP_TOPIC dependency graph in a dict and topological deployment order
+@@@CHECK run
+@@@INSTRUCTION
+We describe our production services declaratively as a dict from service name to the services it depends on. Show how to turn that into a deployment order (dependencies first) and how to detect a cycle.
+@@@EXPLANATION
+The graph is a `dict[string, list[string]]`, which reads like the config file it came from. Kahn's algorithm needs two more maps: the number of unmet dependencies per service (`dict[string, int]`) and the reverse edges. Services with zero unmet dependencies are deployed first; deploying one decrements its dependents. If some services never reach zero, the leftover set is a cycle, reported by name. A second, broken graph shows the cycle detection.
+@@@CODE
+@mode(host.scripted)
+
+func deployOrder(deps: dict[string, list[string]]): Result[list[string], string] {
+    var pending: dict[string, int] = {};
+    var dependents: dict[string, list[string]] = {};
+    for ((svc, needs) in deps.entries()) {
+        pending[svc] = needs.length();
+        for (n in needs) {
+            let empty: list[string] = [];
+            dependents[n] = (dependents.get(n) ?? empty) + [svc];
+        }
+    }
+    var ready = [s for (s, n) in pending.entries() if n == 0];
+    var order: list[string] = [];
+    while (ready.length() > 0) {
+        let s = ready.remove(0);
+        order.push(s);
+        let empty: list[string] = [];
+        for (d in dependents.get(s) ?? empty) {
+            pending[d] = pending[d] - 1;
+            if (pending[d] == 0) {
+                ready.push(d);
+            }
+        }
+    }
+    if (order.length() < deps.length()) {
+        let stuck = [s for (s, n) in pending.entries() if n > 0];
+        return Err(i"cycle among {$ stuck $}");
+    }
+    return Ok(order);
+}
+
+let prod: dict[string, list[string]] = {
+    "web": ["api", "cdn"], "api": ["db", "cache"], "worker": ["db", "queue"],
+    "db": [], "cache": [], "queue": [], "cdn": [],
+};
+println(deployOrder(prod).unwrap());
+
+let broken: dict[string, list[string]] = {"a": ["b"], "b": ["c"], "c": ["a"], "d": []};
+match deployOrder(broken) {
+    Ok(o) => println(o),
+    Err(msg) => println(i"error: {$ msg $}"),
+}
+@@@END
+
+@@@ROW 5c516dde-5c80-540e-a24c-66356c46d223
+@@@LOUP_TOPIC detecting silently overwritten dict keys during ingestion
+@@@CHECK run
+@@@INSTRUCTION
+Our nightly import of employee badge records into a dict keyed by badge number loses rows, and nobody gets an error. Show how you'd debug that in production code without slowing the import: catch keys that were overwritten and report them.
+@@@EXPLANATION
+Assigning `d[k] = v` replaces silently when `k` is already present, which is the documented behaviour and the cause of the lost rows: duplicate badge numbers in the source file. The cheap check is to test `contains(k)` before inserting, a single hashed probe per row, and record the collision with both values. The import then reports `rows in` versus `entries out` and lists the duplicates, which is the evidence the data team needs. No extra pass over the data is required.
+@@@CODE
+@mode(host.scripted)
+
+let rows = [
+    "B1001,Ana Lima", "B1002,Ben Ode", "B1003,Cy Park",
+    "B1002,Bea Odena", "B1004,Di Wu", "B1001,Ana Lima",
+];
+
+var badges: dict[string, string] = {};
+var overwritten: list[string] = [];
+for (row in rows) {
+    let parts = row.split(",");
+    let badge = parts[0];
+    let name = parts[1];
+    if (badges.contains(badge)) {
+        let old = badges[badge];
+        let kind = if (old == name) { "exact duplicate" } else { "CONFLICT" };
+        overwritten.push(i"{$ badge $}: {$ kind $} '{$ old $}' -> '{$ name $}'");
+    }
+    badges[badge] = name;
+}
+
+println(i"rows in: {$ rows.length() $}, entries out: {$ badges.length() $}");
+for (o in overwritten) {
+    println(i"  {$ o $}");
+}
+@@@END
+
+@@@ROW 5d771f62-3e88-54aa-94cb-f8caf6a23f36
+@@@LOUP_TOPIC memoization with a dict cache
+@@@CHECK run
+@@@INSTRUCTION
+Concise example: speed up a recursive shipping-cost calculator (cheapest way to ship N parcels using box sizes of 1, 4 and 9) with a dict-based memo, and print how many calls the memo saved.
+@@@EXPLANATION
+Without a memo the recursion recomputes the same sub-problems many times. A module-level `var memo: dict[int, int]` stores each answer the first time it is computed; later calls return it from `get` immediately. A call counter shows the difference for the same input. The recursive function is ordinary Loup; it just checks the memo first and writes the result before returning.
+@@@CODE
+@mode(host.scripted)
+
+let BOXES = [1, 4, 9];
+var calls = 0;
+var memo: dict[int, int] = {};
+
+func boxesNaive(n: int): int {
+    calls = calls + 1;
+    if (n == 0) {
+        return 0;
+    }
+    var best = n;
+    for (b in BOXES) {
+        if (b <= n) {
+            let c = 1 + boxesNaive(n - b);
+            if (c < best) {
+                best = c;
+            }
+        }
+    }
+    return best;
+}
+
+func boxesMemo(n: int): int {
+    calls = calls + 1;
+    match memo.get(n) {
+        Some(known) => {
+            return known;
+        }
+        None => {}
+    }
+    var best = n;
+    for (b in BOXES) {
+        if (b <= n) {
+            let c = 1 + boxesMemo(n - b);
+            if (c < best) {
+                best = c;
+            }
+        }
+    }
+    memo[n] = best;
+    return best;
+}
+
+let a = boxesNaive(22);
+let naiveCalls = calls;
+calls = 0;
+let b = boxesMemo(22);
+println(i"22 parcels need {$ a $} boxes ({$ b $} with memo)");
+println(i"calls: naive {$ naiveCalls $}, memoized {$ calls $}");
+@@@END
+
+@@@ROW 5dd122e6-09ec-533a-971a-d57c36c9b96b
+@@@LOUP_TOPIC precomputed lookup table dict for a seven-segment display
+@@@HOST_SIDE the instruction asks for a host-side simulator of the display driver
+@@@CHECK run
+@@@INSTRUCTION
+For a host-side simulator of a seven-segment display driver, show an optimized, declarative example: a dict that maps each character to its segment bitmask, built once, and a render function that turns a reading like "12.5" into the bytes the driver would send.
+@@@EXPLANATION
+The character-to-segments table is pure data, so it is declared once as a `dict[string, int]` and every render is a sequence of `get` lookups instead of per-character branching. Unknown characters map to a blank pattern through `?? 0`, so a bad reading never crashes the display. The decimal point is handled by OR-ing bit 7 into the previous digit, a common driver trick. Output is shown in hex as the driver would receive it.
+@@@CODE
+@mode(host.scripted)
+
+let SEGMENTS: dict[string, int] = {
+    "0": 0x3F, "1": 0x06, "2": 0x5B, "3": 0x4F, "4": 0x66,
+    "5": 0x6D, "6": 0x7D, "7": 0x07, "8": 0x7F, "9": 0x6F,
+    "-": 0x40, "E": 0x79,
+};
+let DP = 0x80;
+
+func render(text: string): list[int] {
+    var out: list[int] = [];
+    for (ch in text.chars()) {
+        if (ch == "." and out.length() > 0) {
+            out[-1] = out[-1] | DP;
+        } else {
+            out.push(SEGMENTS.get(ch) ?? 0);
+        }
+    }
+    return out;
+}
+
+func hexByte(b: int): string {
+    let d = "0123456789ABCDEF";
+    return d[b // 16] + d[b % 16];
+}
+
+for (reading in ["12.5", "-3", "E7", "4?2"]) {
+    let bytes = render(reading);
+    println(i"{$ reading $} -> {$ [hexByte(b) for b in bytes].join(" ") $}");
+}
+@@@END
+
+@@@ROW 5f71ad63-f976-5bc1-bcf8-6e2bbb4928a6
+@@@LOUP_TOPIC compact key=value serialization of a dict
+@@@CHECK run
+@@@INSTRUCTION
+Give me a concise example of serializing a small settings dict into a compact "k=v;k=v" string for a device with tiny flash storage, and parsing it back, rejecting malformed pairs.
+@@@EXPLANATION
+Serialization is a comprehension over `entries()` joined with `;`, which keeps insertion order and adds no whitespace. Parsing splits on `;` and then on `=`; a pair without exactly one `=` is collected as an error instead of being guessed at. The result is a `Result[dict[string, string], string]` so the firmware loader can fall back to defaults when the stored blob is corrupt. Both directions together are under 25 lines.
+@@@CODE
+@mode(host.scripted)
+
+func encode(d: dict[string, string]): string {
+    return [i"{$ k $}={$ v $}" for (k, v) in d.entries()].join(";");
+}
+
+func decode(blob: string): Result[dict[string, string], string] {
+    var d: dict[string, string] = {};
+    for (pair in blob.split(";")) {
+        let kv = pair.split("=");
+        if (kv.length() != 2 or kv[0].length() == 0) {
+            return Err(i"bad pair '{$ pair $}'");
+        }
+        d[kv[0]] = kv[1];
+    }
+    return Ok(d);
+}
+
+let settings = {"ch": "11", "pwr": "lo", "id": "n7"};
+let blob = encode(settings);
+println(i"{$ blob $} ({$ blob.length() $} bytes)");
+println(decode(blob).unwrap());
+match decode("ch=11;pwrlo;id=n7") {
+    Ok(d) => println(d),
+    Err(msg) => println(i"corrupt blob: {$ msg $}"),
+}
+@@@END
+
+@@@ROW 5fecfafc-e4a3-5012-bc48-fc02f3097217
+@@@LOUP_TOPIC per-thread dict results serialized as JSON lines
+@@@CHECK run
+@@@INSTRUCTION
+Three threads each compute a summary dict for one day of checkout events. Show an example that serializes each summary to a JSON line and writes them to a .jsonl file in day order, without the threads touching the file themselves.
+@@@EXPLANATION
+Each thread builds a `dict[string, Any]` (the values mix strings and ints, so the annotation is needed) and returns it. The main thread joins in submission order, serializes every summary with `system.json.stringify` and writes all lines at once with `writeText`, so file I/O is done by one thread in a known order. Serialization produces fresh strings; the summaries are not referenced after that. The program reads the file back to show the result and then removes it.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+from system.collections import (sum);
+from io.fs import (remove);
+
+func summarize(day: string, amounts: list[int]): dict[string, Any] {
+    let s: dict[string, Any] = {"day": day, "orders": amounts.length(), "revenue_cents": sum(amounts)};
+    return s;
+}
+
+let days = [("2026-11-01", [1999, 4500]), ("2026-11-02", [1200]), ("2026-11-03", [800, 950, 3100])];
+var handles: list[ThreadHandle[dict[string, Any]]] = [];
+for ((day, amounts) in days) {
+    handles.push(Thread.spawnWith(func() => summarize(day, amounts)));
+}
+
+var lines: list[string] = [];
+for (h in handles) {
+    lines.push(stringify(h.join()));
+}
+let path = "b16_checkout.jsonl";
+writeText(path, lines.join("\n") + "\n");
+print(readText(path));
+remove(path);
+@@@END
+
+@@@ROW 6c714ff4-689b-527a-aa44-3c019c648b85
+@@@LOUP_TOPIC system.collections dict helpers (groupBy, mapValues, filterKeys) in threads
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example of wrapping dict transformations in worker threads: for each of two regions, group support tickets by priority, count them, and drop the "low" bucket, using the system.collections helpers rather than hand-written loops.
+@@@EXPLANATION
+`system.collections` provides dict-level combinators: `groupBy(list, key)` builds a `dict[K, list[T]]`, `mapValues(d, f)` transforms every value, and `filterKeys(d, pred)` keeps the entries whose key passes. Chained, they express "group, count, drop low" declaratively. Each region's tickets go to its own thread through a closure, and each thread returns its finished dict. The helpers return new dicts, so nothing is shared between the threads.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (groupBy, mapValues, filterKeys);
+
+struct Ticket {
+    id: int;
+    priority: string;
+}
+
+func priorityCounts(tickets: list[Ticket]): dict[string, int] {
+    let grouped = groupBy(tickets, func(t: Ticket) => t.priority);
+    let counts = mapValues(grouped, func(ts: list[Ticket]) => ts.length());
+    return filterKeys(counts, func(p: string) => p != "low");
+}
+
+let regions = [
+    ("emea", [Ticket(id = 1, priority = "high"), Ticket(id = 2, priority = "low"), Ticket(id = 3, priority = "high")]),
+    (
+        "apac",
+        [Ticket(id = 4, priority = "medium"), Ticket(id = 5, priority = "low"), Ticket(id = 6, priority = "urgent")]
+    ),
+];
+
+var handles: list[(string, ThreadHandle[dict[string, int]])] = [];
+for ((name, ts) in regions) {
+    handles.push((name, Thread.spawnWith(func() => priorityCounts(ts))));
+}
+for ((name, h) in handles) {
+    println(i"{$ name $}: {$ h.join() $}");
+}
+@@@END
+
+@@@ROW 6d50e1b5-22a4-57a6-94f9-6ff67c4054c6
+@@@LOUP_TOPIC error-code to action mapping with match in a portable modem driver
+@@@CHECK run
+@@@LIB_NAME cme
+@@@INSTRUCTION
+A cellular modem on our asset trackers returns numeric error codes (+CME ERROR: 10, 13, 30...). Show how to handle them with a dict from code to human-readable message and recovery action, falling back sensibly for codes we've never seen.
+@@@EXPLANATION
+The tracker's modem handling is device firmware, so it is the `cme` library, `@mode(portable)` (§1-2.4.7): the code-to-action table is a `match` from the numeric code to an `enum Action`, with a catch-all arm that falls back to `ResetModem` for codes never seen before, and the compiler insists that the catch-all exists. Parsing the reply also stays in the subset: `parseCme` compares the `+CME ERROR: ` prefix byte by byte with `byteAt` and reads the digits itself, returning `Err(ParseError...)` for a garbled line, so a broken reply is handled separately from an unknown code. Human-readable messages are host-side text: the harness keeps them in a dict that support staff can extend, while the device only acts on the enum.
+@@@LIB
+@mode(portable)
+
+pub enum Action { RaiseTamperAlert, PowerCycleSim, RetryAfter(int), ResetModem }
+
+pub enum ParseError { NotAnError, Garbled }
+
+pub func actionFor(code: int): Action {
+    return match code {
+        10 => Action.RaiseTamperAlert,
+        13 => Action.PowerCycleSim,
+        30 => Action.RetryAfter(60),
+        _ => Action.ResetModem,
+    };
+}
+
+pub func parseCme(line: string): Result[int, ParseError] {
+    let prefix = "+CME ERROR: ";
+    let n = prefix.byteLength();
+    if (line.byteLength() < n) {
+        return Err(ParseError.NotAnError);
+    }
+    var i = 0;
+    while (i < n) {
+        if (line.byteAt(i) != prefix.byteAt(i)) {
+            return Err(ParseError.NotAnError);
+        }
+        i = i + 1;
+    }
+    if (i == line.byteLength()) {
+        return Err(ParseError.Garbled);
+    }
+    var code = 0;
+    while (i < line.byteLength()) {
+        let b = line.byteAt(i);
+        if (b < 48 or b > 57) {
+            return Err(ParseError.Garbled);
+        }
+        code = code * 10 + (b - 48);
+        i = i + 1;
+    }
+    return Ok(code);
+}
+@@@CODE
+@mode(host.scripted)
+
+from cme import (Action, ParseError, actionFor, parseCme);
+
+# Host-side wording for logs; the device only acts on the enum.
+let MESSAGES = {10: "SIM not inserted", 13: "SIM failure", 30: "no network service"};
+
+for (line in ["+CME ERROR: 30", "+CME ERROR: 10", "+CME ERROR: 515", "+CME ERROR: 1x", "OK"]) {
+    match parseCme(line) {
+        Err(ParseError.NotAnError) => println(i"not an error line: {$ repr(line) $}"),
+        Err(ParseError.Garbled) => println(i"garbled modem reply: {$ repr(line) $}"),
+        Ok(code) => {
+            let msg = MESSAGES.get(code) ?? "unknown code";
+            let act = match actionFor(code) {
+                Action.RaiseTamperAlert => "raise tamper alert",
+                Action.PowerCycleSim => "power-cycle SIM",
+                Action.RetryAfter(s) => i"retry in {$ s $}s",
+                Action.ResetModem => "reset modem and log",
+            };
+            println(i"code {$ code $}: {$ msg $} -> {$ act $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 6e9fbdb0-66b6-5211-90e8-57745938b4a4
+@@@LOUP_TOPIC structures.ordered_set for order-preserving deduplication
+@@@HOST_SIDE runs on a Linux-class gateway with a hosted OS (environment, files, processes); no microcontroller code is involved
+@@@CHECK run
+@@@INSTRUCTION
+I need to deduplicate a stream of firmware-update requests while keeping the order in which devices first asked, on a gateway with limited memory. Show Loup's OrderedSet from the standard structures, and compare it to keeping a list plus a set.
+@@@EXPLANATION
+`structures.ordered_set.OrderedSet` stores each item once and returns them in first-insertion order from `items()`; `add` returns `true` only for a new item, which is convenient for "process on first sight". It is a class, so `add` is called inside `safe`, and it stores `Any`, so items come back untyped. The hand-rolled alternative, a `list[string]` for order plus a `set[string]` for membership, keeps static types at the cost of two structures to keep in sync. Both are shown; both keep only distinct device IDs in memory.
+@@@CODE
+@mode(host.scripted)
+
+from structures.ordered_set import (OrderedSet);
+
+let requests = ["dev-7", "dev-2", "dev-7", "dev-9", "dev-2", "dev-1"];
+
+# Option 1: the stdlib OrderedSet.
+let queue = OrderedSet();
+safe {
+    for (d in requests) {
+        if (queue.add(d)) {
+            println(i"queued {$ d $}");
+        }
+    }
+}
+println(i"OrderedSet: {$ queue.items() $} ({$ queue.len() $} devices)");
+
+# Option 2: list for order + set for membership, statically typed.
+var order: list[string] = [];
+var seen: set[string] = {};
+for (d in requests) {
+    if (not seen.contains(d)) {
+        seen.add(d);
+        order.push(d);
+    }
+}
+println(i"list+set:   {$ order $}");
+@@@END
+
+@@@ROW 71ce68f6-f037-54d3-8f1e-8308bc15fcdd
+@@@LOUP_TOPIC dict rows serialized to CSV with data.csv
+@@@CHECK run
+@@@INSTRUCTION
+In a reporting library, turn a list of dict rows (column name to value) into CSV text and parse it back into dicts, concisely, with proper quoting for values that contain commas.
+@@@EXPLANATION
+`data.csv.write(rows, delimiter)` takes a `list[list[string]]` and quotes fields that need it; `parseRecords(text, delimiter)` reads a header line and returns one `dict[string, string]` per row. Converting from dict rows means picking a column order once (`COLUMNS`) and mapping each dict through it, using `get(c) ?? ""` so a missing column becomes an empty field instead of an error. The round trip shows that the comma inside the city name survives.
+@@@CODE
+@mode(host.scripted)
+
+from data.csv import (write, parseRecords);
+
+let COLUMNS = ["name", "city", "orders"];
+
+func toCsv(rows: list[dict[string, string]]): string {
+    var table: list[list[string]] = [COLUMNS];
+    for (r in rows) {
+        table.push([r.get(c) ?? "" for c in COLUMNS]);
+    }
+    return write(table, ",");
+}
+
+let rows: list[dict[string, string]] = [
+    {"name": "Ana", "city": "Porto", "orders": "3"},
+    {"name": "Ben", "city": "Austin, TX", "orders": "11"},
+    {"name": "Cy", "orders": "0"},
+];
+
+let text = toCsv(rows);
+println(text);
+let back = parseRecords(text, ",");
+println(i"{$ back.length() $} rows; Ben lives in {$ back[1]["city"] $}");
+@@@END
+
+@@@ROW 7bfd69d9-169d-5181-9a2a-53c28ae4bf12
+@@@LOUP_TOPIC visited set in an async crawler
+@@@CHECK run
+@@@INSTRUCTION
+Optimize an async documentation crawler that keeps re-fetching pages because of cross-links. Show it using a visited set so each URL is fetched once, while storing only URLs, not page bodies.
+@@@EXPLANATION
+The crawl is a breadth-first loop over a frontier list; before awaiting a fetch, the crawler checks `visited.contains(url)` and skips known pages. Only URL strings go into the set; each page body is used for link extraction and then dropped, which keeps memory proportional to the number of distinct pages. The simulated site has cycles (`/a` links back to `/`), and the counter shows each page is fetched exactly once.
+@@@CODE
+@mode(host.scripted)
+
+let SITE: dict[string, list[string]] = {
+    "/": ["/guide", "/api"],
+    "/guide": ["/guide/install", "/api", "/"],
+    "/api": ["/api/fs", "/guide"],
+    "/guide/install": ["/"],
+    "/api/fs": ["/api"],
+};
+var fetches = 0;
+
+async func fetchLinks(url: string): Task[list[string]] {
+    fetches = fetches + 1;
+    let none: list[string] = [];
+    return SITE.get(url) ?? none;
+}
+
+async func crawl(start: string): Task[list[string]] {
+    var visited: set[string] = {};
+    var order: list[string] = [];
+    var frontier = [start];
+    while (frontier.length() > 0) {
+        let url = frontier.remove(0);
+        if (visited.contains(url)) {
+            continue;
+        }
+        visited.add(url);
+        order.push(url);
+        for (link in await fetchLinks(url)) {
+            if (not visited.contains(link)) {
+                frontier.push(link);
+            }
+        }
+    }
+    return order;
+}
+
+let pages = await crawl("/");
+println(i"crawled {$ pages.length() $} pages with {$ fetches $} fetches: {$ pages $}");
+@@@END
+
+@@@ROW 87cf6477-c5c9-5717-aeb3-edb85b1c5128
+@@@LOUP_TOPIC collecting async task outcomes into a dict of Results
+@@@CHECK run
+@@@INSTRUCTION
+Show how an async backup orchestrator can run one task per database, record each outcome in a dict keyed by database name, and keep going when some backups fail, so the final report lists successes and failures.
+@@@EXPLANATION
+Each backup task throws on failure, as I/O code does. The orchestrator wraps every `await` in `try`/`catch` and stores a `Result[int, string]` per database in a `dict[string, Result[int, string]]`, so one failure never stops the others. The report then `match`es each stored `Result` and counts the failures. Keeping outcomes as data scales to any number of databases and makes it easy to decide the exit status at the end.
+@@@CODE
+@mode(host.scripted)
+
+async func backup(db: string): Task[int] {
+    if (db == "legacy-crm") {
+        throw IoError("connection refused");
+    }
+    return db.length() * 1024;
+}
+
+async func backupAll(dbs: list[string]): Task[dict[string, Result[int, string]]] {
+    var outcomes: dict[string, Result[int, string]] = {};
+    for (db in dbs) {
+        try {
+            outcomes[db] = Ok(await backup(db));
+        } catch (IoError as e) {
+            outcomes[db] = Err(e.message);
+        }
+    }
+    return outcomes;
+}
+
+let outcomes = await backupAll(["orders", "legacy-crm", "users", "audit"]);
+var failed = 0;
+for ((db, r) in outcomes.entries()) {
+    match r {
+        Ok(size) => println(i"ok    {$ db $} ({$ size $} KB)"),
+        Err(msg) => {
+            failed = failed + 1;
+            println(i"FAIL  {$ db $}: {$ msg $}");
+        }
+    }
+}
+println(i"{$ outcomes.length() - failed $} succeeded, {$ failed $} failed");
+@@@END
+
+@@@ROW ae9986b1-2d87-56e6-9e48-73268045cbe2
+@@@LOUP_TOPIC session store with TTL purge over a dict
+@@@CHECK run
+@@@INSTRUCTION
+Implement a memory-efficient session store for a chat server: sessions expire after a TTL, expired ones are purged in a single sweep, and touching a session extends it. Keep only the data you need per session.
+@@@EXPLANATION
+Each session is a small struct (`user`, `expiresAt`) stored in a `dict[string, Session]` keyed by token. `touch` writes back a modified copy made with `with (...)`, since structs are values. `sweep` first collects expired tokens with a comprehension and then removes them, so the dict is never changed while it is being iterated. Memory is bounded by live sessions only; the sweep returns how many it freed so the server can log it.
+@@@CODE
+@mode(host.scripted)
+
+struct Session {
+    user: string;
+    expiresAt: int;
+}
+
+let TTL = 300;
+var sessions: dict[string, Session] = {};
+
+func login(edits s: dict[string, Session], token: string, user: string, now: int): void {
+    s[token] = Session(user = user, expiresAt = now + TTL);
+}
+
+func touch(edits s: dict[string, Session], token: string, now: int): bool {
+    match s.get(token) {
+        Some(sess) => {
+            s[token] = sess with (expiresAt = now + TTL);
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+func sweep(edits s: dict[string, Session], now: int): int {
+    let expired = [t for (t, sess) in s.entries() if sess.expiresAt <= now];
+    for (t in expired) {
+        s.remove(t);
+    }
+    return expired.length();
+}
+
+login(edits: sessions, "tk1", "ana", 0);
+login(edits: sessions, "tk2", "ben", 100);
+login(edits: sessions, "tk3", "cy", 200);
+touch(edits: sessions, "tk1", 250);
+println(i"swept at t=420: {$ sweep(edits: sessions, 420) $}");
+for ((t, s) in sessions.entries()) {
+    println(i"{$ t $}: {$ s.user $} until {$ s.expiresAt $}");
+}
+@@@END
+
+@@@ROW b7bd441e-5f07-5333-9835-c6a7e9280883
+@@@LOUP_TOPIC dict persisted as sorted key=value lines with io.fs
+@@@CHECK run
+@@@INSTRUCTION
+Show a high-level example of saving a service's tuning parameters (a dict) to a text file as sorted "key = value" lines with io.fs.writeLines, and loading them back with readLines, so the file diffs cleanly in version control.
+@@@EXPLANATION
+Sorting the keys before writing makes the file independent of the order in which entries were inserted, so two saves of equal settings produce byte-identical files and clean diffs. `io.fs.writeLines` writes one line per element and `readLines` returns them back. Loading skips blanks and `#` comments, splits on the first `=` with `splitN`, and trims both sides. The program saves, reloads, and checks that every key round-trips.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeLines, readLines, remove);
+from system.text import (splitN);
+
+func save(path: string, params: dict[string, string]): void {
+    var keys = params.keys();
+    keys.sort(func(a: string, b: string) => a.compareTo(b));
+    var lines = ["# tuning parameters"];
+    for (k in keys) {
+        lines.push(i"{$ k $} = {$ params[k] $}");
+    }
+    writeLines(path, lines);
+}
+
+func load(path: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    for (line in readLines(path)) {
+        let t = line.trim();
+        if (t.length() == 0 or t.startsWith("#")) {
+            continue;
+        }
+        let kv = splitN(t, "=", 2);
+        out[kv[0].trim()] = kv[1].trim();
+    }
+    return out;
+}
+
+let params = {"tcp.backlog": "1024", "gc.target": "70", "http.timeout": "30s"};
+let path = "b16_tuning.conf";
+save(path, params);
+print(readText(path));
+let back = load(path);
+let ok = params.keys().all(func(k: string) => (back.get(k) ?? "") == params[k]);
+println(i"round trip ok: {$ ok $}");
+remove(path);
+@@@END
+
+@@@ROW baac4177-612a-5dac-b84f-2a04debd2dc0
+@@@LOUP_TOPIC idempotency keys with a set and a response dict
+@@@CHECK run
+@@@INSTRUCTION
+Implement idempotent payment submission for a web API: clients send an Idempotency-Key header, a retry with the same key must return the original response without charging twice, and reusing a key with a different body is an error.
+@@@EXPLANATION
+A `dict[string, (string, string)]` maps each idempotency key to the request body it was first used with and the response that was returned. A new key charges and records both; a repeated key with the same body returns the stored response; a repeated key with a different body is rejected, the safe reading of a client bug. The `charges` counter shows that retries never charge twice. Everything is plain value data, so the store could later be persisted with `system.json`.
+@@@CODE
+@mode(host.scripted)
+
+var seen: dict[string, (string, string)] = {};
+var charges = 0;
+
+func submit(key: string, body: string): string {
+    match seen.get(key) {
+        Some((firstBody, response)) => {
+            if (firstBody != body) {
+                return "422 idempotency key reused with a different request";
+            }
+            return response + " (replayed)";
+        }
+        None => {
+            charges = charges + 1;
+            let response = i"201 charge #{$ charges $} for {$ body $}";
+            seen[key] = (body, response);
+            return response;
+        }
+    }
+}
+
+println(submit("k-abc", "amount=4999"));
+println(submit("k-abc", "amount=4999"));
+println(submit("k-abc", "amount=5999"));
+println(submit("k-def", "amount=100"));
+println(i"total charges: {$ charges $}");
+@@@END
+
+@@@ROW c46cb1ef-8d91-5ff6-85e3-6c8665bd9b10
+@@@LOUP_TOPIC per-path hit counting to find hot keys
+@@@CHECK run
+@@@INSTRUCTION
+Our web server's CPU spikes every few minutes. Show an imperative debugging example that tallies requests per path from a log sample into a dict and prints the top offenders with their share of traffic.
+@@@EXPLANATION
+The tally is a plain loop: split each log line, take the path, and increment `hits[path]` with `get(path) ?? 0`. Turning the dict into `entries()` and sorting by count descending gives the ranking; integer percentages avoid float formatting noise. In the sample, a single polling endpoint accounts for most of the traffic, which is the kind of answer this debugging step is for.
+@@@CODE
+@mode(host.scripted)
+
+let sample = [
+    "GET /api/status 200", "GET /api/status 200", "POST /cart 201",
+    "GET /api/status 200", "GET /img/logo.png 304", "GET /api/status 200",
+    "GET /search?q=tent 200", "GET /api/status 200", "POST /cart 201",
+];
+
+var hits: dict[string, int] = {};
+for (line in sample) {
+    var path = line.split(" ")[1];
+    let q = path.indexOf("?");
+    if (q >= 0) {
+        path = path.substring(0, q);
+    }
+    hits[path] = (hits.get(path) ?? 0) + 1;
+}
+
+var ranked = hits.entries();
+ranked.sort(func(a: (string, int), b: (string, int)) => b.1 - a.1);
+let total = sample.length();
+for ((path, n) in ranked[:3]) {
+    println(i"{$ path $}: {$ n $} requests ({$ n * 100 // total $}%)");
+}
+@@@END

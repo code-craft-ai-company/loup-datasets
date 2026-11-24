@@ -1,0 +1,1516 @@
+@@@ROW 4ec10100-3f4f-5d1c-8bb0-1043065ba304
+@@@LOUP_TOPIC immutable shared tables and memory safety
+@@@CHECK run
+@@@INSTRUCTION
+An e-reader with very little RAM lays out pages on two threads, and both need the same 256-entry glyph-width table. Describe the relationship between immutability, `Sendable` and memory safety that lets both threads share one copy of the table, and wrap it accordingly.
+@@@EXPLANATION
+Memory safety is threatened only when shared memory can change while someone reads it. A table that is built once and never modified cannot be changed by anyone, so any number of threads can read it at the same time without synchronisation. Loup expresses that in the type: a class whose fields are all `let` passes the structural check and may declare `implements Sendable` (§2-1.8.1), and threads capturing it share the one instance by reference instead of each receiving a copy, which is what saves the RAM. If the table could change, its mutable parts would need a synchronising type. The program wraps the widths in such a class and lays out two paragraphs on two threads.
+@@@CODE
+@mode(host.scripted)
+
+class GlyphWidths implements Sendable {
+    let widths: list[int];
+    new() {
+        var w: list[int] = [];
+        for (code in 0..256) {
+            w.push(if (code == 32) { 3 } else { 5 + code % 3 });
+        }
+        this.widths = w;
+    }
+    pub func widthOf(code: int): int {
+        return this.widths[code % 256];
+    }
+}
+
+let glyphs = GlyphWidths();
+
+func lineWidth(codes: list[int]): int {
+    var w = 0;
+    for (c in codes) {
+        w = w + glyphs.widthOf(c);
+    }
+    return w;
+}
+
+let paragraphs = [[72, 101, 108, 108, 111, 32, 119], [84, 104, 101, 32, 101, 110, 100]];
+var hs: list[ThreadHandle[int]] = [];
+for (p in paragraphs) {
+    hs.push(Thread.spawnWith(func(): int { return lineWidth(p); }));
+}
+var i = 0;
+for (h in hs) {
+    println(i"paragraph {$ i $}: {$ h.join() $} px wide (one shared table)");
+    i = i + 1;
+}
+@@@END
+
+@@@ROW 5bc37258-5a64-5e14-a657-817e54ad1327
+@@@LOUP_TOPIC executor-proof shared state for async presence tracking
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: in an async chat-presence service, what's the relationship between the task capture rules and memory safety, and how should the shared "who is online" state be managed so it stays safe if we later run tasks on several threads?
+@@@EXPLANATION
+On a single-threaded executor, tasks may capture anything, because only one task runs at a time; on a multi-threaded executor, task captures must be `Sendable` (§2-1.9.4, Rules 1 and 2), because tasks may then run simultaneously and touch the same memory. Managing presence in a `synchronized class ... implements Sendable` satisfies both: today the lock is uncontended, tomorrow it keeps concurrent tasks from corrupting the set (§3-2.4.13), and the type already passes the stricter capture rule. The service code itself does not change between the two executors. The program marks users online and offline from async tasks and reads the count.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Presence implements Sendable {
+    var online: set[string] = set[string]();
+    pub modifier func set(user: string, isOnline: bool): void {
+        if (isOnline) {
+            this.online.add(user);
+        } else {
+            this.online.remove(user);
+        }
+    }
+    pub modifier func count(): int {
+        return this.online.length();
+    }
+}
+
+async func onEvent(p: Presence, user: string, kind: string): Task[void] {
+    p.set(user, kind == "connect");
+}
+
+let presence = Presence();
+for ((user, kind) in [("ada", "connect"), ("lin", "connect"), ("ada", "disconnect"), ("max", "connect")]) {
+    await onEvent(presence, user, kind);
+}
+println(i"online now: {$ presence.count() $}");
+@@@END
+
+@@@ROW b4b0bda9-f703-5926-9540-cc5e2c949fcf
+@@@LOUP_TOPIC refactoring a progress object to be Sendable for the blocking pool
+@@@CHECK run
+@@@INSTRUCTION
+Low-level refactoring question: our async disk-scrubber passes a `ScrubProgress` object (plain `var` fields) into `spawnBlocking` closures and gets `E_BLOCKING_CAPTURE`. Explain the memory-safety relationship behind that error, and refactor the progress object so the blocking closures can update it directly.
+@@@EXPLANATION
+A `spawnBlocking` closure runs on the blocking thread pool, possibly at the same time as the async code that created it, so a captured object with plain `var` fields could be written by both at once; the rule that such captures must be `Sendable` exists to rule out exactly that race (§2-1.9.3, §2-1.8.1). Copying values out works when the closure only reads, but here the closures must report progress. The refactor changes the object's fields to `let` fields of type `Atomic[int]`, updated with `fetchAdd` (§2-1.8.2), which lets the class declare `implements Sendable` and be captured. The async side reads the same object for status. The program scrubs three disk regions on the blocking pool and reports progress.
+@@@CODE
+@mode(host.scripted)
+
+# Before: class ScrubProgress { pub var blocksChecked: int = 0; pub var badBlocks: int = 0; }
+#   spawnBlocking(func(): int { ... progress.blocksChecked = ... })  -> E_BLOCKING_CAPTURE
+
+class ScrubProgress implements Sendable {
+    pub let blocksChecked: Atomic[int] = Atomic.new(0);
+    pub let badBlocks: Atomic[int] = Atomic.new(0);
+}
+
+func scrubRegion(progressRef: ScrubProgress, start: int, count: int, bad: list[int]): int {
+    var found = 0;
+    for (b in start..start + count) {
+        progressRef.blocksChecked.fetchAdd(1);
+        if (bad.contains(b)) {
+            progressRef.badBlocks.fetchAdd(1);
+            found = found + 1;
+        }
+    }
+    return found;
+}
+
+async func scrub(progressRef: ScrubProgress): Task[int] {
+    let BAD = [7, 130, 131];
+    var total = 0;
+    for (start in [0, 64, 128]) {
+        total = total + await spawnBlocking(func(): int { return scrubRegion(progressRef, start, 64, BAD); });
+        println(i"  status: {$ progressRef.blocksChecked.load() $} blocks checked");
+    }
+    return total;
+}
+
+let progress = ScrubProgress();
+let bad = await scrub(progress);
+println(i"scrub complete: {$ bad $} bad blocks, {$ progress.badBlocks.load() $} recorded");
+@@@END
+
+@@@ROW c58467bd-9e0e-5d50-8a46-73d4c03b3a27
+@@@LOUP_TOPIC data-race freedom by construction in a parallel CLI
+@@@CHECK run
+@@@INSTRUCTION
+I'm parallelising `todo-count`, a CLI that counts TODO/FIXME markers per source file. Describe how Loup's `Sendable` rules relate to memory safety in this tool: what guarantees that two threads can never touch the same memory, and what would break that guarantee?
+@@@EXPLANATION
+Each worker captures the file name and contents as strings, which are `Sendable` values; each thread therefore owns a copy of its input (§2-1.8.1), and the per-marker counts are returned as a struct through `join()` (§2-1.8.3). No memory is reachable from two threads, so data races are impossible by construction, without any lock. What would break the guarantee is sharing mutable state: capturing an ordinary class such as a results accumulator is rejected at compile time (`E_NON_SENDABLE_CAPTURE`), and pushing into a captured list does not even reach the spawner, because the thread has its own copy. The program counts markers in three files.
+@@@CODE
+@mode(host.scripted)
+
+struct MarkerCount {
+    file: string;
+    todo: int;
+    fixme: int;
+}
+
+func countMarkers(file: string, text: string): MarkerCount {
+    var todo = 0;
+    var fixme = 0;
+    for (line in text.split("\n")) {
+        if (line.contains("TODO")) {
+            todo = todo + 1;
+        }
+        if (line.contains("FIXME")) {
+            fixme = fixme + 1;
+        }
+    }
+    return MarkerCount(file = file, todo = todo, fixme = fixme);
+}
+
+let SOURCES: dict[string, string] = {
+    "main.loup": "# TODO: flags\nmain()\n# FIXME: exit code",
+    "util.loup": "func add() {}\n# TODO tests\n# TODO docs",
+    "io.loup": "func read() {}",
+};
+var hs: list[ThreadHandle[MarkerCount]] = [];
+for (f in SOURCES.keys()) {
+    let text = SOURCES[f];
+    hs.push(Thread.spawnWith(func(): MarkerCount { return countMarkers(f, text); }));
+}
+for (h in hs) {
+    let c = h.join();
+    println(i"{$ c.file $}: {$ c.todo $} TODO, {$ c.fixme $} FIXME");
+}
+@@@END
+
+@@@ROW cb91c323-dc4a-5f5d-8bdf-284c65980216
+@@@LOUP_TOPIC Sendable bounds on library entry points
+@@@CHECK run
+@@@INSTRUCTION
+For a background-job library, explain the relationship between generic `T: Sendable` bounds and memory safety: how can the library validate, at its API boundary, that every job payload users submit is safe to process on worker threads?
+@@@EXPLANATION
+The library's `submit[T: Sendable](payload: T, handler: fn(T): string)` declares, in its signature, that payloads must be `Sendable`. The compiler checks the bound at each call site, so a payload type that could lead to shared mutable memory on the worker side, such as an ordinary class instance, is rejected where the user calls `submit`, not deep inside the library (§2-1.8.1). Inside, the library can hand the payload to `Thread.spawnWith` knowing the closure's capture is valid, and the result comes back through `join()`. The bound is the validation: a static contract with no run-time cost. The program submits a struct payload and a string payload.
+@@@CODE
+@mode(host.scripted)
+
+func submit[T: Sendable](payload: T, handler: fn(T): string): string {
+    let worker = Thread.spawnWith(func(): string { return handler(payload); });
+    return worker.join();
+}
+
+struct ResizeJob {
+    image: string;
+    width: int;
+}
+
+func runResize(j: ResizeJob): string {
+    return i"resized {$ j.image $} to {$ j.width $}px";
+}
+
+func runPurge(key: string): string {
+    return i"purged cache key {$ key $}";
+}
+
+println(submit(ResizeJob(image = "banner.png", width = 1200), runResize));
+println(submit("user:42:avatar", runPurge));
+@@@END
+
+@@@ROW d94e01ee-4c00-5867-ae32-800583242437
+@@@LOUP_TOPIC per-thread results instead of a locked shared list
+@@@CHECK run
+@@@INSTRUCTION
+A code review flagged our log-deduplication step: worker threads push "seen" fingerprints into one `synchronized` list, and every push takes the lock. Explain the relationship between memory safety and this refactor: give each thread its own data and merge after joining. Why is the refactored version still memory-safe without the lock?
+@@@EXPLANATION
+The locked list is safe because every access is serialised (§3-2.4.13), but that serialisation is also why it is slow: all threads queue on one lock. The refactor removes the shared list entirely. Each thread receives its chunk as a `Sendable` value (its own copy, §2-1.8.1), deduplicates within the chunk using a local set that no other thread can see, and returns its unique fingerprints through `join()` (§2-1.8.3). The main thread merges the per-thread results after joining. Memory safety holds because no mutable memory is ever reachable from two threads; the guarantee comes from the data flow, not from a lock. The program deduplicates three chunks of log fingerprints.
+@@@CODE
+@mode(host.scripted)
+
+func uniqueInChunk(lines: list[string]): list[string] {
+    var seen: set[string] = set[string]();
+    var out: list[string] = [];
+    for (l in lines) {
+        let fp = l.split(" ")[1];
+        if (not seen.contains(fp)) {
+            seen.add(fp);
+            out.push(fp);
+        }
+    }
+    return out;
+}
+
+let CHUNKS = [
+    ["09:00 E42 disk", "09:01 E42 disk", "09:02 W7 temp"],
+    ["09:03 W7 temp", "09:04 E9 net"],
+    ["09:05 E42 disk", "09:06 I1 boot"],
+];
+var hs: list[ThreadHandle[list[string]]] = [];
+for (c in CHUNKS) {
+    hs.push(Thread.spawnWith(func(): list[string] { return uniqueInChunk(c); }));
+}
+var merged: set[string] = set[string]();
+var order: list[string] = [];
+for (h in hs) {
+    for (fp in h.join()) {
+        if (not merged.contains(fp)) {
+            merged.add(fp);
+            order.push(fp);
+        }
+    }
+}
+println(i"unique fingerprints: {$ order $}");
+@@@END
+
+@@@ROW eff0fcfc-6427-5826-bfe0-d95fdff3458e
+@@@LOUP_TOPIC an explicit Sendable registry replacing module-level mutable state
+@@@CHECK run
+@@@INSTRUCTION
+Our media library registers codecs in a module-level `var codecs: dict[string, string]`, and decoder threads read it. Describe the relationship between that design and memory safety, and refactor it into something maintainable that the compiler can check.
+@@@EXPLANATION
+A module-level `var` can be written from anywhere, including from threads that reach it without capturing it, so the `Sendable` capture check never sees those accesses and nothing prevents a registration from racing with a lookup (§2-1.8.1). The maintainable refactor makes the registry an explicit object: a `synchronized class ... implements Sendable` with `register` and `lookup` methods, created once and passed to the code that needs it. Every access then goes through a `modifier` under the instance lock (§3-2.4.13), every thread that uses it captures it in a way the compiler checks, and tests can create their own registry instead of mutating a global. The program registers codecs and decodes files on threads through the registry.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class CodecRegistry implements Sendable {
+    var codecs: dict[string, string] = {};
+    pub modifier func register(ext: string, codec: string): void {
+        this.codecs[ext] = codec;
+    }
+    pub modifier func lookup(ext: string): Option[string] {
+        return this.codecs.get(ext);
+    }
+}
+
+func decode(registry: CodecRegistry, file: string): string {
+    let ext = file.slice(file.indexOf(".") + 1, file.length());
+    match registry.lookup(ext) {
+        Some(codec) => { return i"{$ file $}: decoded with {$ codec $}"; }
+        None => { return i"{$ file $}: no codec for .{$ ext $}"; }
+    }
+}
+
+let registry = CodecRegistry();
+registry.register("flac", "libflac-1.4");
+registry.register("opus", "libopus-1.5");
+
+var hs: list[ThreadHandle[string]] = [];
+for (f in ["song.flac", "podcast.opus", "clip.wma"]) {
+    hs.push(Thread.spawnWith(func(): string { return decode(registry, f); }));
+}
+for (h in hs) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 0460b333-5840-5e7a-a41a-22a1fb330e22
+@@@LOUP_TOPIC shrinking a synchronized single-int wrapper to an Atomic field
+@@@CHECK run
+@@@LIB_NAME battery
+@@@INSTRUCTION
+Show a concise refactor for a microcontroller where RAM is tight: a `synchronized class` exists only to hold one `int` (the battery-percentage reading) shared by the ADC thread and the display thread. Replace it with the smallest `Sendable` equivalent.
+@@@EXPLANATION
+A single integer read and written whole needs no general lock: an `Atomic[int]` gives indivisible `store` and `load` (§2-1.8.2), and a class whose only field is a `let` atomic can declare `implements Sendable` (§2-1.8.1). The refactored class is two short methods over one cell, so it costs one integer instead of an integer plus an instance lock, and neither thread can block the other. The millivolt-to-percent conversion is the microcontroller's own arithmetic, so it is a pure `percentFromMv` in a `@mode(portable)` library, `battery`, clamped to 0..100 (§1-2.4.7). The synchronized version is kept as a comment for comparison. The program publishes three ADC readings and lets the display read each one.
+@@@LIB
+@mode(portable)
+
+pub const EMPTY_MV: int = 2500;
+pub const SPAN_MV: int = 700;
+
+pub func percentFromMv(mv: int): int {
+    let pct = (mv - EMPTY_MV) * 100 / SPAN_MV;
+    if (pct < 0) {
+        return 0;
+    }
+    if (pct > 100) {
+        return 100;
+    }
+    return pct;
+}
+@@@CODE
+@mode(host.scripted)
+
+from battery import (percentFromMv);
+
+# Before:
+#   synchronized class Battery implements Sendable {
+#       var pct: int = 100;
+#       pub modifier func set(p: int): void { this.pct = p; }
+#       pub modifier func get(): int { return this.pct; }
+#   }
+class Battery implements Sendable {
+    let pct: Atomic[int] = Atomic.new(100);
+
+    pub func set(p: int): void {
+        this.pct.store(p);
+    }
+
+    pub func get(): int {
+        return this.pct.load();
+    }
+}
+
+let battery = Battery();
+for (raw in [3010, 2890, 2650]) {
+    let adc = Thread.spawn(func(): void {
+        battery.set(percentFromMv(raw));
+    });
+    adc.join();
+    let display = Thread.spawnWith(func(): string {
+        return i"battery {$ battery.get() $}%";
+    });
+    println(display.join());
+}
+@@@END
+
+@@@ROW 0e623d46-a1c1-5458-a285-0b6ee260eac1
+@@@LOUP_TOPIC encoding telemetry structs to bytes on a worker thread
+@@@CHECK run
+@@@LIB_NAME telemetry
+@@@INSTRUCTION
+Show an imperative example for a sounding-rocket avionics board: the flight loop produces a telemetry struct every tick, and a separate thread serialises it into a little-endian byte list for the downlink. The flight loop must keep its own struct untouched.
+@@@EXPLANATION
+The telemetry struct contains only integers, so it is implicitly `Sendable` and the encoder thread receives its own copy (§2-1.8.1); the flight loop can keep updating its struct for the next tick while the encoder works on the snapshot it was given. The frame layout is avionics firmware, so it lives in a `@mode(portable)` library, `telemetry`: `frameByte(t, i)` answers "what is byte `i` of this frame", with each field written as a fixed number of little-endian bytes by shifting and masking, which keeps the layout explicit and needs no list (§1-2.4.7). The encoder thread in the harness collects the `FRAME_LEN` bytes and returns them through `join()`. Fixed field widths mean every frame has the same length, which the ground station relies on. The program encodes two ticks of telemetry.
+@@@LIB
+@mode(portable)
+
+pub const SYNC: int = 0xA5;
+pub const FRAME_LEN: int = 9;
+
+pub struct Telemetry {
+    pub let tick: int;
+    pub let altitudeM: int;
+    pub let accelMilliG: int;
+}
+
+pub func leByte(value: int, index: int): int {
+    return (value >> (8 * index)) & 0xFF;
+}
+
+pub func frameByte(t: Telemetry, i: int): int {
+    if (i == 0) {
+        return SYNC;
+    }
+    if (i < 3) {
+        return leByte(t.tick, i - 1);
+    }
+    if (i < 7) {
+        return leByte(t.altitudeM, i - 3);
+    }
+    return leByte(t.accelMilliG, i - 7);
+}
+@@@CODE
+@mode(host.scripted)
+
+from telemetry import (FRAME_LEN, Telemetry, frameByte);
+
+func encode(t: Telemetry): list[int] {
+    var frame: list[int] = [];
+    for (i in 0..FRAME_LEN) {
+        frame.push(frameByte(t, i));
+    }
+    return frame;
+}
+
+var current = Telemetry(tick = 0, altitudeM = 0, accelMilliG = 1000);
+for ((tick, altitude, accel) in [(1, 120, 9800), (2, 1340, 7600)]) {
+    current = Telemetry(tick = tick, altitudeM = altitude, accelMilliG = accel);
+    let snapshot = current;
+    let encoder = Thread.spawnWith(func(): list[int] { return encode(snapshot); });
+    println(i"tick {$ current.tick $}: {$ encoder.join() $}");
+}
+@@@END
+
+@@@ROW 12217b75-900c-516c-827e-d4ef68e66480
+@@@LOUP_TOPIC sampling under overload with an Atomic arrival counter
+@@@CHECK run
+@@@INSTRUCTION
+Our soil-sensor network can burst far more readings than a constrained gateway can store. Show an example that handles bursts scalably: an `Atomic[int]` counts arrivals, and once the store is half full only every 4th reading is kept, so memory stays bounded while the burst is still represented.
+@@@EXPLANATION
+Every arriving reading increments an `Atomic[int]` arrival counter with `fetchAdd(1)`, which hands each reading a unique ticket regardless of which receiver thread it came in on (§2-1.8.2). The store is a `synchronized class ... implements Sendable` with a hard capacity (§3-2.4.13); once it is half full, a reading is kept only if its ticket is a multiple of 4, so the rest of the burst is down-sampled instead of either overflowing memory or losing the tail entirely. The decision uses the ticket, not a second read of shared state, so concurrent receivers agree on which readings to keep. The program receives a burst of 20 readings on two threads into a 6-slot store; the second receiver starts after the first finishes so the kept readings are reproducible (with overlapping receivers, which readings survive depends on scheduling).
+@@@CODE
+@mode(host.scripted)
+
+let arrivals = Atomic.new(0);
+
+synchronized class ReadingStore implements Sendable {
+    var kept: list[int] = [];
+    let capacity: int = 6;
+    pub modifier func offer(ticket: int, value: int): bool {
+        if (this.kept.length() >= this.capacity) {
+            return false;
+        }
+        if (this.kept.length() >= this.capacity / 2 and ticket % 4 != 0) {
+            return false;
+        }
+        this.kept.push(value);
+        return true;
+    }
+    pub modifier func values(): list[int] {
+        return this.kept;
+    }
+}
+
+let store = ReadingStore();
+
+func receive(values: list[int]): void {
+    for (v in values) {
+        let ticket = arrivals.fetchAdd(1);
+        store.offer(ticket, v);
+    }
+}
+
+let r1 = Thread.spawn(func(): void { receive([31, 32, 33, 34, 35, 36, 37, 38, 39, 40]); });
+r1.join();
+let r2 = Thread.spawn(func(): void { receive([50, 51, 52, 53, 54, 55, 56, 57, 58, 59]); });
+r2.join();
+println(i"arrivals: {$ arrivals.load() $}, stored: {$ store.values() $}");
+@@@END
+
+@@@ROW 32a05d86-d40c-572e-805e-dd3de5214fcb
+@@@LOUP_TOPIC an idiomatic Sendable configuration type for a control thread
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic way to design the configuration that a thermostat's UI thread hands to its control thread on a device with tight memory: modes as an enum, setpoints as integers, a schedule as a small list, all passed as one value.
+@@@EXPLANATION
+Composing the configuration from an enum (`Mode`), integers and a short list of `Period` structs makes the whole `ThermostatConfig` implicitly `Sendable` (§2-1.8.1), so the UI thread can hand a new configuration to the control thread as a value and the control thread receives its own copy; the UI can keep editing its draft without disturbing the controller. Integers in tenths of a degree keep the type small and fixed-size. The control thread computes the target temperature for the current hour with an exhaustive `match` on the mode. The program sends two configurations to the control thread.
+@@@CODE
+@mode(host.scripted)
+
+enum Mode {
+    Off,
+    Heat,
+    Eco(int),
+}
+
+struct Period {
+    fromHour: int;
+    toHour: int;
+    setpointDeci: int;
+}
+
+struct ThermostatConfig {
+    mode: Mode;
+    defaultDeci: int;
+    schedule: list[Period];
+}
+
+func targetFor(cfg: ThermostatConfig, hour: int): string {
+    return match cfg.mode {
+        Mode.Off => "heating off",
+        Mode.Eco(offset) => i"eco target {$ cfg.defaultDeci - offset $}",
+        Mode.Heat => {
+            var t = cfg.defaultDeci;
+            for (p in cfg.schedule) {
+                if (hour >= p.fromHour and hour < p.toHour) {
+                    t = p.setpointDeci;
+                }
+            }
+            i"heat target {$ t $}"
+        },
+    };
+}
+
+let configs = [
+    ThermostatConfig(
+        mode = Mode.Heat,
+        defaultDeci = 190,
+        schedule = [
+            Period(fromHour = 6, toHour = 9, setpointDeci = 215),
+            Period(fromHour = 17, toHour = 22, setpointDeci = 210)
+        ]
+    ),
+    ThermostatConfig(mode = Mode.Eco(20), defaultDeci = 190, schedule = []),
+];
+for (cfg in configs) {
+    let control = Thread.spawnWith(func(): string { return targetFor(cfg, 7); });
+    println(i"at 07:00 -> {$ control.join() $}");
+}
+@@@END
+
+@@@ROW 44dc70d2-816a-5b88-938b-e753da2fe8a8
+@@@LOUP_TOPIC moving a byte-level checksum off the event loop
+@@@CHECK run
+@@@HOST_SIDE the firmware-update server is host software that receives and verifies uploaded images; it never runs on a device
+@@@INSTRUCTION
+Show a low-level optimisation for an async firmware-update server: verifying an uploaded image's Fletcher-16 checksum blocks the event loop. Move the byte loop to `spawnBlocking` with a `Sendable` byte list and keep the async handler responsive.
+@@@EXPLANATION
+A tight loop over every byte of an image is synchronous work: inside an async handler it holds the event loop for its whole duration. `spawnBlocking` runs it on the blocking pool instead and gives back a `Task[int]` to await (§2-1.9.3). The closure captures only the byte list, a `list[int]` that is `Sendable` (§2-1.8.1), so the pool thread works on its own copy and the handler's data stays untouched. The checksum function itself is the same low-level loop as before; only where it runs changes. The program verifies two uploads, one of which was corrupted in transit.
+@@@CODE
+@mode(host.scripted)
+
+func fletcher16(data: list[int]): int {
+    var sum1 = 0;
+    var sum2 = 0;
+    for (b in data) {
+        sum1 = (sum1 + b) % 255;
+        sum2 = (sum2 + sum1) % 255;
+    }
+    return sum2 * 256 + sum1;
+}
+
+async func verifyUpload(name: string, bytes: list[int], expected: int): Task[string] {
+    let image = bytes;
+    let actual = await spawnBlocking(func(): int { return fletcher16(image); });
+    if (actual == expected) {
+        return i"{$ name $}: checksum {$ actual $} ok";
+    }
+    return i"{$ name $}: checksum {$ actual $} != {$ expected $}, rejecting";
+}
+
+let good = [0x01, 0x02, 0x03, 0x04, 0x05];
+let expected = fletcher16(good);
+println(await verifyUpload("fw-2.4.1.bin", good, expected));
+println(await verifyUpload("fw-2.4.1-corrupt.bin", [0x01, 0x02, 0x07, 0x04, 0x05], expected));
+@@@END
+
+@@@ROW 4dbf164d-3b1e-510b-ba30-ef3d483190d9
+@@@LOUP_TOPIC validating calibration in a background thread and publishing a version
+@@@CHECK run
+@@@LIB_NAME pressurecal
+@@@INSTRUCTION
+Show a thread-safe example for a pressure-sensor module: a background thread validates a candidate calibration (a struct of coefficients) while measurements continue, and only a validated calibration is published, by bumping an `Atomic[int]` version that the measurement thread checks.
+@@@EXPLANATION
+The candidate calibration is a struct of integers, so the validator thread receives its own `Sendable` copy (§2-1.8.1) and the measurement side cannot see a half-checked candidate. Published calibrations live in an append-only `synchronized` store (§3-2.4.13), and an `Atomic[int]` holds the index of the one in force (§2-1.8.2): publishing means appending and then storing the new index, and the measurement code reads the index once per sample and uses that calibration. The struct, its `validate` rules and the `apply` formula are the sensor module's firmware, so they live in a `@mode(portable)` library, `pressurecal`, with faults as an enum the harness formats (§1-2.4.7). A candidate that fails validation is never appended, so it can never be used. The program validates one bad and one good candidate while computing pressures.
+@@@LIB
+@mode(portable)
+
+pub struct Calibration {
+    pub let offset: int;
+    pub let gainMilli: int;
+}
+
+pub enum CalFault { GainOutOfRange(int), OffsetOutOfRange(int) }
+
+pub func validate(c: Calibration): Option[CalFault] {
+    if (c.gainMilli < 900 or c.gainMilli > 1100) {
+        return Some(CalFault.GainOutOfRange(c.gainMilli));
+    }
+    if (c.offset < -50 or c.offset > 50) {
+        return Some(CalFault.OffsetOutOfRange(c.offset));
+    }
+    return None;
+}
+
+pub func apply(c: Calibration, raw: int): int {
+    return (raw + c.offset) * c.gainMilli / 1000;
+}
+@@@CODE
+@mode(host.scripted)
+
+from pressurecal import (Calibration, CalFault, validate, apply);
+
+synchronized class CalStore implements Sendable {
+    var versions: list[Calibration] = [Calibration(offset = 0, gainMilli = 1000)];
+    pub modifier func append(c: Calibration): int {
+        this.versions.push(c);
+        return this.versions.length() - 1;
+    }
+    pub modifier func get(i: int): Calibration {
+        return this.versions[i];
+    }
+}
+
+let store = CalStore();
+let active = Atomic.new(0);
+
+func problemText(fault: CalFault): string {
+    return match fault {
+        CalFault.GainOutOfRange(g) => i"gain {$ g $} outside 900..1100",
+        CalFault.OffsetOutOfRange(o) => i"offset {$ o $} outside -50..50",
+    };
+}
+
+func measure(raw: int): int {
+    let c = store.get(active.load());
+    let pressure = apply(c, raw);
+    return pressure;
+}
+
+println(i"pressure: {$ measure(1013) $} hPa");
+for (candidate in [Calibration(offset = 12, gainMilli = 1500), Calibration(offset = -8, gainMilli = 1012)]) {
+    let validator = Thread.spawnWith(func(): Option[CalFault] { return validate(candidate); });
+    match validator.join() {
+        None => {
+            active.store(store.append(candidate));
+            println(i"calibration v{$ active.load() $} published");
+        },
+        Some(fault) => println(i"candidate rejected: {$ problemText(fault) $}"),
+    }
+    println(i"pressure: {$ measure(1013) $} hPa");
+}
+@@@END
+
+@@@ROW 4f9dd602-306d-579f-a354-aa81bd9e53e8
+@@@LOUP_TOPIC debugging per-thread copies of a captured template dictionary
+@@@CHECK run
+@@@INSTRUCTION
+Show how to debug and fix a memory issue on our web server: each rendering thread's closure captures the whole `templates` dictionary (hundreds of entries), and memory grows with the number of concurrent renders. I'd like the fixed version to share one copy.
+@@@EXPLANATION
+A captured `dict` is a `Sendable` value, and §2-1.8.1 specifies that each thread receives a copy, so with N concurrent renders the server holds N copies of the template set: that is the growth. The fix keeps the templates in one object that threads share by reference: a class with a single `let` field holding the dictionary, which may declare `implements Sendable` because the field never changes. Each render closure then captures that object plus the page name, so per-thread memory no longer depends on the size of the template set. The program renders three pages from one shared template store; the copying capture is shown as a comment.
+@@@CODE
+@mode(host.scripted)
+
+# Before: Thread.spawnWith(func(): string { return render(templates, page); })
+#   copies the whole `templates` dict into every rendering thread.
+
+class TemplateStore implements Sendable {
+    let byName: dict[string, string];
+    new(byName: dict[string, string]) {
+        this.byName = byName;
+    }
+    pub func get(name: string): string {
+        return this.byName.get(name) ?? "<p>missing template</p>";
+    }
+}
+
+let store = TemplateStore({
+    "home": "<h1>Welcome</h1>",
+    "cart": "<h1>Your cart</h1>",
+    "checkout": "<h1>Checkout</h1>",
+});
+
+func render(page: string): string {
+    return store.get(page) + "<!-- rendered " + page + " -->";
+}
+
+var hs: list[ThreadHandle[string]] = [];
+for (page in ["home", "checkout", "orders"]) {
+    hs.push(Thread.spawnWith(func(): string { return render(page); }));
+}
+for (h in hs) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 50dcb7b6-bc87-5bfc-9d7e-4275776fbab1
+@@@LOUP_TOPIC per-sensor Sendable state objects with atomic fields
+@@@CHECK run
+@@@INSTRUCTION
+Show a scalable way to manage state for 8 rain gauges on a field station with little RAM: each gauge has a tip count and a last-tip timestamp updated by interrupt threads, and a reporting thread reads all of them. Avoid one global lock.
+@@@EXPLANATION
+Give each gauge its own small `Sendable` object: a class whose fields are a `let` id and two `Atomic[int]` cells (§2-1.8.1, §2-1.8.2). Interrupt threads update only their gauge's atomics with `fetchAdd` and `store`, so updates to different gauges never contend, and adding gauges adds objects rather than contention on a shared lock. The gauges live in a list built at start-up and never modified, so the list itself needs no synchronisation. The reporting thread reads each gauge's atomics with `load()`. The program records tips on three gauges from interrupt threads, run in arrival order so each gauge's last tip time is the latest one, and prints a report.
+@@@CODE
+@mode(host.scripted)
+
+class RainGauge implements Sendable {
+    pub let id: int;
+    pub let tips: Atomic[int] = Atomic.new(0);
+    pub let lastTipSec: Atomic[int] = Atomic.new(-1);
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+var gauges: list[RainGauge] = [];
+for (i in 0..8) {
+    gauges.push(RainGauge(i));
+}
+
+func onTip(gauge: int, atSec: int): void {
+    gauges[gauge].tips.fetchAdd(1);
+    gauges[gauge].lastTipSec.store(atSec);
+}
+
+for ((gauge, atSec) in [(2, 10), (2, 14), (5, 11), (7, 30), (2, 41)]) {
+    let isr = Thread.spawn(func(): void { onTip(gauge, atSec); });
+    isr.join();
+}
+let report = Thread.spawnWith(func(): list[string] {
+    var lines: list[string] = [];
+    for (g in gauges) {
+        if (g.tips.load() > 0) {
+            lines.push(i"gauge {$ g.id $}: {$ g.tips.load() * 2 $} x 0.1 mm, last tip t={$ g.lastTipSec.load() $}s");
+        }
+    }
+    return lines;
+});
+for (l in report.join()) {
+    println(l);
+}
+@@@END
+
+@@@ROW 512394df-92a8-59c4-9e8b-d8369fe85e47
+@@@LOUP_TOPIC robust download orchestration with Sendable outcome values
+@@@CHECK run
+@@@INSTRUCTION
+Show how a `fetch-mirrors` CLI can orchestrate downloads robustly: one thread per mirror, each trying up to 3 times, and every thread returning an outcome value (succeeded after N tries, or failed with a reason) so the CLI can print a complete summary even when some mirrors are down.
+@@@EXPLANATION
+Each thread returns a `DownloadOutcome` enum whose payloads are strings and integers, so it is implicitly `Sendable` and travels back through `join()` (§2-1.8.1, §2-1.8.3). Retries happen inside the thread with its own counter, so threads share nothing. Expected network failures are caught inside the thread and turned into an outcome value instead of an exception, which means every thread completes and every mirror appears in the summary; an unexpected exception would still surface from `join()`. The CLI then uses an exhaustive `match` to print the summary and compute the exit status. The program fetches from three mirrors, one flaky and one down.
+@@@CODE
+@mode(host.scripted)
+
+enum DownloadOutcome {
+    Succeeded(string, int),
+    Failed(string, string),
+}
+
+class NetError : Exception {}
+
+func fetchOnce(mirror: string, tryNo: int): int {
+    if (mirror.startsWith("down.")) {
+        throw NetError("connection refused");
+    }
+    if (mirror.startsWith("flaky.") and tryNo < 3) {
+        throw NetError("timeout");
+    }
+    return 4096;
+}
+
+func download(mirror: string): DownloadOutcome {
+    var last = "";
+    for (tryNo in 1..4) {
+        try {
+            fetchOnce(mirror, tryNo);
+            return DownloadOutcome.Succeeded(mirror, tryNo);
+        } catch (NetError as e) {
+            last = e.message;
+        }
+    }
+    return DownloadOutcome.Failed(mirror, last);
+}
+
+var hs: list[ThreadHandle[DownloadOutcome]] = [];
+for (m in ["eu.mirror.example", "flaky.mirror.example", "down.mirror.example"]) {
+    hs.push(Thread.spawnWith(func(): DownloadOutcome { return download(m); }));
+}
+var failures = 0;
+for (h in hs) {
+    match h.join() {
+        DownloadOutcome.Succeeded(m, tries) => println(i"ok   {$ m $} (attempt {$ tries $})"),
+        DownloadOutcome.Failed(m, why) => {
+            failures = failures + 1;
+            println(i"FAIL {$ m $}: {$ why $} after 3 attempts");
+        },
+    }
+}
+println(i"exit status {$ if (failures == 0) { 0 } else { 2 } $}");
+@@@END
+
+@@@ROW 514c67de-9f2e-55f8-a154-a6a2b604c036
+@@@LOUP_TOPIC async children that offload CPU work with Sendable inputs
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level orchestration for an async map-tile service: an `await group` spawns one child task per tile, and each child offloads its rasterisation to `spawnBlocking`, passing only a `Sendable` tile description. Results are collected for the response.
+@@@EXPLANATION
+The group gives the structure: one child per tile, and the response is assembled only after every child has finished (§2-1.2). Inside a child, the CPU-heavy rasterisation goes to `spawnBlocking`, whose closure may capture only `Sendable` values (§2-1.9.3, §2-1.8.1); the tile is described by a struct of integers, so it qualifies, and the blocking thread gets its own copy. Children record their results in a `synchronized class ... implements Sendable` collector keyed by tile, so the order in which they finish does not matter (§3-2.4.13). The program renders a 2x2 block of tiles.
+@@@CODE
+@mode(host.scripted)
+
+struct TileId {
+    zoom: int;
+    x: int;
+    y: int;
+}
+
+func rasterize(t: TileId): int {
+    var ink = 0;
+    for (px in 0..16) {
+        ink = ink + (t.x * 7 + t.y * 13 + px * t.zoom) % 5;
+    }
+    return ink;
+}
+
+synchronized class TileResults implements Sendable {
+    var byKey: dict[string, int] = {};
+    pub modifier func put(key: string, ink: int): void {
+        this.byKey[key] = ink;
+    }
+    pub modifier func get(key: string): Option[int] {
+        return this.byKey.get(key);
+    }
+}
+
+async func renderTile(t: TileId, results: TileResults): Task[void] {
+    let tile = t;
+    let ink = await spawnBlocking(func(): int { return rasterize(tile); });
+    results.put(i"{$ t.zoom $}/{$ t.x $}/{$ t.y $}", ink);
+}
+
+async func renderBlock(zoom: int, x0: int, y0: int): Task[void] {
+    let results = TileResults();
+    await group {
+        for (dx in 0..2) {
+            for (dy in 0..2) {
+                spawn renderTile(TileId(zoom = zoom, x = x0 + dx, y = y0 + dy), results);
+            }
+        }
+    }
+    for (dy in 0..2) {
+        for (dx in 0..2) {
+            let key = i"{$ zoom $}/{$ x0 + dx $}/{$ y0 + dy $}";
+            match results.get(key) {
+                Some(ink) => { println(i"tile {$ key $}: ink {$ ink $}"); }
+                None => { println(i"tile {$ key $}: missing"); }
+            }
+        }
+    }
+}
+
+await renderBlock(12, 2140, 1390);
+@@@END
+
+@@@ROW 52ff7194-8a67-599d-b037-eaea14e657ad
+@@@LOUP_TOPIC custom exceptions carrying Sendable context across join
+@@@CHECK run
+@@@INSTRUCTION
+In production, our batch payout job runs each merchant's payout on its own thread. When one fails, the operator needs the merchant id, the amount and the failing step, not just a message. Show a robust way to handle that across the thread boundary.
+@@@EXPLANATION
+Define a custom exception class whose fields carry the context as plain values: a `PayoutFailed` with `merchantId`, `amountCents` and `step`. An exception escaping a `Thread.spawnWith` body is rethrown by `join()` in the joining thread with its type and fields intact (§2-1.8.3), so the operator code can catch `PayoutFailed` specifically and print or record exactly what failed. Keeping the context as integers and strings, rather than references to the worker's objects, means nothing from the worker's state is needed after it has finished. The job continues with the other merchants, and the totals reflect only successful payouts. The program pays three merchants, one of whose bank details fail verification.
+@@@CODE
+@mode(host.scripted)
+
+class PayoutFailed : Exception {
+    pub let merchantId: int;
+    pub let amountCents: int;
+    pub let step: string;
+    new(message: string, merchantId: int, amountCents: int, step: string) {
+        super(message);
+        this.merchantId = merchantId;
+        this.amountCents = amountCents;
+        this.step = step;
+    }
+}
+
+struct Payout {
+    merchantId: int;
+    amountCents: int;
+    iban: string;
+}
+
+func runPayout(p: Payout): int {
+    if (not p.iban.startsWith("DE") or p.iban.length() != 22) {
+        throw PayoutFailed("IBAN failed verification", p.merchantId, p.amountCents, "verify-bank");
+    }
+    return p.amountCents;
+}
+
+let payouts = [
+    Payout(merchantId = 301, amountCents = 125000, iban = "DE89370400440532013000"),
+    Payout(merchantId = 302, amountCents = 9900, iban = "XX00"),
+    Payout(merchantId = 303, amountCents = 47050, iban = "DE02120300000000202051"),
+];
+var hs: list[ThreadHandle[int]] = [];
+for (p in payouts) {
+    hs.push(Thread.spawnWith(func(): int { return runPayout(p); }));
+}
+var paid = 0;
+for (h in hs) {
+    try {
+        paid = paid + h.join();
+    } catch (PayoutFailed as e) {
+        println(
+            i"merchant {$ e.merchantId $}: {$ e.amountCents $} cents not paid, step '{$ e.step $}': {$ e.message $}"
+        );
+    }
+}
+println(i"paid out {$ paid $} cents");
+@@@END
+
+@@@ROW 5e42b019-c32e-5215-a50b-d2474b984fd4
+@@@LOUP_TOPIC compact per-slot connection state in a list of atomics
+@@@CHECK run
+@@@INSTRUCTION
+Our WebSocket gateway keeps a full object per connection just to track bytes sent and a state code. Show a memory-efficient example that manages per-connection state for a fixed number of slots with two `Atomic[int]` cells per slot, shared safely with the I/O threads.
+@@@EXPLANATION
+For a fixed number of connection slots, the per-connection state can be two integers: a state code and a byte counter. Storing them as two lists of `Atomic[int]` in a class with `let` fields gives a compact, shareable table: the class declares `implements Sendable` (§2-1.8.1), I/O threads update only their slot's cells with `store` and `fetchAdd` (§2-1.8.2), and slots never contend with each other. Opening a connection claims a free slot with `compareExchange(FREE, OPEN)` on its state cell, so two accepts cannot take the same slot, and returns `None` when every slot is taken. The program opens three connections, sends data from I/O threads, closes one and reuses its slot.
+@@@CODE
+@mode(host.scripted)
+
+let FREE = 0;
+let OPEN = 1;
+let CLOSING = 2;
+
+class SlotTable implements Sendable {
+    pub let state: list[Atomic[int]];
+    pub let bytesSent: list[Atomic[int]];
+    new(n: int) {
+        var s: list[Atomic[int]] = [];
+        var b: list[Atomic[int]] = [];
+        for (i in 0..n) {
+            s.push(Atomic.new(FREE));
+            b.push(Atomic.new(0));
+        }
+        this.state = s;
+        this.bytesSent = b;
+    }
+    pub func open(): Option[int] {
+        for (i in 0..this.state.length()) {
+            let (ok, seen) = this.state[i].compareExchange(FREE, OPEN);
+            if (ok) {
+                this.bytesSent[i].store(0);
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    pub func close(slot: int): void {
+        this.state[slot].store(CLOSING);
+        this.state[slot].store(FREE);
+    }
+}
+
+let table = SlotTable(4);
+let a = table.open().unwrap();
+let b = table.open().unwrap();
+let c = table.open().unwrap();
+var io: list[Thread] = [];
+for ((slot, bytes) in [(a, 512), (b, 128), (a, 2048), (c, 64)]) {
+    io.push(Thread.spawn(func(): void { table.bytesSent[slot].fetchAdd(bytes); }));
+}
+for (t in io) {
+    t.join();
+}
+for (slot in [a, b, c]) {
+    println(i"slot {$ slot $}: {$ table.bytesSent[slot].load() $} bytes sent");
+}
+table.close(b);
+match table.open() {
+    Some(slot) => { println(i"slot {$ b $} closed; next connection gets slot {$ slot $}"); }
+    None => { println(i"slot {$ b $} closed; no free slot"); }
+}
+@@@END
+
+@@@ROW 6ae1d122-f281-5e1c-9685-d26f992c1e6f
+@@@LOUP_TOPIC a fixed-size latest-value store shared across threads
+@@@CHECK run
+@@@INSTRUCTION
+Implement a memory-efficient "latest value per channel" store for a 4-channel data acquisition board: sampler threads overwrite their channel's latest reading, a logger thread reads all channels at once, and the store must never allocate after start-up.
+@@@EXPLANATION
+The store is a `synchronized class ... implements Sendable` holding one `list[int]` with exactly four entries, created in the declaration and only ever updated in place (§2-1.8.1, §3-2.4.13). `put(channel, value)` overwrites one entry and `snapshot()` copies all four under the same lock, so the logger always receives a consistent set of latest values, never two channels from different moments of an update. Nothing grows: overwriting replaces, and the snapshot's size is fixed. Samplers on different channels serialise only for the instant of the overwrite. The program has two sampler threads update channels and the logger read twice.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class LatestValues implements Sendable {
+    var values: list[int] = [0, 0, 0, 0];
+    var updates: int = 0;
+    pub modifier func put(channel: int, v: int): void {
+        this.values[channel] = v;
+        this.updates = this.updates + 1;
+    }
+    pub modifier func snapshot(): list[int] {
+        return [this.values[0], this.values[1], this.values[2], this.values[3]];
+    }
+    pub modifier func updateCount(): int {
+        return this.updates;
+    }
+}
+
+let latest = LatestValues();
+let s1 = Thread.spawn(func(): void {
+    latest.put(0, 1021);
+    latest.put(1, 998);
+});
+let s2 = Thread.spawn(func(): void { latest.put(3, 450); });
+s1.join();
+s2.join();
+let logger = Thread.spawnWith(func(): list[int] { return latest.snapshot(); });
+println(i"log: {$ logger.join() $}");
+latest.put(0, 1030);
+println(i"log: {$ latest.snapshot() $} after {$ latest.updateCount() $} updates");
+@@@END
+
+@@@ROW 817cf61f-1c91-5374-ace8-b1f01dc59b34
+@@@LOUP_TOPIC parallel page verification with Sendable page descriptors
+@@@CHECK run
+@@@INSTRUCTION
+Show a scalable example for a toy kernel's memory-integrity check: pages are described by `Sendable` structs (address and expected checksum), a pool of threads verifies slices of them in parallel, and the result lists every corrupt page address in order.
+@@@EXPLANATION
+Page descriptors are structs of integers, so they are implicitly `Sendable` and each verifier thread receives its own copy of its slice (§2-1.8.1). The page contents live in an immutable `Sendable` class shared by reference, so the verifiers read the same memory image without copying it and without locks, since nobody writes it during the check. Each thread returns the addresses of the corrupt pages in its slice through `join()` (§2-1.8.3); joining in slice order and concatenating keeps the final list in address order. Scaling to more pages or threads means more slices, with no extra synchronisation. The program verifies six pages with three threads.
+@@@CODE
+@mode(host.scripted)
+
+struct PageDesc {
+    addr: int;
+    expected: int;
+}
+
+class MemoryImage implements Sendable {
+    pub let pages: dict[int, list[int]];
+    new(pages: dict[int, list[int]]) {
+        this.pages = pages;
+    }
+}
+
+func checksum(words: list[int]): int {
+    var c = 0;
+    for (w in words) {
+        c = (c * 17 + w) % 65521;
+    }
+    return c;
+}
+
+let image = MemoryImage({
+    0x1000: [1, 2, 3], 0x2000: [4, 5, 6], 0x3000: [7, 8, 9],
+    0x4000: [9, 9, 9], 0x5000: [0, 0, 1], 0x6000: [5, 5, 5],
+});
+var descs: list[PageDesc] = [];
+for (addr in [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000]) {
+    var expected = checksum(image.pages[addr]);
+    if (addr == 0x2000 or addr == 0x5000) {
+        expected = expected + 1;
+    }
+    descs.push(PageDesc(addr = addr, expected = expected));
+}
+
+var hs: list[ThreadHandle[list[int]]] = [];
+for (start in [0, 2, 4]) {
+    let slice = descs.slice(start, start + 2);
+    hs.push(Thread.spawnWith(func(): list[int] {
+        return slice
+            .filter(func(d: PageDesc) => checksum(image.pages[d.addr]) != d.expected)
+            .map(func(d: PageDesc) => d.addr);
+    }));
+}
+var corrupt: list[int] = [];
+for (h in hs) {
+    for (a in h.join()) {
+        corrupt.push(a);
+    }
+}
+println(i"corrupt pages at: {$ corrupt $}");
+@@@END
+
+@@@ROW 89c8c48e-5e8d-5922-9174-6ef6dce6f037
+@@@LOUP_TOPIC debugging unbounded growth of a shared results collector
+@@@CHECK run
+@@@INSTRUCTION
+In production, memory in our metrics agent grows all day. Workers push sample batches into a `synchronized` collector that the exporter reads with `items()` but never clears. Show how to debug that growth and fix it with a drain operation.
+@@@EXPLANATION
+The collector is correctly synchronised, a `synchronized class ... implements Sendable` (§3-2.4.13), so this is not a race but a lifetime bug: `items()` returns everything collected so far and leaves it in place, so each export reads the whole history and the history never shrinks. A cheap debugging aid is to have the collector report its size after each export; a size that only grows confirms the leak. The fix is a `drain()` method that returns the pending items and clears them in the same `modifier` call, so an item pushed after the drain starts the next batch and none is exported twice or lost. The program runs three export cycles with the leaky reader and then with `drain()`, printing each drained batch sorted because the push order within a cycle depends on scheduling.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Collector implements Sendable {
+    var pending: list[int] = [];
+    pub modifier func push(v: int): void {
+        this.pending.push(v);
+    }
+    pub modifier func items(): list[int] {
+        return this.pending;
+    }
+    pub modifier func drain(): list[int] {
+        let out = this.pending;
+        this.pending = [];
+        return out;
+    }
+    pub modifier func size(): int {
+        return this.pending.length();
+    }
+}
+
+func cycle(c: Collector, batch: list[int]): void {
+    var ts: list[Thread] = [];
+    for (v in batch) {
+        ts.push(Thread.spawn(func(): void { c.push(v); }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+}
+
+let leaky = Collector();
+for (round in 0..3) {
+    cycle(leaky, [round * 10 + 1, round * 10 + 2]);
+    let exported = leaky.items();
+    println(i"leaky export {$ round $}: {$ exported.length() $} items, collector size {$ leaky.size() $}");
+}
+let fixed = Collector();
+for (round in 0..3) {
+    cycle(fixed, [round * 10 + 1, round * 10 + 2]);
+    var exported = fixed.drain();
+    exported.sort(func(x: int, y: int) => x - y);
+    println(i"drained export {$ round $}: {$ exported $}, collector size {$ fixed.size() $}");
+}
+@@@END
+
+@@@ROW 8d7fb2cb-bf7e-51c6-99ac-41a6d9830740
+@@@LOUP_TOPIC serialising response headers on a writer thread
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level example for an HTTP/1.1 server where the handler produces a `Sendable` response-head struct and a writer thread serialises it to the exact byte string (status line, headers, blank line), computing `Content-Length` from the body.
+@@@EXPLANATION
+The handler fills in a `ResponseHead` struct of a status code, a reason phrase, a list of header pairs and the body text; all its fields are `Sendable`, so the writer thread receives its own copy (§2-1.8.1) and the handler can move on to the next request. The writer serialises it imperatively: the status line, each header as `Name: value`, the computed `Content-Length` (the body's length in bytes), and the blank line, joined with CRLF. Doing the serialisation on the writer from a value means the bytes on the wire always match one consistent head. The program serialises two responses and prints them with the CRLFs made visible.
+@@@CODE
+@mode(host.scripted)
+
+struct Header {
+    name: string;
+    value: string;
+}
+
+struct ResponseHead {
+    status: int;
+    reason: string;
+    headers: list[Header];
+    body: string;
+}
+
+let CRLF = "\r\n";
+
+func serialize(r: ResponseHead): string {
+    var lines: list[string] = ["HTTP/1.1 " + str(r.status) + " " + r.reason];
+    for (h in r.headers) {
+        lines.push(h.name + ": " + h.value);
+    }
+    lines.push("Content-Length: " + str(r.body.byteLength()));
+    lines.push("");
+    return lines.join(CRLF) + CRLF + r.body;
+}
+
+let responses = [
+    ResponseHead(
+        status = 200,
+        reason = "OK",
+        headers = [Header(name = "Content-Type", value = "text/plain")],
+        body = "pong"
+    ),
+    ResponseHead(status = 404, reason = "Not Found", headers = [], body = ""),
+];
+for (r in responses) {
+    let writer = Thread.spawnWith(func(): string { return serialize(r); });
+    println(writer.join().replace(CRLF, "\\r\\n"));
+}
+@@@END
+
+@@@ROW 95feda42-cd77-5535-8674-ae0fe4b7391a
+@@@LOUP_TOPIC parallel filtering that returns indices instead of copies
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-efficient `parallelFilterIndices(items, predicate)` for a data-processing package: threads scan slices of a large shared list and return only the indices of matching elements, not copies of the elements, and the caller gets the indices in order.
+@@@EXPLANATION
+The items live in a `Sendable` class with a `let` field, so all threads read one shared list instead of each capturing a copy (§2-1.8.1). Each thread is given a start and stop index and a predicate (a `Sendable` closure, since it captures only plain values) and returns a `list[int]` of matching positions through `join()` (§2-1.8.3). Integers are small and the caller can fetch any element it actually needs by index, so the cost per thread is proportional to the number of matches, not to the size of the data. Joining in slice order keeps the indices sorted. The program finds orders over a threshold in a list of order totals.
+@@@CODE
+@mode(host.scripted)
+
+class Column implements Sendable {
+    pub let values: list[int];
+    new(values: list[int]) {
+        this.values = values;
+    }
+}
+
+func parallelFilterIndices(col: Column, slices: int, pred: fn(int): bool): list[int] {
+    let n = col.values.length();
+    let size = (n + slices - 1) / slices;
+    var hs: list[ThreadHandle[list[int]]] = [];
+    var start = 0;
+    while (start < n) {
+        var stop = start + size;
+        if (stop > n) {
+            stop = n;
+        }
+        let lo = start;
+        let hi = stop;
+        hs.push(Thread.spawnWith(func(): list[int] {
+            var hits: list[int] = [];
+            for (i in lo..hi) {
+                if (pred(col.values[i])) {
+                    hits.push(i);
+                }
+            }
+            return hits;
+        }));
+        start = stop;
+    }
+    var all: list[int] = [];
+    for (h in hs) {
+        for (i in h.join()) {
+            all.push(i);
+        }
+    }
+    return all;
+}
+
+let orderTotals = Column([120, 5400, 80, 990, 15000, 310, 7200, 45]);
+let threshold = 1000;
+let big = parallelFilterIndices(orderTotals, 3, func(v: int) => v > threshold);
+println(i"orders over {$ threshold $}: indices {$ big $}");
+println(i"first match total: {$ orderTotals.values[big[0]] $}");
+@@@END
+
+@@@ROW 9846a4af-1dce-5430-985b-42247c91ad81
+@@@LOUP_TOPIC debugging non-Sendable arguments to @concurrent tasks
+@@@CHECK run
+@@@INSTRUCTION
+We marked our async image-classification task `@concurrent` so it can scale out across executor threads, and now want to make sure what we pass it is safe. Show an example of debugging the arguments: which ones are fine, which would not be, and how to fix the call site.
+@@@EXPLANATION
+`@concurrent` declares that a function is meant to run concurrently with others, and the specification subjects it to the `Sendable` capture rules regardless of executor mode (§2-1.9.4 Rule 4, §2-1.9.5). Debugging the call site means checking each argument's type: the image as a struct of strings and integers is `Sendable`; a shared counter as an `Atomic`-field class that declares `implements Sendable` is fine; an ordinary class such as a mutable `Classifier` with a cache field is not, because two concurrent tasks could write its cache at once. The fix is to pass the classifier's immutable parameters as a struct, or make the classifier a `synchronized class ... implements Sendable` (§3-2.4.13). The program shows the fixed call site classifying three images.
+@@@CODE
+@mode(host.scripted)
+
+struct ImageRef {
+    id: string;
+    widthPx: int;
+    meanBrightness: int;
+}
+
+struct ModelParams {
+    darkBelow: int;
+    panoramaRatio: int;
+}
+
+class Stats implements Sendable {
+    pub let classified: Atomic[int] = Atomic.new(0);
+}
+
+# Not suitable as an argument: class Classifier { pub var cache: dict[string, string] = {}; }
+
+@concurrent
+async func classify(img: ImageRef, params: ModelParams, stats: Stats): Task[string] {
+    stats.classified.fetchAdd(1);
+    if (img.meanBrightness < params.darkBelow) {
+        return i"{$ img.id $}: night";
+    }
+    if (img.widthPx > params.panoramaRatio * 1000) {
+        return i"{$ img.id $}: panorama";
+    }
+    return i"{$ img.id $}: daylight";
+}
+
+let params = ModelParams(darkBelow = 40, panoramaRatio = 4);
+let stats = Stats();
+var tasks: list[Task[string]] = [];
+for (img in [
+    ImageRef(id = "a1", widthPx = 1920, meanBrightness = 25),
+    ImageRef(id = "b2", widthPx = 8000, meanBrightness = 140),
+    ImageRef(id = "c3", widthPx = 1024, meanBrightness = 90)
+]) {
+    tasks.push(classify(img, params, stats));
+}
+for (t in tasks) {
+    println(await t);
+}
+println(i"classified: {$ stats.classified.load() $}");
+@@@END
+
+@@@ROW 9fa70507-8125-58ef-967e-ca117a565893
+@@@LOUP_TOPIC a generic parallelMap with Sendable bounds on input and output
+@@@CHECK run
+@@@INSTRUCTION
+Show the high-level design of a generic `parallelMap[T, U]` for a collections package: what bounds the type parameters need so the function is safe for any caller, and a demonstration with two different element types.
+@@@EXPLANATION
+Elements are captured by worker closures and results are returned through `ThreadHandle[U]`, so both directions cross a thread boundary; the function therefore declares `parallelMap[T: Sendable, U: Sendable](items: list[T], f: fn(T): U): list[U]` (§2-1.8.1, §2-1.8.3). With the bounds in the signature, the compiler checks each caller's element and result types once, at the call, and the body can rely on the capture being valid. The mapping function itself must capture only `Sendable` values, which is part of the same contract. Results are collected by joining in input order, so the output order matches the input. The program maps integers to strings and structs to integers.
+@@@CODE
+@mode(host.scripted)
+
+func parallelMap[T: Sendable, U: Sendable](items: list[T], f: fn(T): U): list[U] {
+    var hs: list[ThreadHandle[U]] = [];
+    for (x in items) {
+        hs.push(Thread.spawnWith(func(): U { return f(x); }));
+    }
+    var out: list[U] = [];
+    for (h in hs) {
+        out.push(h.join());
+    }
+    return out;
+}
+
+struct Parcel {
+    weightG: int;
+    zone: int;
+}
+
+let labels = parallelMap([7, 42, 1001], func(n: int) => i"SHP-{$ n $}");
+println(labels);
+let costs = parallelMap(
+    [Parcel(weightG = 500, zone = 1), Parcel(weightG = 2300, zone = 3)],
+    func(p: Parcel) => 300 + p.weightG / 100 * p.zone
+);
+println(costs);
+@@@END
+
+@@@ROW a29bc4ca-2c42-5b7f-a3b7-47d74152fc5c
+@@@LOUP_TOPIC a declarative interrupt routing table with per-line atomic state
+@@@CHECK run
+@@@INSTRUCTION
+Show a declarative design for a toy kernel's interrupt routing: a table of `Sendable` route descriptors (IRQ line, target CPU, handler name) is declared once, and per-line atomic counters record how often each line fired, managed safely from several CPU threads.
+@@@EXPLANATION
+The routing table is pure data: a list of `IrqRoute` structs, implicitly `Sendable` (§2-1.8.1), declared once and never changed, so every CPU thread can read it freely. The only mutable state is how often each line fired, kept per line in an `Atomic[int]` inside a `Sendable` class (§2-1.8.2), so concurrent interrupts on different lines never contend and interrupts on the same line never lose a count. Changing routing means changing the table declaration, not the dispatch code. The dispatch function looks up the route, bumps the counter and reports where it went. The program fires interrupts from two CPU threads and prints the counters.
+@@@CODE
+@mode(host.scripted)
+
+struct IrqRoute {
+    line: int;
+    cpu: int;
+    handler: string;
+}
+
+let ROUTES = [
+    IrqRoute(line = 1, cpu = 0, handler = "keyboard"),
+    IrqRoute(line = 11, cpu = 1, handler = "nic"),
+    IrqRoute(line = 14, cpu = 1, handler = "ata"),
+];
+
+class IrqCounters implements Sendable {
+    pub let counts: list[Atomic[int]];
+    new(n: int) {
+        var c: list[Atomic[int]] = [];
+        for (i in 0..n) {
+            c.push(Atomic.new(0));
+        }
+        this.counts = c;
+    }
+}
+
+let counters = IrqCounters(ROUTES.length());
+
+func dispatch(line: int): string {
+    for (i in 0..ROUTES.length()) {
+        if (ROUTES[i].line == line) {
+            counters.counts[i].fetchAdd(1);
+            return i"irq {$ line $} -> cpu{$ ROUTES[i].cpu $}:{$ ROUTES[i].handler $}";
+        }
+    }
+    return i"irq {$ line $} -> spurious";
+}
+
+var cpus: list[ThreadHandle[list[string]]] = [];
+for (lines in [[1, 11, 11], [14, 7, 11]]) {
+    cpus.push(Thread.spawnWith(func(): list[string] { return lines.map(func(l: int) => dispatch(l)); }));
+}
+for (c in cpus) {
+    for (l in c.join()) {
+        println(l);
+    }
+}
+for (i in 0..ROUTES.length()) {
+    println(i"{$ ROUTES[i].handler $}: {$ counters.counts[i].load() $} interrupt(s)");
+}
+@@@END
+
+@@@ROW b6a68d01-9aeb-5efd-95ec-215b9593829f
+@@@LOUP_TOPIC batching small requests into one Sendable batch per worker
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-efficient orchestration for a web server that receives many tiny "increment page view" requests: instead of one thread per request, requests are grouped into `Sendable` batches and each batch is processed by one worker thread.
+@@@EXPLANATION
+A thread per tiny request multiplies stacks and bookkeeping for almost no work. Grouping requests into a `Batch` struct, a list of page names plus a batch id, gives each worker a meaningful amount of work, and the struct is implicitly `Sendable`, so each worker receives its own copy (§2-1.8.1). Workers aggregate their batch locally into a small dictionary and return it through `join()`, and the orchestrator merges the per-batch counts, so no shared mutable state exists. The number of threads now depends on the batch size, not on the request rate. The program groups ten requests into batches of four.
+@@@CODE
+@mode(host.scripted)
+
+struct Batch {
+    id: int;
+    pages: list[string];
+}
+
+func process(b: Batch): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (p in b.pages) {
+        counts[p] = (counts.get(p) ?? 0) + 1;
+    }
+    return counts;
+}
+
+let REQUESTS = ["/", "/pricing", "/", "/docs", "/", "/pricing", "/blog", "/", "/docs", "/"];
+let BATCH_SIZE = 4;
+var batches: list[Batch] = [];
+var start = 0;
+while (start < REQUESTS.length()) {
+    var stop = start + BATCH_SIZE;
+    if (stop > REQUESTS.length()) {
+        stop = REQUESTS.length();
+    }
+    batches.push(Batch(id = batches.length(), pages = REQUESTS.slice(start, stop)));
+    start = stop;
+}
+
+var hs: list[ThreadHandle[dict[string, int]]] = [];
+for (b in batches) {
+    hs.push(Thread.spawnWith(func(): dict[string, int] { return process(b); }));
+}
+var totals: dict[string, int] = {};
+for (h in hs) {
+    let part = h.join();
+    for (p in part.keys()) {
+        totals[p] = (totals.get(p) ?? 0) + part[p];
+    }
+}
+println(i"{$ REQUESTS.length() $} requests in {$ batches.length() $} worker batches");
+for (p in ["/", "/pricing", "/docs", "/blog"]) {
+    println(i"  {$ p $}: {$ totals.get(p) ?? 0 $}");
+}
+@@@END
+
+@@@ROW bdca8044-3105-57cb-af8d-515f864b6ae1
+@@@LOUP_TOPIC returning Sendable result types from worker threads
+@@@CHECK run
+@@@INSTRUCTION
+Show how to debug, safely, a systems-tool thread whose result type is an ordinary mutable `ScanReport` class: what the `spawnWith` signature requires of a result type, and how to change the worker so it returns something that may cross back to the joining thread.
+@@@EXPLANATION
+`Thread.spawnWith` is declared as `spawnWith[T: Sendable](body: fn(): T): ThreadHandle[T]` (§2-1.8.3): the result travels from the worker to whichever thread calls `join()`, so its type must be `Sendable`, and an ordinary class with mutable fields is not (§2-1.8.1). The debugging step is to look at the result type rather than the captures. The safe fix is to return a struct with the same fields; it is implicitly `Sendable`, and the joining thread receives its own copy, so the worker cannot keep modifying what the caller is reading. If the caller needs a mutable report afterwards, it can build one from the struct on its own thread. The program scans two directories and returns struct reports.
+@@@CODE
+@mode(host.scripted)
+
+# Not a valid result type: class ScanReport { pub var files: int = 0; pub var bytes: int = 0; }
+
+struct ScanReport {
+    dir: string;
+    files: int;
+    bytes: int;
+}
+
+func scan(dir: string, sizes: list[int]): ScanReport {
+    var total = 0;
+    for (s in sizes) {
+        total = total + s;
+    }
+    return ScanReport(dir = dir, files = sizes.length(), bytes = total);
+}
+
+let TREE: dict[string, list[int]] = {"/var/log": [1200, 88000, 450], "/etc": [300, 120]};
+var hs: list[ThreadHandle[ScanReport]] = [];
+for (d in TREE.keys()) {
+    let sizes = TREE[d];
+    hs.push(Thread.spawnWith(func(): ScanReport { return scan(d, sizes); }));
+}
+for (h in hs) {
+    let r = h.join();
+    println(i"{$ r.dir $}: {$ r.files $} files, {$ r.bytes $} bytes");
+}
+@@@END
+
+@@@ROW be71480e-2913-5bd5-b09a-42c486a0ee04
+@@@LOUP_TOPIC handing LED patterns to a driver thread through a synchronized slot
+@@@CHECK run
+@@@HOST_SIDE the hub is an embedded-Linux box whose application and LED driver are hosted Loup threads; no firmware image is involved
+@@@INSTRUCTION
+Show an idiomatic example for the status LED of a smart-home hub that runs embedded Linux: the application thread chooses a pattern (off, solid colour, blink, pulse) as an enum value and posts it to a slot; the LED driver thread picks up the latest pattern and renders it. Only the newest pattern matters.
+@@@EXPLANATION
+The pattern is an enum with integer payloads, so it is implicitly `Sendable` (§2-1.8.1) and can be posted as a value. The slot holding the latest pattern is a `synchronized class ... implements Sendable` with `post` and `take` methods (§3-2.4.13): `post` overwrites whatever is there, which matches "only the newest pattern matters", and `take` returns an `Option` so the driver can tell "no new pattern" from a real one. The driver renders with an exhaustive `match`, so adding a pattern forces the renderer to handle it. The program posts patterns from the application thread and lets the driver render them.
+@@@CODE
+@mode(host.scripted)
+
+enum LedPattern {
+    Off,
+    Solid(int),
+    Blink(int, int),
+    Pulse(int),
+}
+
+synchronized class PatternSlot implements Sendable {
+    var latest: Option[LedPattern] = None;
+    pub modifier func post(p: LedPattern): void {
+        this.latest = Some(p);
+    }
+    pub modifier func take(): Option[LedPattern] {
+        let p = this.latest;
+        this.latest = None;
+        return p;
+    }
+}
+
+func render(p: LedPattern): string {
+    return match p {
+        LedPattern.Off => "led off",
+        LedPattern.Solid(rgb) => i"solid #{$ rgb $}",
+        LedPattern.Blink(rgb, hz) => i"blink #{$ rgb $} at {$ hz $} Hz",
+        LedPattern.Pulse(rgb) => i"pulse #{$ rgb $}",
+    };
+}
+
+let slot = PatternSlot();
+
+func driverTick(): string {
+    return match slot.take() {
+        Some(p) => render(p),
+        None => "no change",
+    };
+}
+
+let app = Thread.spawn(func(): void {
+    slot.post(LedPattern.Solid(0x00FF00));
+    slot.post(LedPattern.Blink(0xFF0000, 2));
+});
+app.join();
+let d1 = Thread.spawnWith(func(): string { return driverTick(); });
+println(d1.join());
+println(driverTick());
+slot.post(LedPattern.Pulse(0x0000FF));
+println(driverTick());
+@@@END

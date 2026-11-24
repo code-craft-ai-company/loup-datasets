@@ -1,0 +1,1385 @@
+@@@ROW 8d294ef7-f1c5-5b12-83e1-a265e90580e2
+@@@LOUP_TOPIC testing list validation split across threads from an async function
+@@@CHECK test
+@@@TEST_NAME asyncvalidate
+@@@INSTRUCTION
+Our async signup importer validates a list of email addresses by fanning chunks out to threads inside an `async func`. Write `loup test` tests (async test functions) that check the threaded result equals a sequential validation, that order is preserved, and that the input list is not modified.
+@@@EXPLANATION
+The async function chunks the list, starts a `Thread.spawnWith` worker per chunk that returns `list[bool]`, and concatenates the joined results; workers receive chunk copies, so the caller's list cannot change. The tests are `async func test_...(): Task[void]` so they can `await` the importer. They compare renderings against a plain sequential `map`, check a known order-sensitive pattern, and compare the input's rendering before and after.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from system.collections import (chunk, flatten);
+
+func looksValid(email: string): bool {
+    let parts = email.split("@");
+    return parts.length() == 2 and parts[0].length() > 0 and parts[1].contains(".");
+}
+
+async func validateAll(emails: list[string], size: int): Task[list[bool]] {
+    let parts: list[list[string]] = chunk(emails, size);
+    var hs: list[ThreadHandle[list[bool]]] = [];
+    for (part in parts) {
+        hs.push(Thread.spawnWith(func() => part.map(func(e: string) => looksValid(e))));
+    }
+    var pieces: list[list[bool]] = [];
+    for (h in hs) {
+        pieces.push(h.join());
+    }
+    return flatten(pieces);
+}
+
+let EMAILS = ["a@x.org", "bad", "c@y.com", "@z.io", "d@w.net", "e@nodot"];
+
+async func test_matches_sequential(): Task[void] {
+    let got = await validateAll(EMAILS, 2);
+    expectEq(str(got), str(EMAILS.map(func(e: string) => looksValid(e))), "threaded == sequential");
+}
+
+async func test_order_preserved(): Task[void] {
+    let got = await validateAll(EMAILS, 4);
+    expectEq(str(got), "[true, false, true, false, true, false]", "per-position verdicts");
+}
+
+async func test_input_unchanged(): Task[void] {
+    let before = str(EMAILS);
+    let ignored = await validateAll(EMAILS, 1);
+    expectEq(str(EMAILS), before, "input list untouched");
+}
+@@@END
+
+@@@ROW 9faef18f-a31f-5ddd-86f7-82461b3c2bd3
+@@@LOUP_TOPIC testing single-pass list checks and in-place dedupe without copies
+@@@CHECK test
+@@@TEST_NAME sortedunique
+@@@INSTRUCTION
+On a memory-starved gateway we validate that incoming sequence numbers are strictly increasing with a single pass (no sorted copy), and repair lists by removing adjacent duplicates in place. Write `loup test` tests for both functions, including empty and one-element lists.
+@@@EXPLANATION
+`isStrictlyIncreasing` compares each element with its predecessor by index, so it needs no extra list at all; a sorted copy for comparison would double memory. `dedupAdjacent` compacts the list in place through an `edits` parameter using a write index, then trims the tail with `pop()`. The tests cover the boundaries (empty and single element are trivially valid), a violation in the middle, and the in-place effect on the caller's `var` list.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func isStrictlyIncreasing(xs: list[int]): bool {
+    for (i in 1..xs.length()) {
+        if (xs[i] <= xs[i - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func dedupAdjacent(edits xs: list[int]): int {
+    if (xs.length() == 0) {
+        return 0;
+    }
+    var write = 1;
+    for (read in 1..xs.length()) {
+        if (xs[read] != xs[write - 1]) {
+            xs[write] = xs[read];
+            write = write + 1;
+        }
+    }
+    let removed = xs.length() - write;
+    while (xs.length() > write) {
+        xs.pop();
+    }
+    return removed;
+}
+
+func test_increasing_checks(): void {
+    let empty: list[int] = [];
+    expect(isStrictlyIncreasing(empty), "empty is valid");
+    expect(isStrictlyIncreasing([7]), "single is valid");
+    expect(isStrictlyIncreasing([1, 2, 9, 40]), "increasing");
+    expect(not isStrictlyIncreasing([1, 2, 2, 3]), "repeat is invalid");
+    expect(not isStrictlyIncreasing([5, 4]), "decrease is invalid");
+}
+
+func test_dedup_in_place(): void {
+    var seq = [1, 1, 2, 3, 3, 3, 4, 4];
+    let removed = dedupAdjacent(edits: seq);
+    expectEq(removed, 4, "four duplicates removed");
+    expectEq(str(seq), "[1, 2, 3, 4]", "compacted");
+    expect(isStrictlyIncreasing(seq), "repaired list validates");
+}
+
+func test_dedup_edge_cases(): void {
+    var empty: list[int] = [];
+    expectEq(dedupAdjacent(edits: empty), 0, "empty");
+    var one = [9];
+    expectEq(dedupAdjacent(edits: one), 0, "single");
+    expectEq(str(one), "[9]", "unchanged");
+}
+@@@END
+
+@@@ROW a36ced05-7f36-5df8-951d-ec700c9e6038
+@@@LOUP_TOPIC testing an O(1) swap-remove refactor on lists
+@@@CHECK test
+@@@TEST_NAME swapremove
+@@@INSTRUCTION
+In review we're replacing `entities.remove(i)` (which shifts every later element) with a "swap with last, then pop" removal in a game's entity list, since order doesn't matter there. Write `loup test` tests that document exactly what changes (order) and what doesn't (the set of remaining elements), plus out-of-range behaviour.
+@@@EXPLANATION
+`swapRemove` copies the last element into slot `i` and pops the end, which is O(1) but reorders the list, while `remove(i)` preserves order at O(n) cost. The tests make that trade-off explicit: the remaining elements are the same as with `remove(i)` when compared sorted, the order differs in a predictable way, removing the last element works, and an out-of-range index throws `IndexError` just as `remove` would, because the function checks the bound and throws rather than corrupting state.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+func swapRemove(edits xs: list[string], i: int): string {
+    if (i < 0 or i >= xs.length()) {
+        throw IndexError(i"index {$ i $} out of range (len {$ xs.length() $})");
+    }
+    let removed = xs[i];
+    xs[i] = xs[-1];
+    xs.pop();
+    return removed;
+}
+
+func sortedStr(xs: list[string]): string {
+    var c = xs;                               # a copy; the caller's order is kept
+    c.sort(func(a: string, b: string) => a.compareTo(b));
+    return str(c);
+}
+
+func test_same_elements_as_remove(): void {
+    var a = ["orc", "elf", "imp", "bat", "rat"];
+    var b = a;
+    swapRemove(edits: a, 1);
+    b.remove(1);
+    expectEq(sortedStr(a), sortedStr(b), "same remaining set");
+}
+
+func test_order_changes_predictably(): void {
+    var a = ["orc", "elf", "imp", "bat", "rat"];
+    let gone = swapRemove(edits: a, 1);
+    expectEq(gone, "elf", "returns the removed entity");
+    expectEq(str(a), str(["orc", "rat", "imp", "bat"]), "last element moved into the hole");
+}
+
+func test_last_and_out_of_range(): void {
+    var a = ["orc", "elf"];
+    swapRemove(edits: a, 1);
+    expectEq(str(a), str(["orc"]), "removing the last element");
+    let e = expectThrows(func(): void {
+        var b = ["x"];
+        swapRemove(edits: b, 3);
+    }, "out of range");
+    expect(e.message.contains("out of range"), e.message);
+}
+@@@END
+
+@@@ROW af26dbe3-fb17-54ac-8535-5323a8d7407e
+@@@LOUP_TOPIC testing an extensible list of validation rules for sensor frames
+@@@CHECK test
+@@@TEST_NAME framerules
+@@@LIB_NAME framerules
+@@@INSTRUCTION
+Firmware for a bike computer validates each sensor frame (a `list[int]`) against a list of named rules, and new rules get added every release. Write the rule runner and `loup test` tests that check each rule in isolation, that all failing rule names are reported, and that adding a rule needs no change to the runner.
+@@@EXPLANATION
+The rule runner is bike-computer firmware, so it is a `@mode(portable)` library (§1-2.4.7), and the extensibility comes from function values, which the subset allows: a `RuleSet` holds up to eight checks in a `buffer[func(Frame): bool, 8]`, and `failing` runs every registered check and reports the index of each one that fails to a callback, so it never needs to know which rules exist. Frames are a `Frame` value with a `buffer[int, 8]` of readings (speed, cadence, heart rate). The test file imports the library like the firmware does, keeps the human-readable rule names next to the registrations, checks each built-in rule in isolation, checks that a frame breaking two rules reports both, and registers a brand-new rule inside a test to show that the runner did not change.
+@@@LIB
+@mode(portable)
+
+pub const MAX_RULES: int = 8;
+
+pub struct Frame {
+    pub var v: buffer[int, 8];
+    pub var n: int = 0;
+}
+
+pub struct RuleSet {
+    pub var checks: buffer[func(Frame): bool, 8];
+    pub var n: int = 0;
+}
+
+pub func frameOf3(speed: int, cadence: int, heart: int): Frame {
+    var f: Frame;
+    f.v[0] = speed;
+    f.v[1] = cadence;
+    f.v[2] = heart;
+    f.n = 3;
+    return f;
+}
+
+pub func addRule(edits rs: RuleSet, check: func(Frame): bool): int {
+    rs.checks[rs.n] = check;
+    rs.n = rs.n + 1;
+    return rs.n - 1;
+}
+
+pub func speedOk(f: Frame): bool {
+    return f.v[0] >= 0 and f.v[0] <= 900;
+}
+
+pub func cadenceOk(f: Frame): bool {
+    return f.v[1] >= 0 and f.v[1] <= 200;
+}
+
+pub func heartOk(f: Frame): bool {
+    return f.v[2] == 0 or (f.v[2] >= 30 and f.v[2] <= 230);
+}
+
+## Calls `report` with the index of each failing rule; returns how many failed.
+pub func failing(rs: RuleSet, f: Frame, report: func(int): void): int {
+    var bad = 0;
+    for (i in 0..rs.n) {
+        let check = rs.checks[i];
+        if (not check(f)) {
+            report(i);
+            bad = bad + 1;
+        }
+    }
+    return bad;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from framerules import (Frame, RuleSet, frameOf3, addRule, speedOk, cadenceOk, heartOk, failing);
+
+func standardRules(edits names: list[string]): RuleSet {
+    var rs: RuleSet;
+    addRule(edits: rs, func(f: Frame): bool { return speedOk(f); });
+    names.push("speed");
+    addRule(edits: rs, func(f: Frame): bool { return cadenceOk(f); });
+    names.push("cadence");
+    addRule(edits: rs, func(f: Frame): bool { return heartOk(f); });
+    names.push("heart");
+    return rs;
+}
+
+func failures(rs: RuleSet, names: list[string], f: Frame): string {
+    var out: list[string] = [];
+    failing(rs, f, func(i: int): void { out.push(names[i]); });
+    return out.join(",");
+}
+
+func test_each_rule_in_isolation(): void {
+    expect(speedOk(frameOf3(250, 80, 120)), "speed ok");
+    expect(not speedOk(frameOf3(1200, 80, 120)), "speed too high");
+    expect(not cadenceOk(frameOf3(250, 260, 120)), "cadence too high");
+    expect(heartOk(frameOf3(250, 80, 0)), "no strap is allowed");
+    expect(not heartOk(frameOf3(250, 80, 12)), "heart rate implausible");
+}
+
+func test_all_failing_rule_names_reported(): void {
+    var names: list[string] = [];
+    let rs = standardRules(edits: names);
+    expectEq(failures(rs, names, frameOf3(1200, 260, 120)), "speed,cadence", "two failures");
+    expectEq(failures(rs, names, frameOf3(250, 80, 120)), "", "clean frame");
+}
+
+func test_new_rule_needs_no_runner_change(): void {
+    var names: list[string] = [];
+    var rs = standardRules(edits: names);
+    addRule(edits: rs, func(f: Frame): bool { return f.v[0] == 0 or f.v[1] > 0; });
+    names.push("moving-without-pedalling");
+    expectEq(failures(rs, names, frameOf3(300, 0, 110)), "moving-without-pedalling", "new rule reported");
+}
+@@@END
+
+@@@ROW d216ebba-abbd-5643-a33a-670e2a097108
+@@@LOUP_TOPIC testing varint serialization of list[int]
+@@@CHECK test
+@@@TEST_NAME varint
+@@@INSTRUCTION
+Our CLI stores lists of record offsets compactly using unsigned LEB128 varints (7 bits per byte, high bit = more bytes follow). Write the low-level encoder/decoder over `list[int]` and `bytes` in Loup and `loup test` tests for single-byte values, multi-byte values, round trips and a truncated input.
+@@@EXPLANATION
+The encoder emits the low 7 bits of each value with the continuation bit (`0x80`) set while more bits remain, collecting byte values in a `list[int]` and converting once with `bytesFromInts`. The decoder walks the `bytes` with an index, accumulating 7-bit groups with shifts, and returns `Err` if the input ends while a continuation bit is set. The tests pin known encodings (300 is `ac02`) and check round trips of a whole list.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func encodeVarints(xs: list[int]): bytes {
+    var out: list[int] = [];
+    for (x in xs) {
+        var v = x;
+        while (v >= 0x80) {
+            out.push((v & 0x7F) | 0x80);
+            v = v >> 7;
+        }
+        out.push(v);
+    }
+    return bytesFromInts(out);
+}
+
+func decodeVarints(data: bytes): Result[list[int], string] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < data.length()) {
+        var value = 0;
+        var shift = 0;
+        var more = true;
+        while (more) {
+            if (i >= data.length()) {
+                return Err(i"truncated varint at byte {$ i $}");
+            }
+            let b = data[i];
+            value = value | ((b & 0x7F) << shift);
+            shift = shift + 7;
+            more = (b & 0x80) != 0;
+            i = i + 1;
+        }
+        out.push(value);
+    }
+    return Ok(out);
+}
+
+func test_single_byte_values(): void {
+    expectEq(encodeVarints([0, 1, 127]).toHex(), "00017f", "values below 128");
+}
+
+func test_multi_byte_values(): void {
+    expectEq(encodeVarints([300]).toHex(), "ac02", "300");
+    expectEq(encodeVarints([16384]).toHex(), "808001", "16384 takes three bytes");
+}
+
+func test_round_trip(): void {
+    let offsets = [0, 5, 127, 128, 300, 70000, 2097151];
+    expectEq(str(decodeVarints(encodeVarints(offsets)).unwrap()), str(offsets), "round trip");
+}
+
+func test_truncated_input(): void {
+    let r = decodeVarints(bytesFromInts([0x05, 0xAC]));
+    expect(r.is_err(), "continuation bit with no next byte");
+}
+@@@END
+
+@@@ROW e8eee742-2693-5d98-aada-87675617c933
+@@@LOUP_TOPIC testing thread-parallel serialization of a list
+@@@CHECK test
+@@@TEST_NAME threadserialize
+@@@INSTRUCTION
+Write `loup test` tests for a function that serializes a list of audit events to newline-delimited text using several threads. The tests should prove the output is identical to single-threaded serialization, every event appears exactly once in order, and the shared input list is left untouched.
+@@@EXPLANATION
+Each worker serializes its chunk (a copy captured by the closure) and returns a string; the joined strings are concatenated in chunk order. Because nothing is shared between threads, the result must be identical to the sequential serialization, and the first test asserts exactly that. The second checks the line count and ordering against the event ids, and the third compares the input's rendering before and after to show the shared list is unchanged.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+from system.collections import (chunk);
+
+struct Event {
+    id: int;
+    actor: string;
+    action: string;
+}
+
+func line(e: Event): string {
+    return i"{$ e.id $}|{$ e.actor $}|{$ e.action $}";
+}
+
+func serializeSeq(events: list[Event]): string {
+    return [line(e) for e in events].join("\n");
+}
+
+func serializePar(events: list[Event], size: int): string {
+    let chunks: list[list[Event]] = chunk(events, size);
+    var hs: list[ThreadHandle[string]] = [];
+    for (part in chunks) {
+        hs.push(Thread.spawnWith(func() => serializeSeq(part)));
+    }
+    var parts: list[string] = [];
+    for (h in hs) {
+        parts.push(h.join());
+    }
+    return parts.join("\n");
+}
+
+let EVENTS: list[Event] = [
+    Event(id = i, actor = ["ana", "raj", "li"][i % 3], action = if (i % 4 == 0) { "delete" } else { "read" })
+    for i in 0..50
+];
+
+func test_identical_to_sequential(): void {
+    expectEq(serializePar(EVENTS, 7), serializeSeq(EVENTS), "parallel == sequential");
+}
+
+func test_each_event_once_in_order(): void {
+    let lines = serializePar(EVENTS, 9).split("\n");
+    expectEq(lines.length(), 50, "50 lines");
+    for (i in 0..lines.length()) {
+        expectEq(lines[i].split("|")[0], str(i), i"line {$ i $} holds event {$ i $}");
+    }
+}
+
+func test_input_untouched(): void {
+    let before = str(EVENTS);
+    let ignored = serializePar(EVENTS, 5);
+    expectEq(str(EVENTS), before, "events unchanged");
+}
+@@@END
+
+@@@ROW 1eb150ba-ca70-5427-ae00-4615d3e6528f
+@@@LOUP_TOPIC per-thread list snapshots with debug summaries
+@@@HOST_SIDE the per-sensor processing runs on the station's Linux hub with threads
+@@@CHECK run
+@@@INSTRUCTION
+Write a thread-safe snippet for an embedded weather station that processes three sensor lists (temperature, humidity, pressure) on separate threads, where each worker returns both its result and a one-line debug summary (count, min, max, first bad index) so problems can be diagnosed from the log alone.
+@@@EXPLANATION
+Each worker receives its own list as a copy (Vol 2 §2-1.8.1) and returns a `(string, string)` tuple: the processed result and a debug line, built with `system.collections.min`/`max` (which return `Option`) and `indexOf` for the first out-of-range value. Since workers share nothing, the debug output cannot interleave or race; the main thread prints the lines in a fixed order after joining. A missing sensor (empty list) produces a clear summary instead of an exception.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (min, max, sum, findIndex);
+
+func process(name: string, xs: list[int], lo: int, hi: int): (string, string) {
+    let bad = findIndex(xs, func(v: int) => v < lo or v > hi);
+    let summary = i"[{$ name $}] n={$ xs.length() $} min={$ min(xs) ?? -1 $} max={$ max(xs) ?? -1 $} "
+        + i"firstBad={$ bad ?? -1 $}";
+    let good = [v for v in xs if v >= lo and v <= hi];
+    let avg = if (good.length() > 0) { sum(good) // good.length() } else { 0 };
+    return (i"{$ name $} avg {$ avg $}", summary);
+}
+
+let temps = [18, 19, 85, 20];
+let humidity = [55, 56, 54, 57];
+let pressure: list[int] = [];
+
+let hs = [
+    Thread.spawnWith(func() => process("temp", temps, -40, 60)),
+    Thread.spawnWith(func() => process("hum", humidity, 0, 100)),
+    Thread.spawnWith(func() => process("pres", pressure, 870, 1085)),
+];
+for (h in hs) {
+    let (result, debug) = h.join();
+    println(result);
+    println("  " + debug);
+}
+@@@END
+
+@@@ROW 225e98c8-aede-5570-8958-dc8650bcc913
+@@@LOUP_TOPIC table-driven validation of a list of CAN frames
+@@@HOST_SIDE validation runs on the logger's Linux side
+@@@CHECK run
+@@@INSTRUCTION
+Write an extensible Loup snippet for an automotive data logger that validates a list of CAN frames (id, dlc, data bytes) against per-id expectations kept in a dict, so supporting a new ECU message is a table entry, not new code. Report every invalid frame with the reason.
+@@@EXPLANATION
+The expectations table maps a frame id to its expected data length (`dict[int, int]`); validating a frame is a lookup plus a few checks, so a new message type is one entry in the table. Frames are a `list[Frame]` of structs whose data is a `list[int]`; the validator checks the declared length against the actual list length (catching truncated captures) and each byte's range. Problems are collected as strings with the frame's position, and valid frames pass through untouched.
+@@@CODE
+@mode(host.scripted)
+
+struct Frame {
+    id: int;
+    dlc: int;
+    data: list[int];
+}
+
+let EXPECTED: dict[int, int] = {0x100: 8, 0x1A0: 2, 0x2F0: 4};
+
+func validate(frames: list[Frame]): list[string] {
+    var problems: list[string] = [];
+    for (i in 0..frames.length()) {
+        let f = frames[i];
+        let want = match EXPECTED.get(f.id) {
+            Some(n) => n,
+            None => {
+                problems.push(i"#{$ i $}: unknown id {$ f.id $}");
+                continue;
+            }
+        };
+        if (f.dlc != want) {
+            problems.push(i"#{$ i $}: dlc {$ f.dlc $}, expected {$ want $}");
+        }
+        if (f.data.length() != f.dlc) {
+            problems.push(i"#{$ i $}: {$ f.data.length() $} data bytes but dlc says {$ f.dlc $}");
+        }
+        if (not f.data.all(func(b: int) => b >= 0 and b <= 255)) {
+            problems.push(i"#{$ i $}: byte out of range");
+        }
+    }
+    return problems;
+}
+
+let capture = [
+    Frame(id = 0x1A0, dlc = 2, data = [0x12, 0x34]),
+    Frame(id = 0x100, dlc = 8, data = [1, 2, 3]),
+    Frame(id = 0x7FF, dlc = 1, data = [0]),
+    Frame(id = 0x2F0, dlc = 4, data = [9, 300, 1, 2]),
+];
+for (p in validate(capture)) {
+    println(p);
+}
+@@@END
+
+@@@ROW 26d723d1-7a70-557d-9a84-bd8745de37b7
+@@@LOUP_TOPIC a worker API that consumes list chunks and returns summaries
+@@@CHECK run
+@@@INSTRUCTION
+Design and write a safe multi-threaded API for summarizing a large list of trades: a `summarize(trades: list[Trade]): Summary` worker function, a `combine(a: Summary, b: Summary): Summary`, and a driver that splits the list across threads, so no thread ever needs shared mutable state.
+@@@EXPLANATION
+The design makes the worker a pure function from a list to a small `Summary` struct and requires `combine` to be associative, so chunk results can be merged in any grouping. Threads only receive copies of their chunks and return values, which is exactly what `Thread.spawnWith` supports; there is nothing to lock. The driver folds the joined summaries with `reduce`, starting from an empty summary, and the result equals summarizing the whole list in one go, which the program checks.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk);
+
+struct Trade {
+    symbol: string;
+    qty: int;
+    cents: int;
+}
+
+struct Summary {
+    trades: int;
+    volume: int;
+    notional: int;
+    largest: int;
+}
+
+let EMPTY = Summary(trades = 0, volume = 0, notional = 0, largest = 0);
+
+func summarize(ts: list[Trade]): Summary {
+    var s = EMPTY;
+    for (t in ts) {
+        let n = t.qty * t.cents;
+        s = Summary(trades = s.trades + 1, volume = s.volume + t.qty, notional = s.notional + n,
+                    largest = if (n > s.largest) { n } else { s.largest });
+    }
+    return s;
+}
+
+func combine(a: Summary, b: Summary): Summary {
+    return Summary(trades = a.trades + b.trades, volume = a.volume + b.volume, notional = a.notional + b.notional,
+                   largest = if (a.largest > b.largest) { a.largest } else { b.largest });
+}
+
+let trades: list[Trade] = [Trade(
+    symbol = ["ACME", "GLOBEX"][i % 2],
+    qty = 10 + i % 90,
+    cents = 1000 + (i * 37) % 5000
+) for i in 0..1000];
+let parts: list[list[Trade]] = chunk(trades, 250);
+var hs: list[ThreadHandle[Summary]] = [];
+for (part in parts) {
+    hs.push(Thread.spawnWith(func() => summarize(part)));
+}
+let total = hs.map(func(h: ThreadHandle[Summary]) => h.join()).reduce(
+    EMPTY,
+    func(acc: Summary, s: Summary) => combine(acc, s)
+);
+println(total);
+println(i"matches single pass: {$ total == summarize(trades) $}");
+@@@END
+
+@@@ROW 39ffe81e-e8df-5126-9cc6-3455003dfd85
+@@@LOUP_TOPIC compact hex and stats dumps of a list for debugging
+@@@HOST_SIDE the dump helper runs on the bring-up workstation
+@@@CHECK run
+@@@INSTRUCTION
+Give me a concise Loup debug helper for firmware bring-up that prints a `list[int]` register dump as rows of 8 two-digit hex values with offsets, followed by a one-line min/max/sum summary.
+@@@EXPLANATION
+Stepping through the list with `0..n` in strides of 8 and slicing `xs[off:off + 8]` gives each row; every value is formatted as two hex digits from a digit table and padded with `system.text.padStart`, and offsets are formatted the same way. The summary uses `system.collections.min`/`max` (which return `Option`, defaulted with `??`) and `sum`. The helper only reads the list.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (padStart);
+from system.collections import (min, max, sum, rangeStep);
+
+let HEX = "0123456789abcdef";
+
+func hex(v: int, width: int): string {
+    var s = "";
+    var n = v;
+    while (n > 0) {
+        s = HEX[n % 16] + s;
+        n = n // 16;
+    }
+    return padStart(s, width, "0");
+}
+
+func dump(regs: list[int]): void {
+    for (off in rangeStep(0, regs.length(), 8)) {
+        let cells = [hex(v, 2) for v in regs[off:off + 8]];
+        println(i"{$ hex(off, 4) $}: {$ cells.join(" ") $}");
+    }
+    println(i"min={$ min(regs) ?? 0 $} max={$ max(regs) ?? 0 $} sum={$ sum(regs) $} n={$ regs.length() $}");
+}
+
+dump([(i * 29 + 7) % 256 for i in 0..20]);
+@@@END
+
+@@@ROW 4a5253f6-3321-503a-9b97-a47d0d2e228d
+@@@LOUP_TOPIC a generic Page[T] type wrapping a list slice
+@@@CHECK run
+@@@INSTRUCTION
+After a code review we want one scalable paging type for every list endpoint instead of ad-hoc tuples. Write a generic Loup `Page[T]` type (items, page, pageSize, total, with `hasNext`/`pageCount` methods) and a `pageOf[T]` function, and use it for both users and audit-log lines.
+@@@EXPLANATION
+`Page[T]` is a small generic class with immutable `let` fields whose `items: list[T]` holds just the slice for the requested page, so a page is small regardless of the total size; the derived facts (`hasNext`, `pageCount`) are methods computed from the fields. `pageOf[T]` slices the source list (slices clamp, so out-of-range pages are simply empty) and is reused for any element type. The two call sites share the exact same code with different `T`.
+@@@CODE
+@mode(host.scripted)
+
+class Page[T] {
+    pub let items: list[T];
+    pub let page: int;
+    pub let pageSize: int;
+    pub let total: int;
+
+    new(items: list[T], page: int, pageSize: int, total: int) {
+        this.items = items;
+        this.page = page;
+        this.pageSize = pageSize;
+        this.total = total;
+    }
+
+    pub func pageCount(): int {
+        return (this.total + this.pageSize - 1) // this.pageSize;
+    }
+
+    pub func hasNext(): bool {
+        return this.page < this.pageCount();
+    }
+}
+
+func pageOf[T](xs: list[T], page: int, size: int): Page[T] {
+    let start = (page - 1) * size;
+    let slice: list[T] = xs[start:start + size];
+    return Page(slice, page, size, xs.length());
+}
+
+struct User {
+    id: int;
+    name: string;
+}
+
+let users: list[User] = [User(id = i, name = i"user{$ i $}") for i in 1..24];
+let p2 = pageOf(users, 2, 10);
+println(i"users page {$ p2.page $}/{$ p2.pageCount() $}: {$ p2.items.length() $} items, next={$ p2.hasNext() $}, "
+    + i"first={$ p2.items[0].name $}");
+
+let logLines: list[string] = [i"2026-11-18T10:{$ i $} login" for i in 10..15];
+let lp = pageOf(logLines, 1, 4);
+println(i"log page {$ lp.page $}/{$ lp.pageCount() $}: {$ lp.items $}");
+println(i"page past end: {$ pageOf(logLines, 5, 4).items.length() $} items");
+@@@END
+
+@@@ROW 62e4809d-d4c5-54c0-a36b-70d2e522fbe2
+@@@LOUP_TOPIC parallel chunk checksums combined from per-thread partials
+@@@CHECK run
+@@@INSTRUCTION
+Write a memory-efficient Loup snippet for a backup tool that computes a simple position-weighted checksum over a large `list[int]` of bytes on four threads, where each thread returns only two integers and the combined result equals the single-threaded checksum.
+@@@EXPLANATION
+The checksum is `A = Σ b` and `B = Σ (n - i) · b` (an Adler-like pair, kept exact with plain ints). Each worker computes the pair for its chunk plus its length, three integers, so the only data that crosses back from a thread is tiny. The combination formula shifts each chunk's weighted sum by the number of bytes that follow it, which the main thread knows from the chunk lengths. Chunks cross into the threads as copies (Vol 2 §2-1.8.1) and are only read; the input list itself is never written.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk);
+
+func partial(bs: list[int]): (int, int, int) {
+    var a = 0;
+    var b = 0;
+    let n = bs.length();
+    for (i in 0..n) {
+        a = a + bs[i];
+        b = b + (n - i) * bs[i];
+    }
+    return (a, b, n);
+}
+
+let data: list[int] = [(i * 131 + 7) % 256 for i in 0..40000];
+let chunks: list[list[int]] = chunk(data, 10000);
+
+var hs: list[ThreadHandle[(int, int, int)]] = [];
+for (part in chunks) {
+    hs.push(Thread.spawnWith(func() => partial(part)));
+}
+let parts = [h.join() for h in hs];
+
+var remaining = data.length();
+var A = 0;
+var B = 0;
+for ((a, b, n) in parts) {
+    remaining = remaining - n;
+    A = A + a;
+    B = B + b + remaining * a;      # bytes after this chunk add weight
+}
+let (sa, sb, _) = partial(data);
+println(i"parallel A={$ A $} B={$ B $}");
+println(i"single   A={$ sa $} B={$ sb $}  equal={$ A == sa and B == sb $}");
+@@@END
+
+@@@ROW 923af18a-f285-5121-96a6-dcd1c4ab43ba
+@@@LOUP_TOPIC imperative in-place insertion sort through an edits parameter
+@@@CHECK run
+@@@INSTRUCTION
+Port this C-style insertion sort for a kernel's small run-queue (8–16 entries, sorted by priority) to imperative Loup, keeping it in place via an `edits` parameter, and refactor the inner loop so the bounds check reads clearly:
+
+    for (i = 1; i < n; i++) { key = q[i]; j = i - 1; while (j >= 0 && q[j].prio > key.prio) { q[j+1] = q[j]; j--; } q[j+1] = key; }
+@@@EXPLANATION
+The translation keeps the algorithm and its in-place nature: the list arrives as `edits q: list[Task]`, so writes like `q[j + 1] = q[j]` change the caller's run-queue, and the call site must say `insertionSort(edits: queue)`. The C `&&` short-circuit becomes Loup's `and`, which also short-circuits, so `q[j]` is never evaluated with `j = -1` (Loup would treat -1 as "last element", not an error, so the order of the conditions matters). For tiny, nearly sorted queues this beats a general sort and allocates nothing.
+@@@CODE
+@mode(host.scripted)
+
+struct Task {
+    pid: int;
+    prio: int;
+}
+
+func insertionSort(edits q: list[Task]): void {
+    for (i in 1..q.length()) {
+        let key = q[i];
+        var j = i - 1;
+        while (j >= 0 and q[j].prio > key.prio) {
+            q[j + 1] = q[j];
+            j = j - 1;
+        }
+        q[j + 1] = key;
+    }
+}
+
+var queue = [
+    Task(pid = 41, prio = 3), Task(pid = 7, prio = 1), Task(pid = 99, prio = 5),
+    Task(pid = 12, prio = 1), Task(pid = 63, prio = 2),
+];
+insertionSort(edits: queue);
+println([i"{$ t.pid $}(p{$ t.prio $})" for t in queue].join(" "));
+@@@END
+
+@@@ROW 92aec4a9-99a9-55e4-a75e-15daa087c904
+@@@LOUP_TOPIC parallel prefix sums over a list in two passes
+@@@CHECK run
+@@@INSTRUCTION
+Write a Loup snippet for a production billing job that computes running totals (prefix sums) of 60,000 daily charges in parallel: pass one sums each chunk on its own thread, pass two turns each chunk into running totals offset by the sum of the chunks before it, again in parallel.
+@@@EXPLANATION
+Prefix sums look sequential, but two parallel passes suffice: first each chunk's total is computed on a thread, then the main thread derives each chunk's starting offset from the totals of the chunks before it, and a second set of threads computes the running totals of each chunk shifted by its offset. All data crosses threads as values: chunks in, totals or lists out. Concatenating the second pass's lists in order gives the full prefix-sum list, which the program checks against a single sequential pass.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk, flatten, sum);
+
+func runningFrom(xs: list[int], start: int): list[int] {
+    var out: list[int] = [];
+    var acc = start;
+    for (x in xs) {
+        acc = acc + x;
+        out.push(acc);
+    }
+    return out;
+}
+
+let charges: list[int] = [100 + (i * 37) % 900 for i in 0..60000];
+let parts: list[list[int]] = chunk(charges, 15000);
+
+let totals = [Thread.spawnWith(func() => sum(p)) for p in parts].map(func(h: ThreadHandle[int]) => h.join());
+
+var offsets: list[int] = [];
+var acc = 0;
+for (t in totals) {
+    offsets.push(acc);
+    acc = acc + t;
+}
+
+var hs: list[ThreadHandle[list[int]]] = [];
+for (k in 0..parts.length()) {
+    let part = parts[k];
+    let off = offsets[k];
+    hs.push(Thread.spawnWith(func() => runningFrom(part, off)));
+}
+var pieces: list[list[int]] = [];
+for (h in hs) {
+    pieces.push(h.join());
+}
+let prefix = flatten(pieces);
+let check = runningFrom(charges, 0);
+println(i"{$ prefix.length() $} running totals, last {$ prefix[-1] $}");
+println(i"equals sequential: {$ str(prefix) == str(check) $}");
+@@@END
+
+@@@ROW b0d13ba6-e3a0-5229-bc0b-d2b893f72244
+@@@LOUP_TOPIC an LRU cache using a list for recency and a dict for lookup
+@@@CHECK run
+@@@INSTRUCTION
+Write a memory-efficient LRU cache for a web server's rendered fragments in Loup: at most N entries, a hit moves the key to most-recent, inserting into a full cache evicts the least-recently used key, and hit/miss counters are kept.
+@@@EXPLANATION
+The cache keeps values in a `dict[string, string]` for hashed lookup and recency in a `list[string]` of keys, oldest first; the capacity bounds both, so memory never grows past N entries. A hit moves its key to the end (remove by index, then push), and an insert into a full cache evicts `order[0]` from both structures. For the small N typical of fragment caches the O(N) list moves are cheap; all state is private and changed only through `modifier` methods.
+@@@CODE
+@mode(host.scripted)
+
+class LruCache {
+    let cap: int;
+    var values: dict[string, string] = {};
+    var order: list[string] = [];
+    pub var hits: int = 0;
+    pub var misses: int = 0;
+
+    new(cap: int) {
+        this.cap = cap;
+    }
+
+    pub modifier func get(key: string): Option[string] {
+        let v = this.values.get(key);
+        if (v.is_none()) {
+            this.misses = this.misses + 1;
+            return None;
+        }
+        this.hits = this.hits + 1;
+        this.order.remove(this.order.indexOf(key));
+        this.order.push(key);
+        return v;
+    }
+
+    pub modifier func put(key: string, value: string): void {
+        if (this.values.contains(key)) {
+            this.order.remove(this.order.indexOf(key));
+        } else if (this.order.length() >= this.cap) {
+            let oldest = this.order.remove(0);
+            this.values.remove(oldest);
+        }
+        this.values[key] = value;
+        this.order.push(key);
+    }
+
+    pub func keys(): list[string] {
+        return this.order;
+    }
+}
+
+let cache = LruCache(3);
+safe {
+    for (path in ["/", "/about", "/", "/pricing", "/blog", "/", "/about"]) {
+        if (cache.get(path).is_none()) {
+            cache.put(path, i"<html>{$ path $}</html>");
+        }
+    }
+}
+println(i"keys oldest->newest: {$ cache.keys() $}");
+println(i"hits {$ cache.hits $}, misses {$ cache.misses $}");
+@@@END
+
+@@@ROW b58ef154-5862-56c9-94f4-feb13260e9f4
+@@@LOUP_TOPIC refactoring list aggregation with groupBy, sortBy and sum
+@@@CHECK run
+@@@INSTRUCTION
+Refactor a CLI's "expenses by category" report from a pile of index loops into high-level Loup list operations (`groupBy`, `mapValues`, `sortByDesc`, `sum`), printing categories by total spend with their share of the whole.
+@@@EXPLANATION
+`groupBy` turns the `list[Expense]` into a `dict[string, list[Expense]]`, `mapValues` with `sum` turns each group into a total, and `sortByDesc` over the `(category, total)` entries orders the report; each step is a named transformation instead of a loop with bookkeeping variables. The overall total is one `sum` over a projection. Integer cents keep the arithmetic exact, and the share is computed in whole percent.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (groupBy, mapValues, sortByDesc, sum);
+from system.text import (padStart);
+
+struct Expense {
+    category: string;
+    cents: int;
+}
+
+let expenses = [
+    Expense(category = "travel", cents = 42000), Expense(category = "food", cents = 6150),
+    Expense(category = "software", cents = 9900), Expense(category = "food", cents = 3820),
+    Expense(category = "travel", cents = 18050), Expense(category = "office", cents = 2599),
+];
+
+let totals = mapValues(groupBy(expenses, func(e: Expense) => e.category),
+                       func(es: list[Expense]) => sum(es.map(func(e: Expense) => e.cents)));
+let grand = sum(expenses.map(func(e: Expense) => e.cents));
+for ((cat, cents) in sortByDesc(totals.entries(), func(p: (string, int)) => p.1)) {
+    let amount = i"{$ cents // 100 $}.{$ padStart(str(cents % 100), 2, "0") $}";
+    println(i"{$ cat $}: {$ amount $} ({$ cents * 100 // grand $}%)");
+}
+@@@END
+
+@@@ROW b96e0f09-fc2f-57ef-a201-f22507912bad
+@@@LOUP_TOPIC packing 12-bit samples from a list into bytes and back
+@@@CHECK run
+@@@LIB_NAME adcpack
+@@@INSTRUCTION
+Write low-level Loup code for an ADC driver that packs a list of 12-bit samples into bytes (two samples per three bytes), handles an odd sample count, rejects values outside 0..4095 before packing, and unpacks to verify the round trip.
+@@@EXPLANATION
+This is ADC driver code, so it is a `@mode(portable)` library (§1-2.4.7) that works on whole blocks: a `SampleBlock` holds up to 16 samples in a `buffer[int, 16]`, and `pack` writes them into a `PackedBlock` with a `buffer[uint8, 24]`. Two 12-bit samples `a` and `b` occupy three bytes: `a >> 4`, then `(a & 0xF) << 4 | b >> 8`, then `b & 0xFF`; an odd final sample is paired with a zero and the true sample count is stored in the block, so `unpack` drops the padding. Every value is range-checked before anything is written, and the first offending one is reported as `Err(OutOfRange(index, value))`. The host harness packs an odd-length capture, prints the bytes, unpacks it and verifies the round trip.
+@@@LIB
+@mode(portable)
+
+pub enum PackError { OutOfRange(int, int) }
+
+pub struct SampleBlock {
+    pub var s: buffer[int, 16];
+    pub var n: int = 0;
+}
+
+pub struct PackedBlock {
+    pub var bytes: buffer[uint8, 24];
+    pub var len: int = 0;
+    pub var samples: int = 0;
+}
+
+pub func pack(src: SampleBlock): Result[PackedBlock, PackError] {
+    for (i in 0..src.n) {
+        if (src.s[i] < 0 or src.s[i] > 4095) {
+            return Err(PackError.OutOfRange(i, src.s[i]));
+        }
+    }
+    var out: PackedBlock;
+    var i = 0;
+    while (i < src.n) {
+        let a = src.s[i];
+        let b = if (i + 1 < src.n) { src.s[i + 1] } else { 0 };
+        out.bytes[out.len] = (a >> 4) as uint8;
+        out.bytes[out.len + 1] = (((a & 0xF) << 4) | (b >> 8)) as uint8;
+        out.bytes[out.len + 2] = (b & 0xFF) as uint8;
+        out.len = out.len + 3;
+        i = i + 2;
+    }
+    out.samples = src.n;
+    return Ok(out);
+}
+
+pub func unpack(p: PackedBlock): SampleBlock {
+    var out: SampleBlock;
+    var k = 0;
+    while (k < p.len) {
+        let b0 = p.bytes[k] as int;
+        let b1 = p.bytes[k + 1] as int;
+        let b2 = p.bytes[k + 2] as int;
+        out.s[out.n] = (b0 << 4) | (b1 >> 4);
+        out.n = out.n + 1;
+        if (out.n < p.samples) {
+            out.s[out.n] = ((b1 & 0xF) << 8) | b2;
+            out.n = out.n + 1;
+        }
+        k = k + 3;
+    }
+    return out;
+}
+@@@CODE
+@mode(host.scripted)
+
+from adcpack import (SampleBlock, PackedBlock, PackError, pack, unpack);
+
+func blockOf(xs: list[int]): SampleBlock {
+    var b: SampleBlock;
+    for (x in xs) {
+        b.s[b.n] = x;
+        b.n = b.n + 1;
+    }
+    return b;
+}
+
+let capture = [0, 4095, 2048, 1, 300, 3000, 77];
+let packed = match pack(blockOf(capture)) {
+    Ok(p) => p,
+    Err(e) => { throw ValueError(i"capture not packable: {$ e $}"); }
+};
+var raw: list[int] = [];
+for (i in 0..packed.len) {
+    raw.push(packed.bytes[i] as int);
+}
+println(i"{$ capture.length() $} samples -> {$ packed.len $} bytes: {$ raw $}");
+
+let back = unpack(packed);
+var restored: list[int] = [];
+for (i in 0..back.n) {
+    restored.push(back.s[i]);
+}
+println(i"unpacked {$ restored $}");
+println(i"round trip ok: {$ str(restored) == str(capture) $}");
+match pack(blockOf([10, 5000])) {
+    Ok(_) => println("unexpected"),
+    Err(PackError.OutOfRange(i, v)) => println(i"refused sample #{$ i $} = {$ v $}"),
+}
+@@@END
+
+@@@ROW beb7fe2f-403d-5fda-9f54-0c211956aa7d
+@@@LOUP_TOPIC wrapping a flat list as a bounds-checked matrix
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level `Matrix` wrapper for a production pricing engine that stores a rows × cols grid of integers in one flat `list[int]`, with `get`/`set` that report the offending (row, col) instead of a confusing flat-index error, and a `rowSum` helper.
+@@@EXPLANATION
+A flat list with `r * cols + c` indexing keeps the grid in one contiguous list and guarantees a rectangular shape. The pitfall of flat indexing is that a bad column can still land inside the list (row 1, col 9 might be a valid flat index), so the wrapper checks row and column separately and throws `IndexError` naming both. `set` writes a `var` field's element and is therefore a `modifier`; `rowSum` slices one row out of the flat list.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (sum);
+
+class Matrix {
+    let rows: int;
+    let cols: int;
+    var cells: list[int];
+
+    new(rows: int, cols: int) {
+        this.rows = rows;
+        this.cols = cols;
+        this.cells = [0 for _ in 0..rows * cols];
+    }
+
+    func at(r: int, c: int): int {
+        if (r < 0 or r >= this.rows or c < 0 or c >= this.cols) {
+            throw IndexError(i"cell ({$ r $}, {$ c $}) outside {$ this.rows $}x{$ this.cols $}");
+        }
+        return r * this.cols + c;
+    }
+
+    pub func get(r: int, c: int): int {
+        return this.cells[this.at(r, c)];
+    }
+
+    pub modifier func set(r: int, c: int, v: int): void {
+        this.cells[this.at(r, c)] = v;
+    }
+
+    pub func rowSum(r: int): int {
+        let start = this.at(r, 0);
+        return sum(this.cells[start:start + this.cols]);
+    }
+}
+
+let prices = Matrix(3, 4);     # 3 regions x 4 tiers
+safe {
+    for (r in 0..3) {
+        for (c in 0..4) {
+            prices.set(r, c, 1000 + r * 100 + c * 250);
+        }
+    }
+}
+println(i"region 1 tier 2: {$ prices.get(1, 2) $}, region 1 total: {$ prices.rowSum(1) $}");
+try {
+    safe {
+        prices.set(1, 9, 0);       # flat index 13 would have been "valid"
+    }
+} catch (IndexError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW bf9ab137-eb03-535c-87c8-f3756e737708
+@@@LOUP_TOPIC returning new lists from library functions for safe sharing
+@@@CHECK run
+@@@INSTRUCTION
+For a thread-safe Loup library that maintains feature-flag rollout lists, design the API so that updates return a new list (`withUser`, `withoutUser`) rather than mutating, and show several threads reading an old version while the main thread produces new versions.
+@@@EXPLANATION
+Functions that take a list and return a new one never modify their input, so any version a thread is reading stays exactly as it was; this is the "persistent data" style, and in Loup it falls out of list value semantics. The library functions take plain (read-only) parameters and build results with comprehensions or `+`. Readers capture whichever version they were given, and the main thread can keep deriving versions without coordination. An implementation may also share storage between versions until one is written (copy-on-write is permitted by §1-10.3, not promised), which keeps unchanged versions cheap where it does.
+@@@CODE
+@mode(host.scripted)
+
+func withUser(rollout: list[string], user: string): list[string] {
+    if (rollout.contains(user)) {
+        return rollout;
+    }
+    return rollout + [user];
+}
+
+func withoutUser(rollout: list[string], user: string): list[string] {
+    return [u for u in rollout if u != user];
+}
+
+let v1 = ["ana", "raj"];
+let readers = [Thread.spawnWith(func() => i"reader {$ k $} sees {$ v1 $}") for k in 0..2];
+
+let v2 = withUser(v1, "li");
+let v3 = withoutUser(v2, "ana");
+
+for (r in readers) {
+    println(r.join());
+}
+println(i"v1={$ v1 $} v2={$ v2 $} v3={$ v3 $}");
+@@@END
+
+@@@ROW c7576c54-f8e6-54fa-9282-cdf1945a6200
+@@@LOUP_TOPIC tracing head/tail indices of a list-backed ring queue
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level ring queue over a fixed list for a memory-constrained serial driver, with a debug trace that prints head, tail, count and the raw slot contents after each operation, so an off-by-one in the wrap-around is easy to spot.
+@@@EXPLANATION
+The queue preallocates `cap` slots and moves `head` (next read) and `tail` (next write) modulo the capacity; `count` disambiguates full from empty, the classic source of ring-buffer bugs. The trace method renders the internal indices and the raw slot list, including stale values left in freed slots, which is exactly the information needed to debug wrap-around. Full and empty conditions return `false`/`None` rather than overwriting or reading garbage.
+@@@CODE
+@mode(host.scripted)
+
+class RingQueue {
+    var slots: list[int];
+    var head: int = 0;
+    var tail: int = 0;
+    var count: int = 0;
+
+    new(cap: int) {
+        this.slots = [0 for _ in 0..cap];
+    }
+
+    pub modifier func put(v: int): bool {
+        if (this.count == this.slots.length()) {
+            return false;
+        }
+        this.slots[this.tail] = v;
+        this.tail = (this.tail + 1) % this.slots.length();
+        this.count = this.count + 1;
+        return true;
+    }
+
+    pub modifier func take(): Option[int] {
+        if (this.count == 0) {
+            return None;
+        }
+        let v = this.slots[this.head];
+        this.head = (this.head + 1) % this.slots.length();
+        this.count = this.count - 1;
+        return Some(v);
+    }
+
+    pub func trace(op: string): string {
+        return i"{$ op $}: head={$ this.head $} tail={$ this.tail $} count={$ this.count $} slots={$ this.slots $}";
+    }
+}
+
+let q = RingQueue(3);
+safe {
+    for (v in [11, 22, 33, 44]) {
+        let ok = q.put(v);
+        println(q.trace(i"put {$ v $} ok={$ ok $}"));
+    }
+    for (k in 0..2) {
+        let got = q.take();
+        println(q.trace(i"take -> {$ got ?? -1 $}"));
+    }
+    q.put(55);
+    println(q.trace("put 55 (wraps)"));
+}
+@@@END
+
+@@@ROW ded1135b-e36e-5b8a-8f16-7dc0ac200934
+@@@LOUP_TOPIC counting matches in a list of lines with countWhere
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic, fast Loup version of `grep -c` for a CLI: count the lines of a file that contain a pattern, case-insensitively, without building a filtered list just to measure its length. Create a small sample file to run it on.
+@@@EXPLANATION
+`xs.filter(p).length()` builds an entire list only to count it. `system.collections.countWhere(xs, p)` walks the list once and returns the count. The pattern is lower-cased once outside the predicate, so each line pays for one `toLowerCase()` and one `contains`. The file is read with the prelude's `readText` and split once into lines; the sample file is created and removed by the program.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (countWhere);
+from io.fs import (remove);
+
+func grepCount(path: string, pattern: string): int {
+    let needle = pattern.toLowerCase();
+    let lines = readText(path).split("\n");
+    return countWhere(lines, func(l: string) => l.toLowerCase().contains(needle));
+}
+
+writeText("b41_app.log", "INFO start\nERROR disk full\nwarn slow query\nError: retry 1\nINFO done\n");
+println(i"error lines: {$ grepCount("b41_app.log", "error") $}");
+println(i"info lines:  {$ grepCount("b41_app.log", "INFO") $}");
+remove("b41_app.log");
+@@@END
+
+@@@ROW e68a9700-ca70-52d8-8af5-d27ce19da660
+@@@LOUP_TOPIC idioms for keeping a list's size under control
+@@@CHECK run
+@@@INSTRUCTION
+Write idiomatic Loup for a memory-limited metrics agent showing the everyday ways to keep a list small: keep only the last N samples with a negative slice, drop processed items in bulk, reuse a scratch list with `clear()`, and downsample with a stepped slice.
+@@@EXPLANATION
+Each idiom is one expression: `xs = xs[-N:]` keeps the newest N (and is a no-op on shorter lists, since slices clamp), `xs = [x for x in xs if keep(x)]` drops many items in one pass rather than repeated `remove`, `scratch.clear()` empties a reused buffer in place, and `xs[::k]` keeps every k-th sample for coarse history. The program applies them to a stream of samples and prints the size after each step.
+@@@CODE
+@mode(host.scripted)
+
+let N = 10;
+var samples: list[int] = [];
+var scratch: list[int] = [];
+var flushed = 0;
+
+for (t in 0..95) {
+    samples.push((t * 17) % 100);
+    if (samples.length() > 2 * N) {
+        samples = samples[-N:];                     # keep the newest N
+    }
+    scratch.push(t);
+    if (scratch.length() == 25) {
+        flushed = flushed + scratch.length();
+        scratch.clear();                            # reuse the buffer
+    }
+}
+println(i"recent window: {$ samples.length() $} samples {$ samples $}");
+println(i"flushed {$ flushed $}, scratch holds {$ scratch.length() $}");
+
+let filtered = [s for s in samples if s >= 20];     # bulk drop
+println(i"after dropping small values: {$ filtered.length() $}");
+let coarse = samples[::3];                          # downsample
+println(i"coarse history: {$ coarse $}");
+@@@END
+
+@@@ROW e74983f4-13f8-5996-bf73-b84edd6fafea
+@@@LOUP_TOPIC refactoring an async work queue from remove(0) to a head index
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this async job runner, which pops work with `jobs.remove(0)` (shifting the whole list each time) and appends follow-up jobs as it goes, into a low-level version with a head index that never shifts, and show both process the same jobs in the same order:
+
+    while (jobs.length() > 0) { let j = jobs.remove(0); for (f in await run(j)) { jobs.push(f); } }
+@@@EXPLANATION
+`remove(0)` moves every remaining element down one slot, so draining n jobs costs O(n²) element moves. The refactor treats the list as an append-only log with a `head` cursor: reading `jobs[head]` and incrementing `head` is O(1), and follow-up jobs are still appended with `push`. Order is unchanged because both versions consume from the front and append to the back. When the consumed prefix gets large it can be discarded with one slice.
+@@@CODE
+@mode(host.scripted)
+
+async func run(job: string): Task[list[string]] {
+    if (job.length() < 6) {
+        return [job + ".a", job + ".b"];
+    }
+    return [];
+}
+
+async func drainShifting(start: list[string]): Task[list[string]] {
+    var jobs = start;
+    var done: list[string] = [];
+    while (jobs.length() > 0) {
+        let j = jobs.remove(0);
+        done.push(j);
+        for (f in await run(j)) {
+            jobs.push(f);
+        }
+    }
+    return done;
+}
+
+async func drainIndexed(start: list[string]): Task[list[string]] {
+    var jobs = start;
+    var head = 0;
+    var done: list[string] = [];
+    while (head < jobs.length()) {
+        let j = jobs[head];
+        head = head + 1;
+        done.push(j);
+        for (f in await run(j)) {
+            jobs.push(f);
+        }
+    }
+    return done;
+}
+
+let a = await drainShifting(["j1", "j2"]);
+let b = await drainIndexed(["j1", "j2"]);
+println(b);
+println(i"{$ b.length() $} jobs, same order: {$ str(a) == str(b) $}");
+@@@END
+
+@@@ROW ebb06b27-ec46-5a01-a167-bacaa55f945e
+@@@LOUP_TOPIC fixed-width binary records from a list written in an async task
+@@@CHECK run
+@@@INSTRUCTION
+Write an async Loup task that serializes a list of inventory records to a binary file of fixed-size 16-byte records (8-byte ASCII SKU padded with spaces, 4-byte big-endian quantity, 4-byte big-endian price in cents), then reads the file back and decodes record 2 directly by offset.
+@@@EXPLANATION
+Fixed-size records make random access trivial: record `k` starts at byte `16 * k`. The writer builds each record as a `list[int]` (SKU characters padded with `system.text.padEnd`, then big-endian integers produced with shifts and masks), concatenates them, converts once with `bytesFromInts` and writes with `writeBytes`. Reading uses `readBytes` and decodes fields by offset from the `bytes` value. SKUs longer than 8 characters are rejected rather than truncated.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (padEnd, toBytes);
+from io.fs import (remove);
+
+struct Item {
+    sku: string;
+    qty: int;
+    cents: int;
+}
+
+func be32(n: int): list[int] {
+    return [(n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF];
+}
+
+async func writeRecords(path: string, items: list[Item]): Task[int] {
+    var out: list[int] = [];
+    for (it in items) {
+        if (it.sku.length() > 8) {
+            throw ValueError(i"sku {$ it.sku $} longer than 8 characters");
+        }
+        let skuBytes = toBytes(padEnd(it.sku, 8, " "));
+        out = out + skuBytes.toList() + be32(it.qty) + be32(it.cents);
+    }
+    writeBytes(path, bytesFromInts(out));
+    return items.length();
+}
+
+func readRecord(data: bytes, k: int): string {
+    let base = 16 * k;
+    let sku = data.slice(base, base + 8).toString().trim();
+    let qty = (data[base + 8] << 24) | (data[base + 9] << 16) | (data[base + 10] << 8) | data[base + 11];
+    let cents = (data[base + 12] << 24) | (data[base + 13] << 16) | (data[base + 14] << 8) | data[base + 15];
+    return i"{$ sku $} qty={$ qty $} cents={$ cents $}";
+}
+
+let items = [
+    Item(sku = "BOLT-M4", qty = 1200, cents = 9),
+    Item(sku = "NUT-M4", qty = 900, cents = 4),
+    Item(sku = "HINGE", qty = 40, cents = 1299)
+];
+let n = await writeRecords("b41_inventory.bin", items);
+let data = readBytes("b41_inventory.bin");
+println(i"wrote {$ n $} records, {$ data.length() $} bytes");
+println(readRecord(data, 2));
+remove("b41_inventory.bin");
+@@@END
+
+@@@ROW fa74c386-d9d5-56f1-9b79-123a2cc6bae9
+@@@LOUP_TOPIC orchestrating sensor readings into alarms with list pipelines
+@@@HOST_SIDE the polling cycle runs on the monitor's gateway, a hosted OS
+@@@CHECK run
+@@@INSTRUCTION
+Write a high-level Loup snippet for a cold-storage monitor that orchestrates one polling cycle: take the list of readings from all freezers, drop sensor faults, convert to Celsius, flag freezers above -15 °C for 3 consecutive readings, and print an alarm list sorted by severity.
+@@@EXPLANATION
+Each stage is a list operation: a comprehension drops faults and converts units, `groupBy` collects readings per freezer, a small predicate checks the last three readings of each group using a negative slice, and `sortByDesc` orders the alarms by the warmest temperature. Because every stage produces a new list or dict, the raw readings remain available for logging. The code reads like the description of the cycle, which is what makes it easy to change.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (groupBy, sortByDesc);
+
+struct Reading {
+    freezer: string;
+    tenthsF: int;      # tenths of a degree Fahrenheit; -9999 means sensor fault
+}
+
+let raw = [
+    Reading(freezer = "A", tenthsF = 0), Reading(freezer = "B", tenthsF = 80), Reading(freezer = "C", tenthsF = -9999),
+    Reading(freezer = "A", tenthsF = 20), Reading(freezer = "B", tenthsF = 95), Reading(freezer = "C", tenthsF = -40),
+    Reading(freezer = "A", tenthsF = 10), Reading(freezer = "B", tenthsF = 110), Reading(freezer = "C", tenthsF = -35),
+];
+
+let celsius = [(r.freezer, (r.tenthsF - 320) * 5 // 90) for r in raw if r.tenthsF != -9999];
+let byFreezer = groupBy(celsius, func(p: (string, int)) => p.0);
+
+var alarms: list[(string, int)] = [];
+for ((name, rs) in byFreezer.entries()) {
+    let temps: list[int] = [p.1 for p in rs];
+    let last3 = temps[-3:];
+    if (last3.length() == 3 and last3.all(func(t: int) => t > -15)) {
+        alarms.push((name, temps[-1]));
+    }
+}
+for ((name, t) in sortByDesc(alarms, func(a: (string, int)) => a.1)) {
+    println(i"ALARM freezer {$ name $}: {$ t $} C for 3 readings");
+}
+println(i"{$ raw.length() $} readings, {$ raw.length() - celsius.length() $} sensor fault(s) dropped");
+@@@END
+
+@@@ROW ffb34d92-921b-5250-bba3-d9a26959b919
+@@@LOUP_TOPIC a generic rule-based validator over list[T]
+@@@CHECK run
+@@@INSTRUCTION
+Write an extensible generic validator for a Loup library: `validateAll[T](xs: list[T], rules: list[fn(T): Option[string]]): list[string]` returns every problem as "item N: message". Use it for a list of usernames and, unchanged, for a list of port numbers.
+@@@EXPLANATION
+A rule is any function from an element to `Option[string]`: `None` means fine, `Some(msg)` describes the problem. Because both the list and the rules are generic over `T`, the same validator serves strings, ints or structs, and callers extend it by passing more functions rather than editing the library. The validator applies every rule to every item and keeps all messages, prefixed with the item's position.
+@@@CODE
+@mode(host.scripted)
+
+func validateAll[T](xs: list[T], rules: list[fn(T): Option[string]]): list[string] {
+    var problems: list[string] = [];
+    for (i in 0..xs.length()) {
+        for (rule in rules) {
+            match rule(xs[i]) {
+                Some(msg) => problems.push(i"item {$ i $}: {$ msg $}"),
+                None => {}
+            }
+        }
+    }
+    return problems;
+}
+
+let nameRules: list[fn(string): Option[string]] = [
+    func(s: string): Option[string] { return if (s.length() < 3) { Some("too short") } else { None }; },
+    func(s: string): Option[string] { return if (s.contains(" ")) { Some("contains a space") } else { None }; },
+];
+let portRules: list[fn(int): Option[string]] = [
+    func(p: int): Option[string] { return if (p < 1 or p > 65535) { Some(i"{$ p $} is not a port") } else { None }; },
+    func(p: int): Option[string] { return if (p < 1024 and p > 0) { Some(i"{$ p $} is privileged") } else { None }; },
+];
+
+println(validateAll(["ana", "bo", "joe smith"], nameRules));
+println(validateAll([8080, 80, 70000, 443], portRules));
+@@@END

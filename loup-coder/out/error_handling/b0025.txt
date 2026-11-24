@@ -1,0 +1,1376 @@
+@@@ROW 370e79ac-916d-5da5-ab39-c8a981db6b01
+@@@LOUP_TOPIC Option[T] lookups in a registry
+@@@CHECK run
+@@@INSTRUCTION
+Help me understand Option by way of a plugin registry for our production image pipeline: plugins register under a name, and `find(name)` may come up empty. How does Option keep the registry extensible as third parties add plugins, and how do I keep lookups fast?
+@@@EXPLANATION
+`Option[T]` is the built-in type for "maybe a value": `Some(v)` or `None` (§1-9.3). A registry backed by a `dict` already speaks this language, because `dict.get` returns an `Option`, so `find` can return it unchanged in a single hash lookup. Callers must decide what a missing plugin means, which is what keeps the registry extensible: new plugins simply appear as `Some`, and code written before they existed still handles `None`. The program registers two filters and runs a job list that names a plugin nobody installed.
+@@@CODE
+@mode(host.scripted)
+
+struct Plugin {
+    name: string;
+    costMs: int;
+}
+
+class Registry {
+    var plugins: dict[string, Plugin] = {};
+
+    pub modifier func register(p: Plugin): void {
+        this.plugins[p.name] = p;
+    }
+
+    pub func find(name: string): Option[Plugin] {
+        return this.plugins.get(name);
+    }
+}
+
+let reg = Registry();
+safe {
+    reg.register(Plugin(name = "sharpen", costMs = 12));
+    reg.register(Plugin(name = "watermark", costMs = 4));
+}
+
+var total = 0;
+for (step in ["sharpen", "denoise", "watermark"]) {
+    match reg.find(step) {
+        Some(p) => {
+            total = total + p.costMs;
+            println(i"ran {$ p.name $} ({$ p.costMs $} ms)");
+        },
+        None => println(i"skipped {$ step $}: plugin not installed"),
+    }
+}
+println(i"pipeline time {$ total $} ms");
+@@@END
+@@@ROW 4c235c2f-598c-50ba-a05f-85c1fd76332b
+@@@LOUP_TOPIC Option[T] in an imperative control loop
+@@@LIB_NAME liftqueue
+@@@CHECK run
+@@@INSTRUCTION
+Our elevator controller loop asks "is there a pending request above the current floor?" and today the answer is -1 for no. Explain how an Option would model that answer, and show the imperative control loop using it, with no extra allocation per tick.
+@@@EXPLANATION
+`nextRequestAbove` returns `Option[int]`: `Some(floor)` when there is work in that direction and `None` otherwise. Unlike -1, `None` cannot be mistaken for a floor number (basement floors are negative in some buildings), and the loop must handle both cases before moving. Creating `Some(floor)` wraps an int and `None` carries nothing, so a tick allocates nothing; the pending requests live in a fixed `buffer[int, 8]` inside a `Requests` struct. That queue and the direction logic are a `@mode(portable)` library (§1-2.4.7), the controller's code; the host harness runs the car through a few ticks, reversing direction when nothing is pending above.
+@@@LIB
+@mode(portable)
+
+pub struct Requests {
+    pub var floors: buffer[int, 8];
+    pub var count: int = 0;
+}
+
+pub func noRequests(): Requests {
+    var f: buffer[int, 8];
+    return Requests(floors = f);
+}
+
+pub func add(edits r: Requests, floor: int): void {
+    if (r.count < 8) {
+        r.floors[r.count] = floor;
+        r.count = r.count + 1;
+    }
+}
+
+pub func remove(edits r: Requests, floor: int): void {
+    var kept = 0;
+    for (i in 0..r.count) {
+        if (r.floors[i] != floor) {
+            r.floors[kept] = r.floors[i];
+            kept = kept + 1;
+        }
+    }
+    r.count = kept;
+}
+
+pub func nextRequestAbove(r: Requests, floor: int): Option[int] {
+    var best: Option[int] = None;
+    for (i in 0..r.count) {
+        let f = r.floors[i];
+        let closer = match best {
+            Some(b) => f < b,
+            None => true,
+        };
+        if (f > floor and closer) {
+            best = Some(f);
+        }
+    }
+    return best;
+}
+
+pub func nextRequestBelow(r: Requests, floor: int): Option[int] {
+    var best: Option[int] = None;
+    for (i in 0..r.count) {
+        let f = r.floors[i];
+        let closer = match best {
+            Some(b) => f > b,
+            None => true,
+        };
+        if (f < floor and closer) {
+            best = Some(f);
+        }
+    }
+    return best;
+}
+@@@CODE
+@mode(host.scripted)
+
+from liftqueue import (Requests, noRequests, add, remove, nextRequestAbove, nextRequestBelow);
+
+var floor = 2;
+var pending = noRequests();
+for (f in [5, -1, 7]) {
+    add(edits: pending, f);
+}
+var tick = 0;
+while (pending.count > 0 and tick < 5) {
+    let target = match nextRequestAbove(pending, floor) {
+        Some(f) => f,
+        None => nextRequestBelow(pending, floor) ?? floor,
+    };
+    println(i"tick {$ tick $}: floor {$ floor $} -> {$ target $}");
+    floor = target;
+    remove(edits: pending, target);
+    tick = tick + 1;
+}
+@@@END
+@@@ROW 60267a59-20d9-5c73-a200-33dfe37630ef
+@@@LOUP_TOPIC Option[T] as an end-of-work signal for workers
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup and building a thumbnail worker pool. Each worker repeatedly asks its queue for the next job; the queue answers with Option, and None means "you're done". Explain how that use of Option works and how the threads should be managed so new job types can be added later.
+@@@EXPLANATION
+`Option[Job]` gives the queue a typed way to say "no more work": the worker's loop continues while it gets `Some(job)` and exits on `None`, with no special sentinel job. Here each thread owns its own queue (a list it pops from by index), so no queue is shared and nothing needs locking; that is the shape Loup's `Sendable` rules encourage (§2-1.8.1). Because jobs are an enum, new job types are new variants, and the worker's `match` will refuse to compile until they are handled. Each thread returns a count, combined after `join()`.
+@@@CODE
+@mode(host.scripted)
+
+enum Job {
+    Thumb(file: string),
+    Skip(reason: string),
+}
+
+func nextJob(queue: list[Job], index: int): Option[Job] {
+    if (index >= queue.length()) {
+        return None;
+    }
+    return Some(queue[index]);
+}
+
+func worker(queue: list[Job]): int {
+    var done = 0;
+    var i = 0;
+    while (true) {
+        match nextJob(queue, i) {
+            Some(Thumb(_)) => { done = done + 1; },
+            Some(Skip(_)) => {},
+            None => { break; },
+        }
+        i = i + 1;
+    }
+    return done;
+}
+
+let queues = [
+    [Job.Thumb(file = "a.jpg"), Job.Thumb(file = "b.jpg")],
+    [Job.Skip(reason = "corrupt"), Job.Thumb(file = "c.png")],
+    [],
+];
+var handles: list[ThreadHandle[int]] = [];
+for (q in queues) {
+    handles.push(Thread.spawnWith(func() => worker(q)));
+}
+var total = 0;
+for (h in handles) {
+    total = total + h.join();
+}
+println(i"thumbnails generated: {$ total $}");
+@@@END
+@@@ROW 614884b5-750f-5c43-b212-4c271023e154
+@@@LOUP_TOPIC Option[T] for optional command-line limits
+@@@CHECK run
+@@@INSTRUCTION
+Explain Option to me through a `head`-style CLI where `-n` is optional: without it, print every line. Implement it so the "no limit" case doesn't need a fake huge number, and tell me whether Option adds runtime cost here.
+@@@EXPLANATION
+The limit is naturally an `Option[int]`: `Some(n)` when the user passed `-n`, `None` for "no limit". The printing loop checks the limit only when it exists, so there is no magic `999999999` that could someday be too small. The cost is one tag check per line, which is what a sentinel comparison would cost anyway, and `None` itself carries no data. Parsing the flag returns `None` when it is absent, so the default lives in the type rather than in a constant.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func limitFlag(argv: list[string]): Option[int] {
+    for (i in 1..argv.length()) {
+        if (argv[i - 1] == "-n") {
+            return match parseInt(argv[i]) {
+                Ok(n) => Some(n),
+                Err(_) => None,
+            };
+        }
+    }
+    return None;
+}
+
+func head(lines: list[string], limit: Option[int]): void {
+    var printed = 0;
+    for (line in lines) {
+        match limit {
+            Some(n) => {
+                if (printed >= n) {
+                    return;
+                }
+            },
+            None => {},
+        }
+        println(i"  {$ line $}");
+        printed = printed + 1;
+    }
+}
+
+let text = ["alpha", "beta", "gamma", "delta"];
+for (argv in [["-n", "2"], []]) {
+    println(i"head {$ argv $}:");
+    head(text, limitFlag(argv));
+}
+@@@END
+@@@ROW 61d3e160-89ca-5987-9bb5-16abc93def53
+@@@LOUP_TOPIC Task[Option[T]] from an async resolver
+@@@CHECK run
+@@@INSTRUCTION
+How should I think about an async DNS-style resolver that returns `Task[Option[string]]`? Walk me through handling the result step by step in imperative style: await, check, then fall back to a secondary resolver.
+@@@EXPLANATION
+An `async func` returning `Task[Option[string]]` produces, once awaited, an ordinary `Option[string]` (§1-18.7). Handling it imperatively means: await the primary, `match` the result and return the value if present, otherwise await the secondary and decide what to do if it is also `None`. Each step is explicit, which is easy to log and step through in a debugger. The program resolves three hostnames, one known only to the secondary and one known to neither.
+@@@CODE
+@mode(host.scripted)
+
+let primaryZone = {"api.local": "10.0.0.5"};
+let secondaryZone = {"api.local": "10.0.0.6", "db.local": "10.0.1.9"};
+
+async func primary(host: string): Task[Option[string]] {
+    return primaryZone.get(host);
+}
+
+async func secondary(host: string): Task[Option[string]] {
+    return secondaryZone.get(host);
+}
+
+async func resolve(host: string): Task[string] {
+    match await primary(host) {
+        Some(ip) => { return i"{$ host $} -> {$ ip $} (primary)"; },
+        None => {},
+    }
+    println(i"  primary had no record for {$ host $}, asking secondary");
+    match await secondary(host) {
+        Some(ip) => { return i"{$ host $} -> {$ ip $} (secondary)"; },
+        None => {},
+    }
+    return i"{$ host $} -> NXDOMAIN";
+}
+
+for (h in ["api.local", "db.local", "cache.local"]) {
+    println(await resolve(h));
+}
+@@@END
+@@@ROW 647594cf-d0a0-52a0-a8ba-f5ab7350801e
+@@@LOUP_TOPIC Option[T] for scoped symbol lookup
+@@@CHECK run
+@@@INSTRUCTION
+Teach me Option using a compiler's symbol table: looking up an identifier walks outward through nested scopes and may fail. Then resolve the identifiers of several functions in parallel threads, one thread per function, the idiomatic Loup way.
+@@@EXPLANATION
+Lookup in one scope is `dict.get`, an `Option`; walking outward means trying the next scope only when the current one returned `None`, which `??`-style fallbacks or a loop express directly. An unresolved identifier stays `None` all the way out and becomes a diagnostic, never a null symbol. Each function's resolution only reads its own scope chain, a value, so it can run on its own thread with `Thread.spawnWith`; the result is a list of diagnostics returned to the main thread (§2-1.8.1). The program resolves two small functions, one of which uses an undeclared name.
+@@@CODE
+@mode(host.scripted)
+
+func lookup(scopes: list[dict[string, string]], name: string): Option[string] {
+    var i = scopes.length() - 1;
+    while (i >= 0) {
+        match scopes[i].get(name) {
+            Some(kind) => { return Some(kind); },
+            None => {},
+        }
+        i = i - 1;
+    }
+    return None;
+}
+
+func check(fnName: string, scopes: list[dict[string, string]], uses: list[string]): list[string] {
+    var diags: list[string] = [];
+    for (u in uses) {
+        match lookup(scopes, u) {
+            Some(_) => {},
+            None => diags.push(i"{$ fnName $}: undeclared identifier '{$ u $}'"),
+        }
+    }
+    return diags;
+}
+
+let globals = {"print": "fn", "MAX": "int"};
+let jobs = [
+    ("area", [globals, {"w": "float", "h": "float"}], ["w", "h", "MAX"]),
+    ("greet", [globals, {"name": "string"}], ["print", "name", "nmae"]),
+];
+
+var handles: list[ThreadHandle[list[string]]] = [];
+for (job in jobs) {
+    let (fnName, scopes, uses) = job;
+    handles.push(Thread.spawnWith(func() => check(fnName, scopes, uses)));
+}
+var errors = 0;
+for (h in handles) {
+    for (d in h.join()) {
+        println(d);
+        errors = errors + 1;
+    }
+}
+println(i"{$ errors $} error(s)");
+@@@END
+@@@ROW 66292eab-4ec1-55bd-a25c-4e27e3f1a5e8
+@@@LOUP_TOPIC serializing Option[T] fields into fixed-width records
+@@@CHECK run
+@@@INSTRUCTION
+On a flight data recorder with tight storage, each record is a fixed-width text line and some fields (GPS altitude) are optional. Explain how Option fits a fixed-width format, and show records serialized on separate threads without any shared buffer.
+@@@EXPLANATION
+A fixed-width format needs a representation for absence that cannot collide with a value; here a run of dashes fills the altitude field when it is `None`, and the decoder maps the dashes back to `None`. `Option[int]` makes the serializer handle both cases with one `match`, so a missing reading can never be written as `0`. Every thread formats its own record (a value) and returns a string; nothing is appended to a shared buffer, which keeps the threads safe without locks (§2-1.8.1). The program writes three records and decodes the altitudes back.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct Sample {
+    t: int;
+    speed: int;
+    altitude: int?;
+}
+
+func pad(text: string, width: int): string {
+    var out = text;
+    while (out.length() < width) {
+        out = " " + out;
+    }
+    return out;
+}
+
+func encode(s: Sample): string {
+    let alt = match s.altitude {
+        Some(a) => pad(str(a), 6),
+        None => "------",
+    };
+    return pad(str(s.t), 5) + pad(str(s.speed), 4) + alt;
+}
+
+func decodeAltitude(line: string): Option[int] {
+    let field = line.substring(9, 15);
+    if (field == "------") {
+        return None;
+    }
+    return match parseInt(field.trim()) {
+        Ok(a) => Some(a),
+        Err(_) => None,
+    };
+}
+
+let samples = [
+    Sample(t = 1, speed = 210, altitude = Some(10450)),
+    Sample(t = 2, speed = 212, altitude = None),
+    Sample(t = 3, speed = 215, altitude = Some(10480))
+];
+var handles: list[ThreadHandle[string]] = [];
+for (s in samples) {
+    handles.push(Thread.spawnWith(func() => encode(s)));
+}
+for (h in handles) {
+    let line = h.join();
+    println(i"[{$ line $}] altitude {$ repr(decodeAltitude(line)) $}");
+}
+@@@END
+@@@ROW 707c2926-8446-53bb-acd9-7530ae6a8d6d
+@@@LOUP_TOPIC optional struct fields managed with helper functions
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a todo-list CLI where tasks may have a due date and may have an assignee. Explain Option in that setting and show a maintainable way to manage the optional fields, so sorting and display code doesn't repeat the same `match` everywhere.
+@@@EXPLANATION
+Each optional field is declared `T?`, and absence is `None` rather than an empty string. To keep code maintainable, put the decision about what absence means into small helpers (`dueLabel`, `dueSortKey`, `owner`) and use them everywhere; each helper is the one place a `match` or `??` appears for that field. If the policy changes (say, tasks without a date should sort first), only one helper changes. The program lists tasks in due order, with undated tasks last.
+@@@CODE
+@mode(host.scripted)
+
+struct Task {
+    title: string;
+    dueDay: int?;
+    assignee: string?;
+}
+
+func dueSortKey(t: Task): int {
+    return t.dueDay ?? 100000;
+}
+
+func dueLabel(t: Task): string {
+    return match t.dueDay {
+        Some(d) => i"day {$ d $}",
+        None => "no date",
+    };
+}
+
+func owner(t: Task): string {
+    return t.assignee ?? "unassigned";
+}
+
+func byDue(tasks: list[Task]): list[Task] {
+    var out: list[Task] = [];
+    var rest = tasks;
+    while (rest.length() > 0) {
+        var best = 0;
+        for (i in 1..rest.length()) {
+            if (dueSortKey(rest[i]) < dueSortKey(rest[best])) {
+                best = i;
+            }
+        }
+        out.push(rest[best]);
+        var next: list[Task] = [];
+        for (j in 0..rest.length()) {
+            if (j != best) {
+                next.push(rest[j]);
+            }
+        }
+        rest = next;
+    }
+    return out;
+}
+
+let tasks = [
+    Task(title = "renew domain", dueDay = None, assignee = Some("ola")),
+    Task(title = "ship v2", dueDay = Some(14), assignee = None),
+    Task(title = "pay invoice", dueDay = Some(3), assignee = Some("raj")),
+];
+for (t in byDue(tasks)) {
+    println(i"{$ t.title $} | {$ dueLabel(t) $} | {$ owner(t) $}");
+}
+@@@END
+@@@ROW 73f28a91-57fd-5f0b-83f1-d8868acf1400
+@@@LOUP_TOPIC generic Option-returning search helpers
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to design a scalable search API around Option for a process table in a task manager: one generic `findFirst` helper that works for any record type and predicate, reused for "process by pid", "first zombie", and "first process over 1 GiB".
+@@@EXPLANATION
+A generic function `findFirst[T](items: list[T], pred: fn(T): bool): Option[T]` captures the search once; every specific query is just a predicate. Returning `Option[T]` means each query's "not found" case is handled at its call site, and the helper scales to any record type without duplication. The search stops at the first match, so its cost is proportional to how far it has to look. The program runs three queries over the same process table.
+@@@CODE
+@mode(host.scripted)
+
+struct Proc {
+    pid: int;
+    name: string;
+    state: string;
+    rssMb: int;
+}
+
+func findFirst[T](items: list[T], pred: fn(T): bool): Option[T] {
+    for (item in items) {
+        if (pred(item)) {
+            return Some(item);
+        }
+    }
+    return None;
+}
+
+let table = [
+    Proc(pid = 1, name = "init", state = "S", rssMb = 12),
+    Proc(pid = 840, name = "postgres", state = "S", rssMb = 1900),
+    Proc(pid = 912, name = "cron", state = "Z", rssMb = 0),
+];
+
+func show(label: string, p: Option[Proc]): void {
+    let text = p.map(func(x: Proc): string { return i"{$ x.name $} (pid {$ x.pid $})"; }) ?? "none";
+    println(i"{$ label $}: {$ text $}");
+}
+
+show("pid 840", findFirst(table, func(p: Proc): bool { return p.pid == 840; }));
+show("first zombie", findFirst(table, func(p: Proc): bool { return p.state == "Z"; }));
+show("over 1 GiB", findFirst(table, func(p: Proc): bool { return p.rssMb > 1024; }));
+show("pid 4242", findFirst(table, func(p: Proc): bool { return p.pid == 4242; }));
+@@@END
+@@@ROW 7662796c-53a4-580b-bfa1-fd0e3ce52c5e
+@@@LOUP_TOPIC handling optional fields in thread-collected system stats
+@@@CHECK run
+@@@INSTRUCTION
+Explain how I should handle Options when collecting per-disk statistics on several threads, where some disks don't report a temperature at all. I want each thread to return its stats and the main thread to print "n/a" for missing temperatures, without any shared mutable state.
+@@@EXPLANATION
+Each thread builds a `DiskStats` struct whose `tempC` field is `int?`, and returns it; structs with `Option` fields are plain values, so they are `Sendable` and cross the join safely (§2-1.8.1). The main thread decides how to display absence with `map` plus `??`, at the only place where the "n/a" policy matters. No thread writes to anything shared, so there is nothing to lock and nothing to race on. The program collects stats for three disks, one of which has no sensor.
+@@@CODE
+@mode(host.scripted)
+
+struct DiskStats {
+    device: string;
+    usedPct: int;
+    tempC: int?;
+}
+
+let sensors = {"nvme0": 41, "sda": 36};
+
+func collect(device: string, usedPct: int): DiskStats {
+    return DiskStats(device = device, usedPct = usedPct, tempC = sensors.get(device));
+}
+
+let disks = [("nvme0", 72), ("sda", 15), ("sdb", 93)];
+var handles: list[ThreadHandle[DiskStats]] = [];
+for (d in disks) {
+    let (dev, used) = d;
+    handles.push(Thread.spawnWith(func() => collect(dev, used)));
+}
+for (h in handles) {
+    let s = h.join();
+    let temp = s.tempC.map(func(t: int): string { return i"{$ t $}C"; }) ?? "n/a";
+    println(i"{$ s.device $}: {$ s.usedPct $}% used, temp {$ temp $}");
+}
+@@@END
+@@@ROW 7fab89ee-a940-5c97-a683-535105d16524
+@@@LOUP_TOPIC returning Option[T] instead of shared mutable state
+@@@CHECK run
+@@@INSTRUCTION
+Explain why this design is a problem and how Option fixes it: our production health-checker threads were meant to write into a shared `lastFailure` object field. Refactor it so each check thread returns an Option describing its failure instead.
+@@@EXPLANATION
+A shared mutable object updated from several threads is a data race, and Loup refuses to compile it: a class instance captured by a `Thread.spawn` closure is not `Sendable` (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The refactor inverts the flow: each thread returns `Option[string]`, `None` when its check passed, and the main thread decides what "last failure" means by folding the joined results. This removes the shared state entirely rather than protecting it. The program runs four health checks and reports the failures in order.
+@@@CODE
+@mode(host.scripted)
+
+# Before (rejected by the compiler):
+#   class Health { pub var lastFailure: string = ""; }
+#   let h = Health();
+#   Thread.spawn(func() { safe { h.lastFailure = "db down"; } });
+#   -> E_NON_SENDABLE_CAPTURE: captured variable 'h' of type 'Health' does not implement Sendable
+
+func checkService(name: string, latencyMs: int): Option[string] {
+    if (latencyMs < 0) {
+        return Some(i"{$ name $} unreachable");
+    }
+    if (latencyMs > 800) {
+        return Some(i"{$ name $} slow ({$ latencyMs $} ms)");
+    }
+    return None;
+}
+
+let checks = [("api", 120), ("db", -1), ("cache", 15), ("search", 1400)];
+var handles: list[ThreadHandle[Option[string]]] = [];
+for (c in checks) {
+    let (name, ms) = c;
+    handles.push(Thread.spawnWith(func() => checkService(name, ms)));
+}
+
+var lastFailure: Option[string] = None;
+for (h in handles) {
+    match h.join() {
+        Some(problem) => {
+            println(i"failure: {$ problem $}");
+            lastFailure = Some(problem);
+        },
+        None => {},
+    }
+}
+println(i"last failure: {$ lastFailure ?? "none" $}");
+@@@END
+@@@ROW 8474aca4-90bb-502c-a22a-599541dcc08f
+@@@LOUP_TOPIC handling Option[T] robustly in retry logic
+@@@CHECK run
+@@@INSTRUCTION
+I keep hearing Option makes code "robust". Show me what that means in a payment-authorization retry loop where each attempt may or may not yield an authorization code, and the loop must stop at the first code or give up after three tries.
+@@@EXPLANATION
+Each try returns `Option[string]`: there is no way to read an authorization code from a failed try, because there is no code to read, only `None`. The loop keeps the result in a variable of type `Option[string]` and exits as soon as it holds `Some`; after the loop, the type still says "maybe", so the final decision (capture or decline) is forced to consider both cases. That is the robustness: the compiler, not code review, guarantees the declined path exists. The program authorizes one card on the second try and gives up on another.
+@@@CODE
+@mode(host.scripted)
+
+func tryAuthorize(card: string, round: int): Option[string] {
+    if (card == "4111" and round >= 2) {
+        return Some(i"AUTH-{$ card $}-{$ round $}");
+    }
+    return None;
+}
+
+func authorize(card: string): Option[string] {
+    var code: Option[string] = None;
+    var round = 1;
+    while (code.is_none() and round <= 3) {
+        code = tryAuthorize(card, round);
+        if (code.is_none()) {
+            println(i"  {$ card $}: try {$ round $} got no authorization");
+        }
+        round = round + 1;
+    }
+    return code;
+}
+
+for (card in ["4111", "5500"]) {
+    match authorize(card) {
+        Some(c) => println(i"{$ card $}: captured with {$ c $}"),
+        None => println(i"{$ card $}: declined after 3 tries"),
+    }
+}
+@@@END
+@@@ROW 8bc126ef-aa84-5f1e-9170-26ac25b07344
+@@@LOUP_TOPIC refactoring -1 index returns into Option[int]
+@@@CHECK run
+@@@INSTRUCTION
+Our storefront code has `indexOfSku(list, sku)` returning -1 when the SKU isn't listed, and a production incident came from `items[indexOfSku(...)]` on a miss. Explain the Option-based alternative and refactor the function and its two call sites.
+@@@EXPLANATION
+Returning `Option[int]` makes "not listed" a case the caller must handle before it has an index to use, so `items[idx]` on a miss cannot be written by accident. Loup's indexing is bounds-checked, so the old code threw an `IndexError` at `items[-1]` rather than corrupting memory, but that is still an outage for an ordinary miss. The refactored call sites use `match` where both outcomes do work and `map ... ??` where a default suffices. The program runs both call sites against a listed and an unlisted SKU.
+@@@CODE
+@mode(host.scripted)
+
+struct Item {
+    sku: string;
+    priceCents: int;
+}
+
+let items = [
+    Item(sku = "TEE-S", priceCents = 1500),
+    Item(sku = "TEE-M", priceCents = 1500),
+    Item(sku = "CAP", priceCents = 900)
+];
+
+func indexOfSku(list: list[Item], sku: string): Option[int] {
+    for (i in 0..list.length()) {
+        if (list[i].sku == sku) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+func addToCart(sku: string): string {
+    match indexOfSku(items, sku) {
+        Some(i) => return i"added {$ items[i].sku $} at {$ items[i].priceCents $} cents",
+        None => return i"{$ sku $} is no longer sold",
+    }
+}
+
+func priceLabel(sku: string): string {
+    return indexOfSku(items, sku).map(func(i: int): string { return str(items[i].priceCents); }) ?? "unavailable";
+}
+
+for (sku in ["CAP", "HOODIE"]) {
+    println(addToCart(sku));
+    println(i"  price: {$ priceLabel(sku) $}");
+}
+@@@END
+@@@ROW 95ce0635-bc18-52d5-9cc8-20fc764f7b37
+@@@LOUP_TOPIC Option.map over results joined from threads
+@@@CHECK run
+@@@INSTRUCTION
+Teach me idiomatic Option handling with a parallel text-analysis example: one thread per document finds the longest word (an empty document has none), and the main thread transforms each result with `map` to a report line, using a default only at the very end.
+@@@EXPLANATION
+Each worker returns `Option[string]`, `None` for a document with no words. The idiom on the receiving side is to stay inside the `Option` as long as possible: `map` turns a present word into a report fragment without unwrapping, and `??` supplies the fallback once, at the point of display. That keeps the "no words" case from leaking a fake empty string into later code. The workers capture only their own document string, a `Sendable` value (§2-1.8.1).
+@@@CODE
+@mode(host.scripted)
+
+func longestWord(text: string): Option[string] {
+    var best: Option[string] = None;
+    for (w in text.split(" ")) {
+        if (w.length() == 0) {
+            continue;
+        }
+        let longer = match best {
+            Some(b) => w.length() > b.length(),
+            None => true,
+        };
+        if (longer) {
+            best = Some(w);
+        }
+    }
+    return best;
+}
+
+let docs = ["the quick brown fox", "", "loup handles absence explicitly"];
+var handles: list[ThreadHandle[Option[string]]] = [];
+for (d in docs) {
+    handles.push(Thread.spawnWith(func() => longestWord(d)));
+}
+
+for (i in 0..handles.length()) {
+    let line = handles[i].join().map(func(w: string): string {
+        return i"'{$ w $}' ({$ w.length() $} letters)";
+    });
+    println(i"doc {$ i + 1 $}: {$ line ?? "empty document" $}");
+}
+@@@END
+@@@ROW 97df24a5-e1a8-538c-974c-6b90e46d9963
+@@@LOUP_TOPIC Option[int] results from parallel signal scans
+@@@LIB_NAME ecgscan
+@@@CHECK run
+@@@INSTRUCTION
+In an ECG monitor, I scan four lead channels in parallel for the first sample above a threshold, and a channel may never cross it. Explain how returning Option[int] for "index of first crossing" keeps this fast and correct, and show the scan.
+@@@EXPLANATION
+The scan returns `Some(index)` as soon as it sees a crossing and stops, so a channel with an early crossing costs only a few comparisons; a channel that never crosses returns `None` after one pass. An `Option[int]` is cheaper and clearer than returning the channel length or -1 as a "not found" index, which a downstream calculation might accidentally use as a sample position. The scan is the monitor's own code, a `@mode(portable)` library (§1-2.4.7) whose `Lead` holds its samples in a fixed `buffer[int, 5]`. The host harness scans the four leads on four threads; each lead is copied into its thread as a value and the result comes back through `join()`, so nothing is shared (§2-1.8.1).
+@@@LIB
+@mode(portable)
+
+pub const THRESHOLD = 900;
+
+pub struct Lead {
+    pub var samples: buffer[int, 5];
+    pub var len: int = 0;
+}
+
+pub func lead(a: int, b: int, c: int, d: int, e: int): Lead {
+    var s: buffer[int, 5];
+    var l = Lead(samples = s, len = 5);
+    l.samples[0] = a;
+    l.samples[1] = b;
+    l.samples[2] = c;
+    l.samples[3] = d;
+    l.samples[4] = e;
+    return l;
+}
+
+pub func firstCrossing(l: Lead): Option[int] {
+    for (i in 0..l.len) {
+        if (l.samples[i] > THRESHOLD) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+@@@CODE
+@mode(host.scripted)
+
+from ecgscan import (Lead, lead, firstCrossing);
+
+let leads = [
+    lead(400, 650, 920, 1010, 700),
+    lead(380, 410, 395, 402, 388),
+    lead(910, 300, 200, 100, 90),
+    lead(500, 600, 700, 800, 901),
+];
+var handles: list[ThreadHandle[Option[int]]] = [];
+for (l in leads) {
+    handles.push(Thread.spawnWith(func() => firstCrossing(l)));
+}
+for (k in 0..handles.length()) {
+    let channel = k + 1;
+    match handles[k].join() {
+        Some(i) => println(i"lead {$ channel $}: R-peak candidate at sample {$ i $}"),
+        None => println(i"lead {$ channel $}: no crossing"),
+    }
+}
+@@@END
+@@@ROW a114054b-e32d-5103-9c44-4daf06c3a0ad
+@@@LOUP_TOPIC wrapping Option[T] into user-facing CLI errors
+@@@CHECK run
+@@@INSTRUCTION
+For a `kubeconfig`-style CLI that switches contexts, explain how to take an Option from a lookup and wrap it into a helpful error message for the user, and whether that wrapping costs anything when the context exists.
+@@@EXPLANATION
+The context lookup returns `Option[Context]`; the command layer converts it to `Result[Context, string]` with a `match` that writes the user-facing message, including the available names. On the success path the conversion just moves the found value into `Ok`, and the message string is only built in the `None` branch, so a hit pays nothing for the error text. Keeping the lookup as an `Option` means other callers (say, tab completion) can use it without the CLI's wording. The program switches to an existing and a mistyped context.
+@@@CODE
+@mode(host.scripted)
+
+struct Context {
+    name: string;
+    cluster: string;
+}
+
+let contexts = [Context(name = "prod", cluster = "eu-1"), Context(name = "staging", cluster = "eu-2")];
+
+func findContext(name: string): Option[Context] {
+    for (c in contexts) {
+        if (c.name == name) {
+            return Some(c);
+        }
+    }
+    return None;
+}
+
+func useContext(name: string): Result[Context, string] {
+    return match findContext(name) {
+        Some(c) => Ok(c),
+        None => {
+            var names: list[string] = [];
+            for (c in contexts) {
+                names.push(c.name);
+            }
+            Err(i"error: no context named '{$ name $}' (available: {$ names.join(", ") $})")
+        },
+    };
+}
+
+for (arg in ["staging", "prdo"]) {
+    match useContext(arg) {
+        Ok(c) => println(i"Switched to context '{$ c.name $}' (cluster {$ c.cluster $})"),
+        Err(msg) => println(msg),
+    }
+}
+@@@END
+@@@ROW b9866692-56b2-5d16-b3e6-ce58a6d4ec6f
+@@@LOUP_TOPIC Option[T] in route matching
+@@@CHECK run
+@@@INSTRUCTION
+Explain Option by designing a URL router for a web server: each route pattern either matches a path (yielding its captured parameters) or doesn't. The dispatcher should try routes in order and fall through to 404, with no exceptions thrown for ordinary misses.
+@@@EXPLANATION
+`matchRoute(pattern, path)` returns `Option[dict[string, string]]`: `Some(params)` when every segment matches, `None` otherwise. A miss is the normal case for all but one route, so it must be cheap and silent; `None` is both, whereas throwing for each non-matching route would build an exception per request per route. The dispatcher loops over routes and stops at the first `Some`, and the 404 is simply what happens when the loop ends without one.
+@@@CODE
+@mode(host.scripted)
+
+func matchRoute(pattern: string, path: string): Option[dict[string, string]] {
+    let ps = pattern.split("/");
+    let xs = path.split("/");
+    if (ps.length() != xs.length()) {
+        return None;
+    }
+    var params: dict[string, string] = {};
+    for (i in 0..ps.length()) {
+        if (ps[i].startsWith(":")) {
+            params[ps[i].substring(1, ps[i].length())] = xs[i];
+        } else if (ps[i] != xs[i]) {
+            return None;
+        }
+    }
+    return Some(params);
+}
+
+let routes = [("/users/:id", "show_user"), ("/users/:id/posts/:post", "show_post"), ("/health", "health")];
+
+func dispatch(path: string): string {
+    for (r in routes) {
+        let (pattern, handler) = r;
+        match matchRoute(pattern, path) {
+            Some(params) => return i"200 {$ handler $} {$ params $}",
+            None => {},
+        }
+    }
+    return i"404 {$ path $}";
+}
+
+for (p in ["/users/42", "/users/42/posts/7", "/health", "/admin"]) {
+    println(dispatch(p));
+}
+@@@END
+@@@ROW c859a118-513a-5b0d-acca-3db4a60502cb
+@@@LOUP_TOPIC declarative Option chains for header parsing
+@@@CHECK run
+@@@INSTRUCTION
+Explain Option's combinators by refactoring our HTTP `Content-Length` handling, which is currently four nested ifs (header present? numeric? non-negative? under the 10 MB cap?), into one declarative chain.
+@@@EXPLANATION
+Each check maps naturally onto an `Option` method: `dict.get` gives the optional header, `and_then` parses it (a parse failure becomes `None`), and two `filter` calls apply the sign and size rules. The chain reads top to bottom as the policy, and any failed step yields `None`, which the handler turns into a 411 or 413 decision. Because every request is processed independently and the chain allocates nothing on the `None` path, it scales with request volume. The program evaluates several header sets.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+const MAX_BODY = 10485760;
+
+func toInt(s: string): Option[int] {
+    return match parseInt(s.trim()) {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    };
+}
+
+func contentLength(headers: dict[string, string]): Option[int] {
+    return headers.get("content-length")
+        .and_then(toInt)
+        .filter(func(n: int): bool { return n >= 0; })
+        .filter(func(n: int): bool { return n <= MAX_BODY; });
+}
+
+let requests = [
+    {"content-length": "512"},
+    {"content-length": "huge"},
+    {"content-length": "99999999"},
+    {"host": "example.org"},
+];
+for (h in requests) {
+    match contentLength(h) {
+        Some(n) => println(i"accept body of {$ n $} bytes"),
+        None => println(i"reject: {$ h $}"),
+    }
+}
+@@@END
+@@@ROW c9873e59-c1f6-547a-94fd-26b6eaa35f7e
+@@@LOUP_TOPIC nested Option[Option[T]] in negative caching
+@@@CHECK run
+@@@INSTRUCTION
+During code review I was confused by a `dict[string, Option[string]]` in a geolocation cache and a lookup returning `Option[Option[string]]`. Explain what each layer means and how to debug which case you're in.
+@@@EXPLANATION
+The cache stores negative results: a key mapped to `None` means "we asked upstream and it has no answer", so we should not ask again. `dict.get` adds its own `Option` layer for "not in the cache at all". The two layers therefore mean different things: outer `None` = never looked up, `Some(None)` = known to have no answer, `Some(Some(city))` = cached answer. Matching on nested patterns makes each case explicit, and `repr` prints the full structure when debugging. This pattern scales because negative answers stop repeated upstream calls for unknown IPs.
+@@@CODE
+@mode(host.scripted)
+
+var cache: dict[string, Option[string]] = {"1.2.3.4": Some("Lisbon"), "10.0.0.1": None};
+var upstreamCalls = 0;
+
+func upstream(ip: string): Option[string] {
+    upstreamCalls = upstreamCalls + 1;
+    if (ip == "8.8.8.8") {
+        return Some("Mountain View");
+    }
+    return None;
+}
+
+func locate(ip: string): string {
+    let cached = cache.get(ip);
+    println(i"  debug: cache.get({$ ip $}) = {$ repr(cached) $}");
+    return match cached {
+        Some(Some(city)) => i"{$ ip $}: {$ city $} (cached)",
+        Some(None) => i"{$ ip $}: unknown (cached negative)",
+        None => {
+            let fresh = upstream(ip);
+            cache[ip] = fresh;
+            i"{$ ip $}: {$ fresh ?? "unknown" $} (from upstream)"
+        },
+    };
+}
+
+for (ip in ["1.2.3.4", "10.0.0.1", "8.8.8.8", "8.8.8.8", "192.0.2.7", "192.0.2.7"]) {
+    println(locate(ip));
+}
+
+println(i"upstream calls: {$ upstreamCalls $}");
+@@@END
+@@@ROW d7843ef6-5275-5e11-973c-3498864c9044
+@@@LOUP_TOPIC Option[T] for "not yet happened" state
+@@@LIB_NAME debounce
+@@@CHECK run
+@@@INSTRUCTION
+Concisely: how do I use Option for a button debouncer on a microcontroller, where the time of the last accepted press doesn't exist until the first press?
+@@@EXPLANATION
+Store the last accepted press as `Option[int]`, starting at `None`; the first press is always accepted, and later presses are compared against the stored time. This avoids inventing a start value like 0, which would wrongly reject a press in the first few milliseconds after boot. The whole policy is one `match`. The debouncer is a `@mode(portable)` library (§1-2.4.7), the microcontroller's code, so its state is a `Debouncer` struct the caller owns and passes with `edits` rather than a module variable; the host harness feeds it five press times.
+@@@LIB
+@mode(portable)
+
+pub const DEBOUNCE_MS = 50;
+
+pub struct Debouncer {
+    pub var lastPress: Option[int];
+}
+
+pub func onPress(edits d: Debouncer, nowMs: int): bool {
+    let accept = match d.lastPress {
+        None => true,
+        Some(t) => nowMs - t >= DEBOUNCE_MS,
+    };
+    if (accept) {
+        d.lastPress = Some(nowMs);
+    }
+    return accept;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debounce import (Debouncer, onPress);
+
+var button = Debouncer(lastPress = None);
+for (t in [12, 30, 70, 140, 150]) {
+    println(i"press at {$ t $} ms accepted: {$ onPress(edits: button, t) $}");
+}
+@@@END
+@@@ROW dcfe0b88-f058-58c1-bc2d-1a9b23e17fa5
+@@@LOUP_TOPIC generic Option helpers for CLI flag parsing
+@@@CHECK run
+@@@INSTRUCTION
+Our backup CLI parses a dozen optional flags with copy-pasted loops. Explain how Option plus one generic helper scales better, and refactor three flags (`--retries` int, `--bucket` string, `--verbose` presence) onto it.
+@@@EXPLANATION
+One helper, `flagValue(argv, name): Option[string]`, finds a flag's value or returns `None`. A generic `flagAs[T]` then converts that value with a caller-supplied parser, so each typed flag becomes one line plus its default via `??`. Presence-only flags reuse the search through `is_some()`. Adding the thirteenth flag is now one line, and every flag handles absence the same way. The program parses two command lines.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func flagIndex(argv: list[string], name: string): Option[int] {
+    for (i in 0..argv.length()) {
+        if (argv[i] == name) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+func flagValue(argv: list[string], name: string): Option[string] {
+    return flagIndex(argv, name).filter(func(i: int): bool {
+        return i + 1 < argv.length();
+    }).map(func(i: int): string {
+        return argv[i + 1];
+    });
+}
+
+func flagAs[T](argv: list[string], name: string, conv: fn(string): Option[T]): Option[T] {
+    return flagValue(argv, name).and_then(conv);
+}
+
+func asInt(s: string): Option[int] {
+    return match parseInt(s) {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    };
+}
+
+for (argv in [["--bucket", "nightly", "--retries", "5", "--verbose"], ["--retries", "x"]]) {
+    let retries = flagAs(argv, "--retries", asInt) ?? 3;
+    let bucket = flagValue(argv, "--bucket") ?? "default";
+    let verbose = flagIndex(argv, "--verbose").is_some();
+    println(i"bucket={$ bucket $} retries={$ retries $} verbose={$ verbose $}");
+}
+@@@END
+@@@ROW df498b15-057d-54b7-83ad-4e27c42d0960
+@@@LOUP_TOPIC Option[T] for an optional request header
+@@@CHECK run
+@@@INSTRUCTION
+In a few lines, show how a request handler turns an optional `Authorization` header into an optional user with Option, and serves anonymous requests when it's absent.
+@@@EXPLANATION
+`headers.get("authorization")` is `Option[string]`; `and_then` maps a present token to a user lookup (itself an `Option`), and `??` picks the anonymous identity. A missing header, a malformed header and an unknown token all end as `None`, handled in one place.
+@@@CODE
+@mode(host.scripted)
+
+let tokens = {"t-91": "dana", "t-07": "lee"};
+
+func currentUser(headers: dict[string, string]): string {
+    return headers.get("authorization")
+        .filter(func(h: string): bool { return h.startsWith("Bearer "); })
+        .and_then(func(h: string): Option[string] { return tokens.get(h.substring(7, h.length())); }) ?? "anonymous";
+}
+
+println(currentUser({"authorization": "Bearer t-91"}));
+println(currentUser({"authorization": "Basic abc"}));
+println(currentUser({}));
+@@@END
+@@@ROW e8b83091-cc24-56b9-9a99-5c7ba8dfec9a
+@@@LOUP_TOPIC Option[int] links in a fixed-size free list
+@@@CHECK run
+@@@INSTRUCTION
+Explain how Option can represent the "next" link in a fixed-size block allocator's free list (a pool of 4 blocks addressed by index), and show allocate/free managing it without a null index.
+@@@EXPLANATION
+Each pool slot stores `next: Option[int]`, the index of the next free block, and the pool keeps `head: Option[int]`. `None` is the end of the list, so there is no reserved "null index" that could collide with a real block. `allocate` returns `Option[int]` and yields `None` when the pool is exhausted; `free` pushes the block back onto the head. Because the pool is a fixed list of small structs, memory use is constant; the mutations go through `edits` parameters so they are visible at each call (§3-2.4.9).
+@@@CODE
+@mode(host.scripted)
+
+struct Pool {
+    var next: list[Option[int]];
+    var head: Option[int];
+}
+
+func newPool(blocks: int): Pool {
+    var links: list[Option[int]] = [];
+    for (i in 0..blocks) {
+        let link: Option[int] = if (i + 1 < blocks) { Some(i + 1) } else { None };
+        links.push(link);
+    }
+    return Pool(next = links, head = Some(0));
+}
+
+func allocate(edits pool: Pool): Option[int] {
+    let block = pool.head;
+    match block {
+        Some(b) => { pool.head = pool.next[b]; },
+        None => {},
+    }
+    return block;
+}
+
+func release(edits pool: Pool, block: int): void {
+    pool.next[block] = pool.head;
+    pool.head = Some(block);
+}
+
+var pool = newPool(3);
+var got: list[int] = [];
+for (n in [1, 2, 3, 4]) {
+    match allocate(edits: pool) {
+        Some(b) => got.push(b),
+        None => println(i"request {$ n $}: pool exhausted"),
+    }
+}
+println(i"allocated {$ got $}");
+release(edits: pool, 1);
+println(i"after freeing 1, next allocation: {$ repr(allocate(edits: pool)) $}");
+@@@END
+@@@ROW f134985f-4852-5cc5-93b3-e26493823b93
+@@@LOUP_TOPIC layered defaults with chained ??
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing configuration precedence for a static-site generator CLI: command-line flag beats environment-style setting, which beats the config file, which beats the built-in default. Explain how Options compose to express that and keep it maintainable.
+@@@EXPLANATION
+Each source answers with an `Option[string]`, and `??` chains them in priority order: `cli ?? env ?? file ?? "default"` (each `??` evaluates its right side only when the left is `None`). The precedence rule is visible in one expression, and adding a new source is inserting one term at the right position. Keeping each source as its own function that returns an `Option` means each can be tested alone. The program resolves two settings for two invocations.
+@@@CODE
+@mode(host.scripted)
+
+func fromCli(argv: list[string], key: string): Option[string] {
+    for (a in argv) {
+        if (a.startsWith("--" + key + "=")) {
+            return Some(a.substring(key.length() + 3, a.length()));
+        }
+    }
+    return None;
+}
+
+let envSettings = {"output": "/tmp/site"};
+let fileSettings = {"output": "public", "theme": "paper"};
+
+func setting(argv: list[string], key: string, builtin: string): string {
+    return fromCli(argv, key) ?? (envSettings.get(key) ?? (fileSettings.get(key) ?? builtin));
+}
+
+for (argv in [["build"], ["build", "--theme=noir", "--output=dist"]]) {
+    println(i"{$ argv $}: output={$ setting(argv, "output", "_site") $}"
+        + i" theme={$ setting(argv, "theme", "plain") $} drafts={$ setting(argv, "drafts", "off") $}");
+}
+@@@END
+@@@ROW 028084ec-c7ae-5bd5-949a-2ca543cf02c5
+@@@LOUP_TOPIC Option[T] in low-level binary header parsing
+@@@CHECK run
+@@@INSTRUCTION
+How does Option help low-level code stay both fast and safe? Use a binary-file header reader as the example: optional fields such as a section-table offset that is 0 when absent in the on-disk format.
+@@@EXPLANATION
+On disk, "no section table" is encoded as offset 0; the reader converts that into `Option[int]` exactly once, at the boundary, so the rest of the program never confuses offset 0 with a real location. The check is the same single comparison the C version would do, so the fast path pays nothing extra, and `None` carries no payload. All reads go through bounds-checked indexing, so a truncated header produces a handled `None` rather than reading past the buffer. The program parses a header with a section table and one without.
+@@@CODE
+@mode(host.scripted)
+
+struct Header {
+    magic: int;
+    entry: int;
+    sectionTable: Option[int];
+}
+
+func u16(bytes: list[int], at: int): Option[int] {
+    if (at + 1 >= bytes.length()) {
+        return None;
+    }
+    return Some(bytes[at] * 256 + bytes[at + 1]);
+}
+
+func readHeader(bytes: list[int]): Option[Header] {
+    let magic = u16(bytes, 0) ?? -1;
+    if (magic != 0x7F45) {
+        return None;
+    }
+    let entry = u16(bytes, 2) ?? 0;
+    let rawTable = u16(bytes, 4) ?? 0;
+    let table = match rawTable { 0 => None, _ => Some(rawTable), };
+    return Some(Header(magic = magic, entry = entry, sectionTable = table));
+}
+
+for (file in [[0x7F, 0x45, 0x01, 0x00, 0x00, 0x40], [0x7F, 0x45, 0x02, 0x10, 0x00, 0x00], [0x00, 0x01]]) {
+    match readHeader(file) {
+        Some(h) => {
+            let table = h.sectionTable.map(func(o: int): string { return i"at offset {$ o $}"; }) ?? "absent";
+            println(i"entry {$ h.entry $}, section table {$ table $}");
+        },
+        None => println("not a recognised binary"),
+    }
+}
+@@@END
+@@@ROW 0b29da18-a202-5d3b-ba6f-8cb0bc6130cb
+@@@LOUP_TOPIC Option[T] as a null-free Sendable value
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's Option contribute to thread safety in production services? I'm used to null-pointer races where one thread clears a reference another thread is about to read. Show a design where threads exchange "maybe" values safely.
+@@@EXPLANATION
+There is no null in Loup, and an `Option[T]` is an immutable value, so there is no shared reference for one thread to clear while another reads it. An `Option` of `Sendable` data is itself `Sendable`, so it can be returned from a thread; a class instance shared between threads is rejected at compile time unless it is designed for it (§2-1.8.1). Each thread therefore produces its own answer, and absence travels as `None` rather than as a cleared pointer. The program has worker threads look up feature configurations and the main thread combine them.
+@@@CODE
+@mode(host.scripted)
+
+let configs = {"eu": "rate=100", "us": "rate=250"};
+
+func regionConfig(region: string): Option[string] {
+    return configs.get(region);
+}
+
+let regions = ["eu", "apac", "us"];
+var handles: list[ThreadHandle[Option[string]]] = [];
+for (r in regions) {
+    handles.push(Thread.spawnWith(func() => regionConfig(r)));
+}
+
+for (i in 0..handles.length()) {
+    let shown = handles[i].join() ?? "using global defaults";
+    println(i"{$ regions[i] $}: {$ shown $}");
+}
+@@@END
+@@@ROW 132a64b7-56c6-5713-af3d-b4d455bb0bbf
+@@@LOUP_TOPIC Option[T] eliminating null-dereference failures
+@@@CHECK run
+@@@INSTRUCTION
+Our old web backend crashed several times a week on null-reference errors when an order had no shipping address. How would Option in Loup make the order-status endpoint robust against that, and what does the handler look like?
+@@@EXPLANATION
+In Loup the shipping address is declared `Address?`, so the type itself says it may be missing, and the compiler will not let the handler read `order.shipping.city` without first handling `None`. The null-dereference crash becomes impossible to write rather than something to catch. Robustness then comes down to deciding the response for each case: here a pickup order renders "collect in store" instead of failing. The program serves the status for a delivered order and a pickup order.
+@@@CODE
+@mode(host.scripted)
+
+struct Address {
+    street: string;
+    city: string;
+}
+
+struct Order {
+    id: int;
+    status: string;
+    shipping: Address?;
+}
+
+func statusPage(o: Order): string {
+    let destination = match o.shipping {
+        Some(a) => i"to {$ a.street $}, {$ a.city $}",
+        None => "collect in store",
+    };
+    return i"order {$ o.id $}: {$ o.status $}, {$ destination $}";
+}
+
+let orders = [
+    Order(id = 3001, status = "shipped", shipping = Some(Address(street = "12 Elm Rd", city = "Leeds"))),
+    Order(id = 3002, status = "ready", shipping = None),
+];
+for (o in orders) {
+    println(statusPage(o));
+}
+@@@END
+@@@ROW 185e880b-45b8-513c-8bd9-5d729be3e0d6
+@@@LOUP_TOPIC cost of Option[T] in memory-constrained designs
+@@@LIB_NAME readingslots
+@@@CHECK run
+@@@INSTRUCTION
+For firmware with a 32 KB RAM budget, how does Option support the "zero-cost" goal? Is an Option[int] field more expensive than a plain int with a sentinel, and how should I design a reading buffer around it?
+@@@EXPLANATION
+An `Option[int]` is a tagged value: it carries the int plus a tag saying whether it is present, which is roughly what a sentinel also costs once you account for the range of values you can no longer use. What it buys is that absence cannot be confused with a reading, and `None` has no payload at all. For a fixed buffer, start every slot as `None` and overwrite slots in place; the buffer never grows, and an empty slot is distinguishable from a zero reading. The buffer is a `@mode(portable)` library (§1-2.4.7), the firmware's code, holding four `Option[int]` slots in a struct; the host harness fills it partially and averages only the present readings.
+@@@LIB
+@mode(portable)
+
+pub const SLOTS = 4;
+
+pub struct Slots {
+    pub var s0: Option[int];
+    pub var s1: Option[int];
+    pub var s2: Option[int];
+    pub var s3: Option[int];
+}
+
+pub func emptySlots(): Slots {
+    return Slots(s0 = None, s1 = None, s2 = None, s3 = None);
+}
+
+pub func store(edits b: Slots, slot: int, value: int): void {
+    let i = slot % SLOTS;
+    if (i == 0) {
+        b.s0 = Some(value);
+    }
+    if (i == 1) {
+        b.s1 = Some(value);
+    }
+    if (i == 2) {
+        b.s2 = Some(value);
+    }
+    if (i == 3) {
+        b.s3 = Some(value);
+    }
+}
+
+func addTo(acc: (int, int), slot: Option[int]): (int, int) {
+    let (sum, n) = acc;
+    return match slot {
+        Some(v) => (sum + v, n + 1),
+        None => (sum, n),
+    };
+}
+
+pub func average(b: Slots): Option[int] {
+    let acc = addTo(addTo(addTo(addTo((0, 0), b.s0), b.s1), b.s2), b.s3);
+    let (sum, n) = acc;
+    if (n == 0) {
+        return None;
+    }
+    return Some(sum / n);
+}
+@@@CODE
+@mode(host.scripted)
+
+from readingslots import (Slots, emptySlots, store, average);
+
+var buf = emptySlots();
+println(i"empty buffer average: {$ repr(average(buf)) $}");
+store(edits: buf, 0, 0);
+store(edits: buf, 1, 20);
+println(i"buffer: {$ repr(buf.s0) $} {$ repr(buf.s1) $} {$ repr(buf.s2) $} {$ repr(buf.s3) $}");
+println(i"average of present readings: {$ repr(average(buf)) $}");
+@@@END
+@@@ROW 18910784-5ca7-50a0-bcac-b8028158b9f1
+@@@LOUP_TOPIC Option[T] for early-exit duplicate detection across threads
+@@@CHECK run
+@@@INSTRUCTION
+I'm optimizing a duplicate-finder CLI: files are hashed in parallel threads, and each thread reports the first duplicate it sees within its share of files, if any. How does using Option for that report keep the threads safe and let them stop early?
+@@@EXPLANATION
+Each thread scans its own slice of `(name, hash)` pairs, keeps a local dict of hashes seen, and returns `Some(pair)` the moment it finds a repeat, skipping the rest of its slice. `None` means the slice was clean. The thread's state is local and its result is an `Option` value, so no locks are needed and nothing is shared (§2-1.8.1). Duplicates that span two slices need a merge pass on the main thread; the program runs one over the combined list (leaving out the already-reported in-slice duplicate) and finds `g.png` matching `b.jpg`.
+@@@CODE
+@mode(host.scripted)
+
+func firstDuplicate(files: list[(string, string)]): Option[(string, string)] {
+    var seen: dict[string, string] = {};
+    for (f in files) {
+        let (name, hash) = f;
+        match seen.get(hash) {
+            Some(other) => return Some((other, name)),
+            None => { seen[hash] = name; },
+        }
+    }
+    return None;
+}
+
+let slices = [
+    [("a.jpg", "h1"), ("b.jpg", "h2"), ("c.jpg", "h1"), ("d.jpg", "h3")],
+    [("e.txt", "h4"), ("f.txt", "h5")],
+    [("g.png", "h2")],
+];
+var handles: list[ThreadHandle[Option[(string, string)]]] = [];
+for (s in slices) {
+    handles.push(Thread.spawnWith(func() => firstDuplicate(s)));
+}
+for (h in handles) {
+    match h.join() {
+        Some(pair) => {
+            let (first, second) = pair;
+            println(i"duplicate within slice: {$ second $} == {$ first $}");
+        },
+        None => println("slice clean"),
+    }
+}
+var everything: list[(string, string)] = [];
+for (s in slices) {
+    for (f in s) {
+        everything.push(f);
+    }
+}
+let skipWithin = everything.filter(func(f: (string, string)): bool { let (n, _) = f; return n != "c.jpg"; });
+println(i"cross-slice pass: {$ repr(firstDuplicate(skipWithin)) $}");
+@@@END
+@@@ROW 19e49aa5-538b-5005-a0dd-4b4ab4150b92
+@@@LOUP_TOPIC declarative Option validation in a portable meter library
+@@@LIB_NAME gasmeter
+@@@CHECK run
+@@@INSTRUCTION
+How does Option let a gas-meter firmware validate readings declaratively without allocating error objects? A reading is accepted only if it parses, is non-decreasing compared with the last accepted reading, and jumps by less than 500 units.
+@@@EXPLANATION
+The validation is one `Option` chain: parse into `Option[int]`, then two `filter` steps encode the two rules. A rejected reading is `None`, which carries no data, so the firmware allocates nothing to say "rejected". The chain is the specification: reading it top to bottom tells you exactly what is accepted. When a reading is rejected the last accepted value stays unchanged, which `??` expresses directly. The validator is a `@mode(portable)` library (§1-2.4.7), the meter's firmware, so the parser reads digits with `byteAt` instead of calling a text library; the host harness feeds it five raw readings.
+@@@LIB
+@mode(portable)
+
+pub func parsed(raw: string): Option[int] {
+    if (raw.length() == 0) {
+        return None;
+    }
+    var n = 0;
+    for (i in 0..raw.byteLength()) {
+        let b = raw.byteAt(i);
+        if (b < 48 or b > 57) {
+            return None;
+        }
+        n = n * 10 + (b - 48);
+    }
+    return Some(n);
+}
+
+pub func accept(raw: string, last: int): Option[int] {
+    return parsed(raw)
+        .filter(func(v: int): bool { return v >= last; })
+        .filter(func(v: int): bool { return v - last < 500; });
+}
+@@@CODE
+@mode(host.scripted)
+
+from gasmeter import (accept);
+
+var meter = 12000;
+for (raw in ["12040", "11990", "13000", "1x2", "12100"]) {
+    let r = accept(raw, meter);
+    let verdict = match r { Some(_) => "accepted", None => "rejected", };
+    meter = r ?? meter;
+    println(i"{$ raw $}: {$ verdict $} (meter at {$ meter $})");
+}
+@@@END

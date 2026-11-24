@@ -1,0 +1,1423 @@
+@@@ROW 4b67b6da-4a00-5724-b45d-b17c7595ebd5
+@@@LOUP_TOPIC an imperative thread-per-connection server loop
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's threads let me implement a straightforward, imperative thread-per-connection server for a small internal key-value service? I'd like the accept loop to hand each connection to its own thread and collect what each connection did.
+@@@EXPLANATION
+The specification describes exactly this shape: a spawned thread runs with its program's grants and shares its handles, so a thread-per-connection server accepts on one thread and serves on another (§2-1.8.3). Imperatively, the accept loop takes each incoming connection, starts a `Thread.spawnWith` that serves it, and keeps the handle; when the batch is done it joins each handle, receiving that connection's summary or its exception. The served data structure is a `Sendable` immutable store shared by all connections (§2-1.8.1). The design is simple to read, and for modest connection counts it is the most direct way to write a server. The program serves three simulated connections.
+@@@CODE
+@mode(host.scripted)
+
+class Store implements Sendable {
+    pub let data: dict[string, string];
+    new(data: dict[string, string]) {
+        this.data = data;
+    }
+}
+
+struct Connection {
+    peer: string;
+    commands: list[string];
+}
+
+func serve(store: Store, c: Connection): string {
+    var answers: list[string] = [];
+    for (cmd in c.commands) {
+        let parts = cmd.split(" ");
+        if (parts[0] == "GET") {
+            answers.push(store.data.get(parts[1]) ?? "(nil)");
+        } else {
+            answers.push("ERR unknown command");
+        }
+    }
+    return i"{$ c.peer $}: {$ answers $}";
+}
+
+let store = Store({"region": "eu-west", "version": "4.2"});
+let incoming = [
+    Connection(peer = "10.0.0.5:51022", commands = ["GET region"]),
+    Connection(peer = "10.0.0.9:40411", commands = ["GET version", "GET missing"]),
+    Connection(peer = "10.0.0.7:39001", commands = ["SET x 1"]),
+];
+var handles: list[ThreadHandle[string]] = [];
+for (conn in incoming) {
+    handles.push(Thread.spawnWith(func(): string { return serve(store, conn); }));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 4e999228-a6b2-51eb-b585-3facab0bfc26
+@@@LOUP_TOPIC concise scatter-gather health aggregation
+@@@CHECK run
+@@@INSTRUCTION
+Why is scatter-gather with threads so concise in Loup? Our web server's `/status` endpoint checks five internal dependencies, and I'd like the whole orchestration to be a couple of expressions that end in a single overall verdict.
+@@@EXPLANATION
+Three properties make it short. `Thread.spawnWith` returns a typed handle, so scattering is one `map` from dependency to handle (§2-1.8.3). `join()` returns the value in the order the handles are listed, so gathering is a second `map`. And closures that capture only `Sendable` values, here the dependency names, need no declarations or locks (§2-1.8.1). The verdict is then an ordinary `filter` over the results. A dependency whose check throws would surface at its `join()`. The program checks five dependencies and prints the overall status.
+@@@CODE
+@mode(host.scripted)
+
+func check(dep: string): string {
+    if (dep == "search") {
+        return "search: degraded (2/3 nodes)";
+    }
+    return i"{$ dep $}: ok";
+}
+
+let deps = ["postgres", "redis", "search", "s3", "mailer"];
+let results = deps
+    .map(func(d: string) => Thread.spawnWith(func(): string { return check(d); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+let problems = results.filter(func(r: string) => not r.endsWith(": ok"));
+println(i"status: {$ if (problems.length() == 0) { "green" } else { "yellow" } $}");
+for (r in results) {
+    println(i"  {$ r $}");
+}
+@@@END
+
+@@@ROW 50212b60-3110-5e58-a7c5-06890c55c6e9
+@@@LOUP_TOPIC one server-wide pool with an explicit shutdown
+@@@CHECK run
+@@@INSTRUCTION
+What is the idiomatic way to orchestrate CPU work for a busy web server with threads in Loup, and how does that serve the goal of predictable resource use? Our image-moderation endpoint classifies uploads and must keep working under bursts.
+@@@EXPLANATION
+The idiom is one pool for the whole server: create a `ThreadPool` at start-up, pass it to the request handlers, submit each request's CPU work with `run` and await the `Task` it returns, and shut the pool down once at exit (§2-1.8.4). Resource use is then predictable, because the pool size caps how many classifications run at once no matter how many requests arrive, and the lifecycle is explicit: a request that arrives after `shutdown()` gets a `LifetimeError` instead of silently doing nothing. Closures capture only `Sendable` request data (§2-1.8.1). The program moderates a burst of uploads on a shared pool and then shuts it down.
+@@@CODE
+@mode(host.scripted)
+
+struct Upload {
+    id: int;
+    skinTonePct: int;
+    textFlags: int;
+}
+
+func classify(u: Upload): string {
+    if (u.textFlags > 2) {
+        return i"upload {$ u.id $}: blocked (text)";
+    }
+    if (u.skinTonePct > 70) {
+        return i"upload {$ u.id $}: needs human review";
+    }
+    return i"upload {$ u.id $}: approved";
+}
+
+async func handleModeration(pool: ThreadPool, u: Upload): Task[string] {
+    let verdict: string = await pool.run(func(): string { return classify(u); });
+    return verdict;
+}
+
+let pool = ThreadPool.new(3);
+let burst = [
+    Upload(id = 1, skinTonePct = 10, textFlags = 0),
+    Upload(id = 2, skinTonePct = 85, textFlags = 0),
+    Upload(id = 3, skinTonePct = 5, textFlags = 4),
+    Upload(id = 4, skinTonePct = 40, textFlags = 1),
+];
+for (u in burst) {
+    println(await handleModeration(pool, u));
+}
+pool.shutdown();
+try {
+    await handleModeration(pool, Upload(id = 5, skinTonePct = 0, textFlags = 0));
+} catch (LifetimeError as e) {
+    println("upload 5: rejected, server shutting down");
+}
+@@@END
+
+@@@ROW 53857cf6-bab8-5326-a976-520c43848801
+@@@LOUP_TOPIC a handle-owning wrapper with an explicit close
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-tight data logger, a background compression thread is started when a log segment closes. How can wrapping that thread in a small owner class with an explicit `finish()` serve the goal of idiomatic, leak-free code?
+@@@EXPLANATION
+A thread that is started and forgotten keeps its resources until it ends and loses its result and its exception. Wrapping the `ThreadHandle[int]` in an owner class, with `finish()` as the single place that calls `join()`, gives the thread a clear lifetime: it begins when the segment closes and ends when the owner is finished, and `finish()` either returns the compressed size or rethrows the compression error (§2-1.8.3). Storing the handle in an `Option` lets `finish()` be called twice safely, since a second `join()` on the same handle would be a `LifetimeError`. The program compresses two segments through the wrapper.
+@@@CODE
+@mode(host.scripted)
+
+func compress(lines: list[string]): int {
+    var bytes = 0;
+    for (l in lines) {
+        bytes = bytes + l.length() / 2 + 1;
+    }
+    return bytes;
+}
+
+class Compression {
+    pub let segment: string;
+    var handle: Option[ThreadHandle[int]];
+
+    new(segment: string, lines: list[string]) {
+        this.segment = segment;
+        this.handle = Some(Thread.spawnWith(func(): int { return compress(lines); }));
+    }
+
+    pub modifier func finish(): string {
+        match this.handle {
+            Some(h) => {
+                this.handle = None;
+                return i"{$ this.segment $}: {$ h.join() $} bytes";
+            },
+            None => return i"{$ this.segment $}: already finished",
+        }
+    }
+}
+
+let seg1 = Compression("log-0001", ["boot ok", "sensor 1 ready", "sample 21.4"]);
+let seg2 = Compression("log-0002", ["sample 21.6", "sample 21.9"]);
+safe {
+    println(seg1.finish());
+    println(seg2.finish());
+    println(seg1.finish());
+}
+@@@END
+
+@@@ROW 5420c9f0-9afc-5620-8cab-fad0d9bbd6cb
+@@@LOUP_TOPIC sequence stamps from sampler threads and one serialiser
+@@@CHECK run
+@@@LIB_NAME recorder
+@@@INSTRUCTION
+How do threads plus an `Atomic[int]` sequence counter contribute to thread-safe serialisation on an embedded flight recorder? Several sampler threads produce readings, and the serialised recording must have a strict, gap-free sequence order.
+@@@EXPLANATION
+Each sampler stamps its reading with `seq.fetchAdd(1)` at the moment it samples; `fetchAdd` hands every caller a distinct number, so the sequence is gap-free across all threads (§2-1.8.2). Samplers return their stamped readings through `join()` instead of writing to the recording themselves (§2-1.8.3), so exactly one thread, the serialiser, ever writes, and it orders the records by sequence number. Thread safety comes from the division of labour: shared state is limited to one atomic counter, and the recording has a single owner. The record layout (`Stamped` and the `Channel` enum) is shared with the recorder's firmware through a `@mode(portable)` library, `recorder` (§1-2.4.7). The program records readings from three samplers; which sampler draws which numbers depends on scheduling, so it checks that the sequence is gap-free and prints each channel's values in sequence order.
+@@@LIB
+@mode(portable)
+
+pub enum Channel { Alt, Ias, Hdg }
+
+pub struct Stamped {
+    pub let seq: int;
+    pub let channel: Channel;
+    pub let value: int;
+}
+@@@CODE
+@mode(host.scripted)
+
+from recorder import (Channel, Stamped);
+
+let seq = Atomic.new(1);
+
+func label(c: Channel): string {
+    return match c {
+        Channel.Alt => "alt",
+        Channel.Ias => "ias",
+        Channel.Hdg => "hdg",
+    };
+}
+
+func sample(channel: Channel, values: list[int]): list[Stamped] {
+    return values.map(func(v: int) => Stamped(seq = seq.fetchAdd(1), channel = channel, value = v));
+}
+
+let samplers = [
+    Thread.spawnWith(func(): list[Stamped] { return sample(Channel.Alt, [1200, 1215]); }),
+    Thread.spawnWith(func(): list[Stamped] { return sample(Channel.Ias, [140]); }),
+    Thread.spawnWith(func(): list[Stamped] { return sample(Channel.Hdg, [270, 272]); }),
+];
+var records: list[Stamped] = [];
+for (s in samplers) {
+    for (r in s.join()) {
+        records.push(r);
+    }
+}
+records.sort(func(a: Stamped, b: Stamped) => a.seq - b.seq);
+var gapFree = true;
+for (i in 0..records.length()) {
+    if (records[i].seq != i + 1) {
+        gapFree = false;
+    }
+}
+println(i"{$ records.length() $} records, sequence 1..{$ records.length() $} gap-free: {$ gapFree $}");
+for (ch in [Channel.Alt, Channel.Ias, Channel.Hdg]) {
+    let values = records.filter(func(r: Stamped) => label(r.channel) == label(ch)).map(func(r: Stamped) => r.value);
+    println(i"{$ label(ch) $}: {$ values $}");
+}
+@@@END
+
+@@@ROW 592bb1f5-4545-5d75-8448-032df5c5fae5
+@@@LOUP_TOPIC a tiny parallel(...) helper for CLI scripts
+@@@CHECK run
+@@@INSTRUCTION
+How does wrapping the spawn/join pattern in a two-line helper keep CLI code concise? I'd like `parallel([...])` for our `release-check` CLI that runs a list of string-returning checks on threads and returns their results.
+@@@EXPLANATION
+The helper captures the whole pattern once: `parallel(jobs)` maps each `fn(): string` to a `Thread.spawnWith` handle and maps the handles through `join()` (§2-1.8.3). Call sites then read like the list of things being checked, and the joining, ordering and exception propagation are written exactly once. Jobs are closures over plain values, so they are `Sendable` (§2-1.8.1). The program runs four release checks.
+@@@CODE
+@mode(host.scripted)
+
+func parallel(jobs: list[fn(): string]): list[string] {
+    return jobs.map(func(j: fn(): string) => Thread.spawnWith(j)).map(func(h: ThreadHandle[string]) => h.join());
+}
+
+let version = "2.7.0";
+let changelog = "## 2.7.0\n- faster sync";
+let tag = "v2.7.0";
+
+let results = parallel([
+    func(): string { return if (version.split(".").length() == 3) { "semver: ok" } else { "semver: bad" }; },
+    func(): string { return if (changelog.contains(version)) { "changelog: ok" } else { "changelog: missing entry" }; },
+    func(): string { return if (tag == "v" + version) { "tag: ok" } else { "tag: mismatch" }; },
+    func(): string { return "license headers: ok"; },
+]);
+for (r in results) {
+    println(r);
+}
+@@@END
+
+@@@ROW 6724bb63-63ca-5407-aa0d-480d0b3777c1
+@@@LOUP_TOPIC an Executor interface with threaded and inline implementations
+@@@CHECK run
+@@@INSTRUCTION
+How can a library wrap its use of threads behind an interface so it stays extensible, for example to run inline in tests or on a pool in production? Our thumbnail library currently calls `Thread.spawnWith` everywhere.
+@@@EXPLANATION
+Introduce an `Executor` interface with one method, `runAll(jobs: list[fn(): int]): list[int]`, and make the library depend only on it. A `ThreadExecutor` implements it with `Thread.spawnWith` and `join()` (§2-1.8.3); an `InlineExecutor` simply calls each job in order, which makes tests deterministic and debuggable; a pool-backed executor could be added later without touching the library. Because jobs are closures over `Sendable` values (§2-1.8.1), the same jobs work with every executor. The program generates thumbnails with both executors and shows they agree.
+@@@CODE
+@mode(host.scripted)
+
+interface Executor {
+    func runAll(jobs: list[fn(): int]): list[int];
+}
+
+class ThreadExecutor implements Executor {
+    pub func runAll(jobs: list[fn(): int]): list[int] {
+        let hs = jobs.map(func(j: fn(): int) => Thread.spawnWith(j));
+        return hs.map(func(h: ThreadHandle[int]) => h.join());
+    }
+}
+
+class InlineExecutor implements Executor {
+    pub func runAll(jobs: list[fn(): int]): list[int] {
+        return jobs.map(func(j: fn(): int) => j());
+    }
+}
+
+func thumbnailSize(width: int): int {
+    return width / 8 * (width / 8) * 3;
+}
+
+func makeThumbnails(exec: Executor, widths: list[int]): list[int] {
+    var jobs: list[fn(): int] = [];
+    for (w in widths) {
+        jobs.push(func(): int { return thumbnailSize(w); });
+    }
+    return exec.runAll(jobs);
+}
+
+let widths = [1920, 1024, 640];
+println(i"threads: {$ makeThumbnails(ThreadExecutor(), widths) $}");
+println(i"inline:  {$ makeThumbnails(InlineExecutor(), widths) $}");
+@@@END
+
+@@@ROW 6be270bd-3749-5931-a02d-67b5876be47b
+@@@LOUP_TOPIC thread safety through per-thread buffers on a small device
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup threads stay thread-safe when parallelising a spectrum computation on a 2-core sensor board with tight RAM? I want each core to work on its own frequency bins without any locks.
+@@@EXPLANATION
+Thread safety here comes from not sharing: each thread is given its own range of frequency bins and the input samples as `Sendable` values (§2-1.8.1), builds its own output list, and returns it through `join()` (§2-1.8.3). No memory is written by more than one thread, so no lock is needed, and memory per thread is just its slice of the output. The main thread concatenates the slices in bin order. The computation is a crude integer DFT magnitude estimate, enough to show the split. The program computes eight bins on two threads.
+@@@CODE
+@mode(host.scripted)
+
+let COS = [100, 71, 0, -71, -100, -71, 0, 71];
+let SIN = [0, 71, 100, 71, 0, -71, -100, -71];
+
+func bins(samples: list[int], fromBin: int, toBin: int): list[int] {
+    var out: list[int] = [];
+    for (k in fromBin..toBin) {
+        var re = 0;
+        var im = 0;
+        for (n in 0..samples.length()) {
+            let idx = (k * n) % 8;
+            re = re + samples[n] * COS[idx];
+            im = im - samples[n] * SIN[idx];
+        }
+        let mag = (if (re < 0) {
+            -re
+        } else {
+            re
+        }) + (if (im < 0) {
+            -im
+        } else {
+            im
+        });
+        out.push(mag / 100);
+    }
+    return out;
+}
+
+let samples = [0, 7, 10, 7, 0, -7, -10, -7];
+let low = Thread.spawnWith(func(): list[int] {
+    return bins(samples, 0, 4);
+});
+let high = Thread.spawnWith(func(): list[int] {
+    return bins(samples, 4, 8);
+});
+var spectrum: list[int] = [];
+for (v in low.join()) {
+    spectrum.push(v);
+}
+
+for (v in high.join()) {
+    spectrum.push(v);
+}
+
+println(i"magnitude per bin: {$ spectrum $}");
+@@@END
+
+@@@ROW 709f6aa0-10b2-5ec5-aecc-4bf60386534b
+@@@LOUP_TOPIC imperative validation through a pool from an async handler
+@@@CHECK run
+@@@INSTRUCTION
+How does `ThreadPool.run` let an async payroll-import handler validate employee records imperatively, record by record on pool threads, and stop at the first invalid record?
+@@@EXPLANATION
+From async code, thread-parallel work goes through `ThreadPool.run`, which runs a closure on a pool worker and returns a `Task[T]` whose `await` yields its value or rethrows its exception (§2-1.8.4); an async task may not start OS threads itself (§2-1.8.3). That makes an imperative loop natural: for each record, submit its validation, inspect the returned verdict (`Some(problem)` or `None`), and stop at the first failure, so later records are not processed at all. Each closure captures one record, a `Sendable` struct (§2-1.8.1). The program imports a file whose third record is invalid.
+@@@CODE
+@mode(host.scripted)
+
+struct Employee {
+    id: string;
+    iban: string;
+    salaryCents: int;
+}
+
+func validate(e: Employee): Option[string] {
+    if (e.salaryCents <= 0) {
+        return Some(i"{$ e.id $}: salary must be positive");
+    }
+    if (not e.iban.startsWith("DE") or e.iban.length() != 22) {
+        return Some(i"{$ e.id $}: invalid IBAN");
+    }
+    return None;
+}
+
+async func importPayroll(pool: ThreadPool, records: list[Employee]): Task[string] {
+    var accepted = 0;
+    for (r in records) {
+        let verdict: Option[string] = await pool.run(func(): Option[string] { return validate(r); });
+        match verdict {
+            Some(problem) => { return i"import stopped after {$ accepted $} records: {$ problem $}"; }
+            None => { }
+        }
+        accepted = accepted + 1;
+    }
+    return i"import complete: {$ accepted $} records";
+}
+
+let pool = ThreadPool.new(2);
+let file = [
+    Employee(id = "E100", iban = "DE89370400440532013000", salaryCents = 420000),
+    Employee(id = "E101", iban = "DE02120300000000202051", salaryCents = 385000),
+    Employee(id = "E102", iban = "GB00BANK", salaryCents = 400000),
+    Employee(id = "E103", iban = "DE89370400440532013000", salaryCents = 0),
+];
+println(await importPayroll(pool, file));
+pool.shutdown();
+@@@END
+
+@@@ROW 77df5cb8-4680-578b-bf8f-689026c1ead2
+@@@LOUP_TOPIC a parallel disk-usage walk with one thread per subtree
+@@@CHECK run
+@@@INSTRUCTION
+At a high level, how do threads help implement a parallel `du` (disk usage) tool in a systems toolkit? Show one thread per top-level directory, each summing its subtree, and a combined report.
+@@@EXPLANATION
+Top-level directories are independent subtrees, so each can be summed on its own thread with `Thread.spawnWith`, and the tool joins them to get per-directory totals (§2-1.8.3). The directory tree is a `Sendable` immutable object shared by all threads (§2-1.8.1), and each thread returns a small result struct, so no state is shared mutably and no locking is needed. The report is assembled after all joins, sorted by size for readability. The program sizes a small simulated tree.
+@@@CODE
+@mode(host.scripted)
+
+class Tree implements Sendable {
+    pub let sizes: dict[string, int];
+    new(sizes: dict[string, int]) {
+        this.sizes = sizes;
+    }
+    pub func sumUnder(prefix: string): int {
+        var total = 0;
+        for (path in this.sizes.keys()) {
+            if (path.startsWith(prefix + "/")) {
+                total = total + this.sizes[path];
+            }
+        }
+        return total;
+    }
+}
+
+struct Usage {
+    dir: string;
+    bytes: int;
+}
+
+let tree = Tree({
+    "/home/a/photo.jpg": 4200000, "/home/a/notes.txt": 1200, "/home/b/video.mp4": 98000000,
+    "/var/log/syslog": 640000, "/var/cache/apt.bin": 31000000, "/etc/hosts": 220,
+});
+let tops = ["/home", "/var", "/etc"];
+let handles = tops.map(func(d: string) => Thread.spawnWith(func(): Usage {
+    return Usage(dir = d, bytes = tree.sumUnder(d));
+}));
+var usages = handles.map(func(h: ThreadHandle[Usage]) => h.join());
+usages.sort(func(a: Usage, b: Usage) => b.bytes - a.bytes);
+for (u in usages) {
+    println(str(u.bytes / 1024) + " KB  " + u.dir);
+}
+@@@END
+
+@@@ROW 7f611f9f-c697-5a29-b630-3c742f61d69f
+@@@LOUP_TOPIC a low-level parallelFor primitive built from threads
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's thread primitives let a numerics library implement a low-level `parallelFor(n, threads, body)` that runs `body(i)` for every index in parallel? Show it accumulating into an `Atomic` and explain what the body is allowed to capture.
+@@@EXPLANATION
+`parallelFor` splits `0..n` into contiguous ranges, starts one `Thread.spawn` per range whose body loops over its indices and calls `body(i)`, and joins every thread before returning, so when it returns, every index has been processed (§2-1.8.3). The `body` function value is captured by those thread closures, so it must itself be `Sendable`: it may capture only `Sendable` values, such as an `Atomic[int]` accumulator (§2-1.8.1, §2-1.8.2). Results leave the body through such synchronised objects, which is what makes a `void` body useful. The program sums the squares of 0..99 with four threads.
+@@@CODE
+@mode(host.scripted)
+
+func parallelFor(n: int, threads: int, body: fn(int): void): void {
+    let size = (n + threads - 1) / threads;
+    var ts: list[Thread] = [];
+    var start = 0;
+    while (start < n) {
+        let lo = start;
+        let hi = if (start + size > n) { n } else { start + size };
+        ts.push(Thread.spawn(func(): void {
+            for (i in lo..hi) {
+                body(i);
+            }
+        }));
+        start = hi;
+    }
+    for (t in ts) {
+        t.join();
+    }
+}
+
+let acc = Atomic.new(0);
+parallelFor(100, 4, func(i: int): void { acc.fetchAdd(i * i); });
+println(i"sum of squares 0..99 = {$ acc.load() $}");
+@@@END
+
+@@@ROW 88feb0da-c872-5f5d-a60e-3fffc74bb01c
+@@@LOUP_TOPIC bounded waiting instead of threads that wait on each other
+@@@CHECK run
+@@@INSTRUCTION
+In production, a report job occasionally hangs: a formatter thread spins until a loader thread sets a "loaded" flag, and the loader is started after the formatter. At a low level, how should this be debugged and restructured so no thread ever waits indefinitely for another?
+@@@EXPLANATION
+A thread that loops on a flag waits for an event nothing guarantees will happen; if the other thread starts late, fails, or never sets the flag, the waiting thread spins forever. Two low-level fixes apply. The structural one: express the dependency with `join()`, starting the loader first and handing its result to the formatter, since `join()` both waits and delivers the value or the loader's exception (§2-1.8.3). The defensive one, for code that must poll: bound the wait with a maximum number of attempts and `Thread.sleep(ms)` between them, and report a timeout instead of hanging. The program shows the bounded poll reporting a timeout, then the restructured version.
+@@@CODE
+@mode(host.scripted)
+
+let loaded = Atomic.new(0);
+
+func waitLoaded(maxPolls: int): bool {
+    var polls = 0;
+    while (polls < maxPolls) {
+        if (loaded.load() == 1) {
+            return true;
+        }
+        Thread.sleep(1);
+        polls = polls + 1;
+    }
+    return false;
+}
+
+let formatterFirst = Thread.spawnWith(func(): string {
+    if (not waitLoaded(5)) {
+        return "formatter: timed out waiting for data (would have hung)";
+    }
+    return "formatter: ran";
+});
+println(formatterFirst.join());
+
+func loadRows(): list[string] {
+    return ["2026-11-17,1820", "2026-11-18,1904"];
+}
+
+func format(rows: list[string]): string {
+    return i"report with {$ rows.length() $} rows";
+}
+
+let loader = Thread.spawnWith(func(): list[string] { return loadRows(); });
+let rows = loader.join();
+let formatter = Thread.spawnWith(func(): string { return format(rows); });
+println(i"restructured: {$ formatter.join() $}");
+@@@END
+
+@@@ROW 8a1dcaa9-0edc-52dd-a46c-7384cd0b403f
+@@@LOUP_TOPIC a declarative map/reduce over threads
+@@@CHECK run
+@@@INSTRUCTION
+How do threads support a declarative style in Loup? Implement `mapReduce(inputs, mapper, reducer, initial)` where the caller only declares the per-chunk mapper and the combining reducer, and the function decides how to use threads.
+@@@EXPLANATION
+The caller declares what is computed, a mapper from a chunk to a partial result and a reducer that combines partials, and `mapReduce` owns how: it runs one `Thread.spawnWith` per chunk with the mapper and folds the joined results with the reducer in chunk order (§2-1.8.3). Because the fold happens in a fixed order, the result is deterministic. The mapper and the chunks must be `Sendable`, since they are captured by thread closures (§2-1.8.1). Any computation that splits into independent parts and combines with an associative reducer fits this shape. The program counts words and finds the longest line in a small corpus with the same helper.
+@@@CODE
+@mode(host.scripted)
+
+func mapReduce(
+    chunks: list[list[string]],
+    mapper: fn(list[string]): int,
+    reducer: fn(int, int): int,
+    initial: int
+): int {
+    let partials = chunks
+        .map(func(c: list[string]) => Thread.spawnWith(func(): int { return mapper(c); }))
+        .map(func(h: ThreadHandle[int]) => h.join());
+    return partials.reduce(initial, reducer);
+}
+
+let corpus = [
+    ["it was the best of times", "it was the worst of times"],
+    ["it was the age of wisdom"],
+    ["it was the age of foolishness", "it was the epoch of belief"],
+];
+
+let words = mapReduce(corpus,
+    func(lines: list[string]): int {
+        return lines.map(func(l: string) => l.split(" ").length()).reduce(0, func(a: int, b: int) => a + b);
+    },
+    func(a: int, b: int): int { return a + b; },
+    0);
+let longest = mapReduce(corpus,
+    func(lines: list[string]): int {
+        return lines.map(func(l: string) => l.length()).reduce(0, func(a: int, b: int) => if (a > b) { a } else { b });
+    },
+    func(a: int, b: int): int { return if (a > b) { a } else { b }; },
+    0);
+println(i"total words: {$ words $}");
+println(i"longest line: {$ longest $} characters");
+@@@END
+
+@@@ROW 9d1c121d-b63f-58be-8932-1be585619fc6
+@@@LOUP_TOPIC request-tagged exceptions from worker threads
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup threads contribute to safe debugging on a web server where background threads generate PDF receipts? A failure must never take the server down, and the error report has to say which request it belonged to.
+@@@EXPLANATION
+An exception that escapes a worker thread does not unwind into unrelated code: it stays with the thread and is rethrown by `join()` in whichever thread joins it (§2-1.8.3). The server catches it there, around that one `join()`, so a failed receipt cannot crash other requests. For attribution, the worker throws a custom exception class carrying the request id as a field, so the report names the request directly instead of relying on log correlation. The program generates three receipts, one of which fails, and the server keeps serving.
+@@@CODE
+@mode(host.scripted)
+
+class ReceiptError : Exception {
+    pub let requestId: string;
+    new(message: string, requestId: string) {
+        super(message);
+        this.requestId = requestId;
+    }
+}
+
+func renderReceipt(requestId: string, items: int): int {
+    if (items == 0) {
+        throw ReceiptError("order has no line items", requestId);
+    }
+    return 12000 + items * 800;
+}
+
+let requests = [("req-501", 3), ("req-502", 0), ("req-503", 1)];
+var hs: list[(string, ThreadHandle[int])] = [];
+for ((id, items) in requests) {
+    hs.push((id, Thread.spawnWith(func(): int { return renderReceipt(id, items); })));
+}
+for ((id, h) in hs) {
+    try {
+        println(i"{$ id $}: receipt {$ h.join() $} bytes");
+    } catch (ReceiptError as e) {
+        println(i"{$ e.requestId $}: receipt failed ({$ e.message $}); server continues");
+    }
+}
+@@@END
+
+@@@ROW ad044693-ecc2-5991-b911-4a18f8246b92
+@@@LOUP_TOPIC scaling native work across cores with hardwareConcurrency
+@@@CHECK run
+@@@EXT lphc
+@@@HOST_SIDE the program is a host.native binary on an embedded-Linux board, sized from the cores the OS reports; it is not firmware
+@@@INSTRUCTION
+How does a native Loup program on a multi-core embedded-Linux board scale its work across however many cores the board has? Use a pixel-thresholding pass over a camera frame as the example and size the threads from the hardware.
+@@@EXPLANATION
+In a native binary, threads can run on separate cores, and `Thread.hardwareConcurrency()` reports how many there are (§2-1.8.3), so the program derives its worker count from the hardware instead of hard-coding it, clamped to at least one and at most the number of rows. Rows are split into contiguous chunks, each processed by a `Thread.spawnWith` that returns its count of bright pixels, and `join()` gathers the counts. The same binary therefore uses two threads on a dual-core board and eight on an octa-core one with no code change. As a `host.native` program, the work lives in `main()`.
+@@@CODE
+@mode(host.native)
+
+func brightInRows(frame: list[list[int]], lo: int, hi: int, threshold: int): int {
+    var n = 0;
+    for (r in lo..hi) {
+        for (p in frame[r]) {
+            if (p > threshold) {
+                n = n + 1;
+            }
+        }
+    }
+    return n;
+}
+
+func main(): void {
+    let frame = [
+        [10, 250, 30, 240],
+        [200, 210, 5, 0],
+        [0, 0, 255, 255],
+        [90, 180, 220, 15],
+        [255, 1, 2, 3],
+        [50, 60, 70, 230]
+    ];
+    var workers = Thread.hardwareConcurrency();
+    if (workers < 1) {
+        workers = 1;
+    }
+    if (workers > frame.length()) {
+        workers = frame.length();
+    }
+    let per = (frame.length() + workers - 1) / workers;
+    var hs: list[ThreadHandle[int]] = [];
+    var lo = 0;
+    while (lo < frame.length()) {
+        let start = lo;
+        let stop = if (lo + per > frame.length()) { frame.length() } else { lo + per };
+        hs.push(Thread.spawnWith(func(): int { return brightInRows(frame, start, stop, 200); }));
+        lo = stop;
+    }
+    var total = 0;
+    for (h in hs) {
+        total = total + h.join();
+    }
+    println(i"bright pixels: {$ total $}");
+}
+@@@END
+
+@@@ROW b180bf49-97d7-5411-8a1e-b7ec706ba742
+@@@LOUP_TOPIC a parallel pre-deploy validation gate
+@@@CHECK run
+@@@INSTRUCTION
+Our production deploy runs a validation step per database partition before migrating: if any partition fails, the deploy must abort. How do threads help implement that gate imperatively, and what guarantees does joining give before the go/no-go decision?
+@@@EXPLANATION
+Each partition is validated on its own thread, so the gate takes as long as the slowest partition rather than the sum of all. The decision is made only after every thread has been joined: `join()` guarantees the validation has finished and delivers its verdict or its exception (§2-1.8.3), so the gate cannot decide on incomplete information. The loop is imperative: join each handle, record failures, and only if the failure list is empty print "go". Inputs are `Sendable` partition descriptors (§2-1.8.1). The program validates four partitions, one with a schema mismatch, and aborts.
+@@@CODE
+@mode(host.scripted)
+
+struct Partition {
+    name: string;
+    schemaVersion: int;
+    freeGb: int;
+}
+
+func validate(p: Partition, wantSchema: int): Option[string] {
+    if (p.schemaVersion != wantSchema) {
+        return Some(i"{$ p.name $}: schema v{$ p.schemaVersion $}, expected v{$ wantSchema $}");
+    }
+    if (p.freeGb < 20) {
+        return Some(i"{$ p.name $}: only {$ p.freeGb $} GB free");
+    }
+    return None;
+}
+
+let partitions = [
+    Partition(name = "orders_2025", schemaVersion = 41, freeGb = 120),
+    Partition(name = "orders_2026", schemaVersion = 41, freeGb = 64),
+    Partition(name = "audit", schemaVersion = 40, freeGb = 300),
+    Partition(name = "users", schemaVersion = 41, freeGb = 35),
+];
+let handles = partitions.map(func(p: Partition) => Thread.spawnWith(func(): Option[string] {
+    return validate(p, 41);
+}));
+var failures: list[string] = [];
+for (h in handles) {
+    match h.join() {
+        Some(problem) => { failures.push(problem); }
+        None => { }
+    }
+}
+if (failures.length() == 0) {
+    println("all partitions valid: GO for migration");
+} else {
+    println(i"NO-GO, {$ failures.length() $} partition(s) failed:");
+    for (f in failures) {
+        println(i"  {$ f $}");
+    }
+}
+@@@END
+
+@@@ROW b3b3f066-11dc-5b20-83ef-edf5470e189f
+@@@LOUP_TOPIC a high-level batch-processing API over threads
+@@@CHECK run
+@@@INSTRUCTION
+How can a library expose thread-level parallelism at a high level? I'd like a `processBatch(items, workers, f)` API for a document-conversion package that hides chunking, spawning and joining, and returns results in input order.
+@@@EXPLANATION
+The high-level API takes the items, a worker count and the function to apply. Internally it chunks the items into `workers` contiguous slices, starts a `Thread.spawnWith` per slice that maps `f` over it, and joins the handles in slice order, concatenating the results (§2-1.8.3). Because slices are contiguous and joined in order, the output order equals the input order, which is the property callers rely on. Callers only need their items and `f` to be `Sendable` (§2-1.8.1). The program converts five documents with two workers.
+@@@CODE
+@mode(host.scripted)
+
+pub func processBatch(items: list[string], workers: int, f: fn(string): string): list[string] {
+    let n = if (workers < 1) { 1 } else { workers };
+    let size = (items.length() + n - 1) / n;
+    var hs: list[ThreadHandle[list[string]]] = [];
+    var start = 0;
+    while (start < items.length()) {
+        let stop = if (start + size > items.length()) { items.length() } else { start + size };
+        let slice = items.slice(start, stop);
+        hs.push(Thread.spawnWith(func(): list[string] { return slice.map(func(x: string) => f(x)); }));
+        start = stop;
+    }
+    var out: list[string] = [];
+    for (h in hs) {
+        for (r in h.join()) {
+            out.push(r);
+        }
+    }
+    return out;
+}
+
+func toPdfName(doc: string): string {
+    return doc.slice(0, doc.indexOf(".")) + ".pdf";
+}
+
+let converted = processBatch(["a.docx", "b.odt", "c.md", "d.rtf", "e.txt"], 2, toPdfName);
+println(converted);
+@@@END
+
+@@@ROW b48bb954-7558-5f44-a21a-529e0fab3257
+@@@LOUP_TOPIC pollable devices behind an interface, each polled on its own thread
+@@@CHECK run
+@@@HOST_SIDE the gateway is an embedded-Linux box whose polling loop runs as hosted Loup threads; the devices' own firmware is not part of the task
+@@@INSTRUCTION
+How does combining threads with an interface make an embedded-Linux gateway's device polling extensible? New device types (Modbus meter, BLE tag, 1-Wire probe) keep being added, and each should be polled on its own thread without changing the polling loop.
+@@@EXPLANATION
+Define `interface Device { func poll(): string; }` and require implementations to be `Sendable`, so device objects can be captured by polling threads (§2-1.8.1); configuration lives in `let` fields. The polling loop is written once against the interface: one `Thread.spawnWith` per device, joined in device order (§2-1.8.3). Adding a device type is one new class and one list entry; the loop and the thread handling are untouched. A failing device surfaces at its own `join()`. The program polls three different device types.
+@@@CODE
+@mode(host.scripted)
+
+interface Device {
+    func poll(): string;
+}
+
+class ModbusMeter implements Device, Sendable {
+    pub let unit: int;
+    new(unit: int) {
+        this.unit = unit;
+    }
+    pub func poll(): string {
+        return i"modbus unit {$ this.unit $}: 2314 Wh";
+    }
+}
+
+class BleTag implements Device, Sendable {
+    pub let mac: string;
+    new(mac: string) {
+        this.mac = mac;
+    }
+    pub func poll(): string {
+        return i"ble {$ this.mac $}: rssi -67, battery 81%";
+    }
+}
+
+class OneWireProbe implements Device, Sendable {
+    pub let romId: string;
+    new(romId: string) {
+        this.romId = romId;
+    }
+    pub func poll(): string {
+        return i"1-wire {$ this.romId $}: 21.6 C";
+    }
+}
+
+let DEVICES: list[Device] = [ModbusMeter(3), BleTag("c4:7c:8d:6a:1e:02"), OneWireProbe("28-0316a2")];
+let readings = DEVICES
+    .map(func(d: Device) => Thread.spawnWith(func(): string { return d.poll(); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+for (r in readings) {
+    println(r);
+}
+@@@END
+
+@@@ROW ba26f9e0-9863-551a-94b5-bf3a38c3ca73
+@@@LOUP_TOPIC serialising a configuration snapshot on worker threads
+@@@CHECK run
+@@@INSTRUCTION
+How do threads stay thread-safe when a systems daemon serialises its running configuration to several output formats (INI, JSON, env-file) at once while an admin may be editing the config? Show the snapshot approach.
+@@@EXPLANATION
+The daemon takes a snapshot of its configuration as a struct of plain fields at one moment, and each serialiser thread receives that struct as its own `Sendable` copy (§2-1.8.1). Edits made to the live configuration afterwards cannot change what the serialisers see, so all three formats describe exactly the same state, and the serialisers need no lock because they share nothing mutable. Each thread returns its text through `join()` (§2-1.8.3). The program snapshots a config, edits the live copy, and shows that all three outputs reflect the snapshot.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+struct DaemonConfig {
+    port: int;
+    logLevel: string;
+    workers: int;
+}
+
+func toIni(c: DaemonConfig): string {
+    return "[server] port=" + str(c.port) + " log_level=" + c.logLevel + " workers=" + str(c.workers);
+}
+
+func toJson(c: DaemonConfig): string {
+    let doc: dict[string, Any] = {"port": c.port, "log_level": c.logLevel, "workers": c.workers};
+    return stringify(doc);
+}
+
+func toEnv(c: DaemonConfig): string {
+    return "PORT=" + str(c.port) + " LOG_LEVEL=" + c.logLevel + " WORKERS=" + str(c.workers);
+}
+
+var live = DaemonConfig(port = 8443, logLevel = "info", workers = 8);
+let snapshot = live;
+let ini = Thread.spawnWith(func(): string { return toIni(snapshot); });
+let json = Thread.spawnWith(func(): string { return toJson(snapshot); });
+let env = Thread.spawnWith(func(): string { return toEnv(snapshot); });
+live = DaemonConfig(port = 9000, logLevel = "debug", workers = 16);
+println(ini.join());
+println(json.join());
+println(env.join());
+println(i"live config is now port {$ live.port $}, not in the outputs");
+@@@END
+
+@@@ROW dadf7bbf-bbf6-5bd9-855c-fc0241614ce9
+@@@LOUP_TOPIC a library object that reuses one pool across calls
+@@@CHECK run
+@@@INSTRUCTION
+How does a `ThreadPool` owned by a library object contribute to performance when the library is called many times? Our geocoding package's `BatchGeocoder.geocode(batch)` is called once per incoming batch, hundreds of times a minute.
+@@@EXPLANATION
+If each `geocode` call started its own threads, every batch would pay thread creation and teardown. A `BatchGeocoder` that creates one `ThreadPool` in its constructor and submits each address with `run`, awaiting the returned `Task`, pays that cost once, for the lifetime of the object (§2-1.8.4); successive batches reuse the same workers. The object exposes `close()` to shut the pool down, and use after close raises a `LifetimeError` from the pool, which keeps misuse visible. Closures capture only the address string (§2-1.8.1). The program geocodes three batches through one geocoder.
+@@@CODE
+@mode(host.scripted)
+
+func lookup(address: string): string {
+    let h = address.length() * 7919 % 10000;
+    return i"{$ address $} -> ({$ 48 + h % 3 $}.{$ h % 1000 $}, {$ 11 + h % 2 $}.{$ (h * 3) % 1000 $})";
+}
+
+class BatchGeocoder {
+    let pool: ThreadPool;
+    var batches: int = 0;
+
+    new(workers: int) {
+        this.pool = ThreadPool.new(workers);
+    }
+
+    pub modifier async func geocode(batch: list[string]): Task[list[string]] {
+        this.batches = this.batches + 1;
+        var out: list[string] = [];
+        for (a in batch) {
+            let r: string = await this.pool.run(func(): string { return lookup(a); });
+            out.push(r);
+        }
+        return out;
+    }
+
+    pub modifier func close(): string {
+        this.pool.shutdown();
+        return i"served {$ this.batches $} batches with one pool of {$ this.pool.size() $}";
+    }
+}
+
+let geocoder = BatchGeocoder(4);
+safe {
+    for (batch in [["Marienplatz 1"], ["Odeonsplatz 2", "Karlsplatz 5"], ["Sendlinger Tor 3"]]) {
+        for (line in await geocoder.geocode(batch)) {
+            println(line);
+        }
+    }
+    println(geocoder.close());
+}
+@@@END
+
+@@@ROW e8ca4de1-6e5c-5333-933a-1b3b257f0273
+@@@LOUP_TOPIC one named function per thread role for maintainable firmware
+@@@CHECK run
+@@@LIB_NAME soilzones
+@@@INSTRUCTION
+How do clearly separated thread roles keep embedded firmware maintainable and debuggable? Our irrigation controller has threads for soil sensing, valve control and telemetry, but today all three are anonymous closures with mixed logic.
+@@@EXPLANATION
+Give each thread role its own named function with explicit inputs and a typed result: `senseSoil(...)`, `planValves(...)`, `buildTelemetry(...)`. The thread closures then become one-line calls, so a stack trace or a failing `join()` points at a function whose name says what the thread does (§2-1.8.3), each role can be unit-tested without threads, and the data flow between roles is visible in the code: sensing results are passed by value to the valve planner and the telemetry builder (§2-1.8.1). The shared data and decisions (`SoilReading`, `needsWater`) sit in the controller firmware's `@mode(portable)` library, `soilzones`, which is exactly the code each role can be tested against without threads (§1-2.4.7). The program runs one control cycle with the three roles on threads.
+@@@LIB
+@mode(portable)
+
+pub struct SoilReading {
+    pub let zone: int;
+    pub let moisturePct: int;
+}
+
+pub func needsWater(r: SoilReading, targetPct: int): bool {
+    return r.moisturePct < targetPct;
+}
+@@@CODE
+@mode(host.scripted)
+
+from soilzones import (SoilReading, needsWater);
+
+func senseSoil(zones: list[int]): list[SoilReading] {
+    return zones.map(func(z: int) => SoilReading(zone = z, moisturePct = 18 + z * 9));
+}
+
+func planValves(readings: list[SoilReading], targetPct: int): list[string] {
+    return readings
+        .filter(func(r: SoilReading) => needsWater(r, targetPct))
+        .map(func(r: SoilReading) => i"open valve {$ r.zone $}");
+}
+
+func buildTelemetry(readings: list[SoilReading]): string {
+    return readings.map(func(r: SoilReading) => i"z{$ r.zone $}={$ r.moisturePct $}%").join(",");
+}
+
+let sensing = Thread.spawnWith(func(): list[SoilReading] { return senseSoil([1, 2, 3, 4]); });
+let readings = sensing.join();
+let valves = Thread.spawnWith(func(): list[string] { return planValves(readings, 35); });
+let telemetry = Thread.spawnWith(func(): string { return buildTelemetry(readings); });
+println(i"valves: {$ valves.join() $}");
+println(i"telemetry: {$ telemetry.join() $}");
+@@@END
+
+@@@ROW ea23b898-3c3e-5a42-848e-9e4c6437b198
+@@@LOUP_TOPIC returning handles instead of taking completion callbacks
+@@@CHECK run
+@@@INSTRUCTION
+Our upload library's `startUpload(file, onDone)` takes a completion callback that runs on the worker thread. How does refactoring it to return a `ThreadHandle` make the library more extensible for its callers?
+@@@EXPLANATION
+A completion callback runs on the worker thread, must be `Sendable`, and dictates one way of consuming the result. Returning `ThreadHandle[UploadResult]` instead hands the caller a value they can do anything with: join it immediately, store several and join later, collect them into a list, or pass them to their own helper (§2-1.8.3). Errors also improve: the worker's exception is rethrown by `join()` in the caller's thread instead of having to be passed to an error callback. The library's code shrinks to "start the thread and return the handle". The program starts three uploads and the caller decides how to collect them.
+@@@CODE
+@mode(host.scripted)
+
+struct UploadResult {
+    file: string;
+    etag: string;
+}
+
+class QuotaExceeded : Exception {}
+
+func upload(file: string, bytes: int): UploadResult {
+    if (bytes > 50000000) {
+        throw QuotaExceeded(i"{$ file $} exceeds the 50 MB quota");
+    }
+    return UploadResult(file = file, etag = i"etag-{$ bytes % 9973 $}");
+}
+
+# Before: pub func startUpload(file: string, bytes: int, onDone: fn(UploadResult): void): void
+pub func startUpload(file: string, bytes: int): ThreadHandle[UploadResult] {
+    return Thread.spawnWith(func(): UploadResult { return upload(file, bytes); });
+}
+
+let pending = [startUpload("logo.svg", 12000), startUpload("dump.sql", 90000000), startUpload("cv.pdf", 230000)];
+for (h in pending) {
+    try {
+        let r = h.join();
+        println(i"{$ r.file $}: stored, {$ r.etag $}");
+    } catch (QuotaExceeded as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW ed2f8f0b-b542-5c2b-8988-d28ae5469193
+@@@LOUP_TOPIC a robust wrapper that retries each threaded task
+@@@CHECK run
+@@@INSTRUCTION
+How can a library make thread-based work robust against transient failures? Our sync library fetches several remote manifests on threads, and occasional timeouts should be retried a fixed number of times per manifest before giving up.
+@@@EXPLANATION
+Wrap each task in a retrying helper that runs inside the thread: `withRetry(tries, f)` calls `f` with the try number, catches the transient error type, and tries again up to the limit, rethrowing the last error when attempts run out. Because the retry happens inside the thread body, each manifest retries independently and in parallel, and only the final outcome crosses back through `join()` (§2-1.8.3), where the caller sees a success or one clear failure. Non-transient errors are not caught by the helper and propagate immediately. The program fetches three manifests, one flaky and one permanently down.
+@@@CODE
+@mode(host.scripted)
+
+class TransientTimeout : Exception {}
+
+func fetchManifest(name: string, tryNo: int): string {
+    if (name == "flaky.json" and tryNo < 3) {
+        throw TransientTimeout(i"{$ name $}: timeout on try {$ tryNo $}");
+    }
+    if (name == "down.json") {
+        throw TransientTimeout(i"{$ name $}: timeout on try {$ tryNo $}");
+    }
+    return i"{$ name $} fetched on try {$ tryNo $}";
+}
+
+func withRetry(tries: int, f: fn(int): string): string {
+    var n = 1;
+    while (true) {
+        try {
+            return f(n);
+        } catch (TransientTimeout as e) {
+            if (n >= tries) {
+                throw e;
+            }
+            n = n + 1;
+        }
+    }
+}
+
+let names = ["stable.json", "flaky.json", "down.json"];
+let handles = names.map(func(m: string) => Thread.spawnWith(func(): string {
+    return withRetry(3, func(tryNo: int): string { return fetchManifest(m, tryNo); });
+}));
+for (h in handles) {
+    try {
+        println(h.join());
+    } catch (TransientTimeout as e) {
+        println(i"gave up: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW edccb92d-9b76-5035-843d-a62815a47d77
+@@@LOUP_TOPIC bounded workers producing new data instead of mutating in place
+@@@CHECK run
+@@@INSTRUCTION
+What is the idiomatic way to parallelise a colour-correction pass on a small device with tight RAM, given that each thread receives copies of what it captures? I want a fixed number of workers and no attempts to modify a shared image in place.
+@@@EXPLANATION
+Because a captured `list` is a `Sendable` value and each thread works on its own copy (§2-1.8.1), "modify the shared image in place" is not a defined way to communicate. The idiomatic shape is functional: a fixed number of workers each receive their band of rows, produce corrected rows as a new list, and return it through `join()` (§2-1.8.3); the caller assembles the bands in order. Bounding the worker count bounds the extra memory to one band per worker. The program corrects a six-row image with two workers.
+@@@CODE
+@mode(host.scripted)
+
+func correctBand(rows: list[list[int]], gainPct: int, offset: int): list[list[int]] {
+    return rows.map(func(r: list[int]) => r.map(func(p: int): int {
+        var v = p * gainPct / 100 + offset;
+        if (v > 255) {
+            v = 255;
+        }
+        if (v < 0) {
+            v = 0;
+        }
+        return v;
+    }));
+}
+
+let image = [[10, 20, 30], [40, 50, 60], [200, 210, 220], [100, 110, 120], [0, 5, 10], [250, 240, 230]];
+let WORKERS = 2;
+let per = image.length() / WORKERS;
+var hs: list[ThreadHandle[list[list[int]]]] = [];
+for (w in 0..WORKERS) {
+    let band = image.slice(w * per, w * per + per);
+    hs.push(Thread.spawnWith(func(): list[list[int]] {
+        return correctBand(band, 120, 5);
+    }));
+}
+
+var corrected: list[list[int]] = [];
+for (h in hs) {
+    for (row in h.join()) {
+        corrected.push(row);
+    }
+}
+
+for (row in corrected) {
+    println(row);
+}
+@@@END
+
+@@@ROW ef6e9629-8830-5ebc-93a0-eed394d865ea
+@@@LOUP_TOPIC per-thread work reports for high-level debugging
+@@@CHECK run
+@@@INSTRUCTION
+How can threads be made easy to debug at a high level on a web server's batch-indexing job? I'd like each worker thread to report what it did (items processed, items skipped, slowest item) so a slow or misbehaving worker stands out in one summary.
+@@@EXPLANATION
+Let each worker return a report struct alongside its work: items processed, items skipped and the most expensive item it saw. The struct is `Sendable` and comes back through `join()` (§2-1.8.3), so the main thread can print one line per worker after the batch, with no shared logging state and no interleaved log lines. A worker that skipped many items or hit an unusually expensive one is visible at a glance, and the report format is the same for every worker. The program indexes three batches of documents and prints the per-worker summary.
+@@@CODE
+@mode(host.scripted)
+
+struct WorkerReport {
+    worker: int;
+    processed: int;
+    skipped: int;
+    slowestDoc: string;
+    slowestCost: int;
+}
+
+func indexBatch(worker: int, docs: list[string]): WorkerReport {
+    var processed = 0;
+    var skipped = 0;
+    var slowest = "-";
+    var slowestCost = 0;
+    for (d in docs) {
+        if (d.endsWith(".bin")) {
+            skipped = skipped + 1;
+            continue;
+        }
+        let cost = d.length() * 3;
+        if (cost > slowestCost) {
+            slowestCost = cost;
+            slowest = d;
+        }
+        processed = processed + 1;
+    }
+    return WorkerReport(
+        worker = worker,
+        processed = processed,
+        skipped = skipped,
+        slowestDoc = slowest,
+        slowestCost = slowestCost
+    );
+}
+
+let batches = [["a.html", "b.html"], ["huge-catalogue-2026.html", "c.bin", "d.bin"], ["e.html"]];
+var hs: list[ThreadHandle[WorkerReport]] = [];
+var w = 0;
+for (b in batches) {
+    let id = w;
+    hs.push(Thread.spawnWith(func(): WorkerReport { return indexBatch(id, b); }));
+    w = w + 1;
+}
+for (h in hs) {
+    let r = h.join();
+    println(
+        i"worker {$ r.worker $}: {$ r.processed $} indexed, {$ r.skipped $} " +
+        i"skipped, slowest {$ r.slowestDoc $} ({$ r.slowestCost $})"
+    );
+}
+@@@END
+
+@@@ROW f003b2a8-2e86-57fa-b99c-01baa1106b56
+@@@LOUP_TOPIC a declared stage pipeline run on threads per batch
+@@@CHECK run
+@@@INSTRUCTION
+How do threads support a declarative design for a systems log processor, where the stages (parse, enrich, redact) are declared as data and each batch flows through the stages on its own thread?
+@@@EXPLANATION
+The pipeline is declared as a list of stage functions of type `fn(string): string`; nothing in it mentions threads. The runtime part maps each batch to a `Thread.spawnWith` that folds the batch's lines through the declared stages and returns the processed lines, then joins the batches in order (§2-1.8.3). Changing the pipeline means changing the list; scaling means more batches. Stages are pure functions over strings, so the thread closures capture only `Sendable` values (§2-1.8.1). The program processes two batches of log lines through three declared stages.
+@@@CODE
+@mode(host.scripted)
+
+func parseStage(line: string): string {
+    return line.replace("  ", " ");
+}
+
+func enrichStage(line: string): string {
+    return line + " host=edge-3";
+}
+
+func redactStage(line: string): string {
+    let pos = line.indexOf("token=");
+    if (pos < 0) {
+        return line;
+    }
+    let rest = line.slice(pos, line.length());
+    let space = rest.indexOf(" ");
+    let tail = if (space < 0) { "" } else { rest.slice(space, rest.length()) };
+    return line.slice(0, pos) + "token=***" + tail;
+}
+
+let PIPELINE: list[fn(string): string] = [parseStage, enrichStage, redactStage];
+
+func runPipeline(lines: list[string]): list[string] {
+    return lines.map(func(l: string): string {
+        var current = l;
+        for (stage in PIPELINE) {
+            current = stage(current);
+        }
+        return current;
+    });
+}
+
+let batches = [["GET  /login token=abc123 200"], ["POST /api token=zz9 201", "GET /health 200"]];
+let results = batches.map(func(b: list[string]) => Thread.spawnWith(func(): list[string] { return runPipeline(b); }));
+for (r in results) {
+    for (line in r.join()) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW fc05073d-795f-5e91-801c-75f0b89a1959
+@@@LOUP_TOPIC a ThreadGroup-style helper that owns many handles
+@@@CHECK run
+@@@INSTRUCTION
+How can a small helper class make it easier to manage many threads at a high level? I'd like a `WorkerGroup` for our scraping tool that collects handles as work is added and offers one `joinAll()` that returns all results and all failures.
+@@@EXPLANATION
+The helper keeps a list of `ThreadHandle[string]` and exposes `add(job)` to spawn a thread for a job and remember its handle, and `joinAll()` to join every handle exactly once and split the outcomes into results and failures (§2-1.8.3). Callers never touch individual handles, so a forgotten join or a double join cannot happen, and failures are reported together instead of aborting the first time one is seen. Jobs are closures over `Sendable` values (§2-1.8.1). The program scrapes four pages through the group, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+class ScrapeError : Exception {}
+
+class WorkerGroup {
+    var handles: list[ThreadHandle[string]] = [];
+
+    pub modifier func add(job: fn(): string): void {
+        this.handles.push(Thread.spawnWith(job));
+    }
+
+    pub modifier func joinAll(): (list[string], list[string]) {
+        var ok: list[string] = [];
+        var failed: list[string] = [];
+        for (h in this.handles) {
+            try {
+                ok.push(h.join());
+            } catch (ScrapeError as e) {
+                failed.push(e.message);
+            }
+        }
+        this.handles = [];
+        return (ok, failed);
+    }
+}
+
+func scrape(url: string): string {
+    if (url.contains("private")) {
+        throw ScrapeError(i"{$ url $}: 403 forbidden");
+    }
+    return i"{$ url $}: {$ url.length() * 31 $} bytes";
+}
+
+let group = WorkerGroup();
+safe {
+    for (u in ["/news", "/private/admin", "/blog", "/about"]) {
+        group.add(func(): string { return scrape(u); });
+    }
+    let (scraped, failed) = group.joinAll();
+    println(i"scraped: {$ scraped $}");
+    println(i"failed:  {$ failed $}");
+}
+@@@END
+
+@@@ROW fd0d8663-b31c-5a78-a367-c96dcb6ee76d
+@@@LOUP_TOPIC aggregated error reports from a joinAll in a library
+@@@CHECK run
+@@@INSTRUCTION
+How should a high-level validation library handle errors from many worker threads so callers get one meaningful exception instead of the first random failure? Our address-book importer validates contacts in parallel.
+@@@EXPLANATION
+Join every worker and collect the failures before deciding anything: each `join()` either returns a value or rethrows that worker's exception (§2-1.8.3). If any failed, the library throws one aggregate exception whose message lists every failure, and whose `count` field lets callers branch on how bad it was; if none failed, it returns the validated contacts. Callers then write a single `try` around the library call and get the whole picture. The program imports two contact files, one clean and one with two bad contacts.
+@@@CODE
+@mode(host.scripted)
+
+class ContactError : Exception {}
+
+class ImportFailed : Exception {
+    pub let count: int;
+    new(message: string, count: int) {
+        super(message);
+        this.count = count;
+    }
+}
+
+func validateContact(c: string): string {
+    if (not c.contains("@")) {
+        throw ContactError(i"'{$ c $}' has no email");
+    }
+    return c.toLowerCase();
+}
+
+pub func importContacts(contacts: list[string]): list[string] {
+    let hs = contacts.map(func(c: string) => Thread.spawnWith(func(): string { return validateContact(c); }));
+    var ok: list[string] = [];
+    var errors: list[string] = [];
+    for (h in hs) {
+        try {
+            ok.push(h.join());
+        } catch (ContactError as e) {
+            errors.push(e.message);
+        }
+    }
+    if (errors.length() > 0) {
+        throw ImportFailed(errors.join("; "), errors.length());
+    }
+    return ok;
+}
+
+for (file in [["Ana@Example.com", "bo@example.com"], ["cy@example.com", "Dario Rossi", "eve(at)example.com"]]) {
+    try {
+        println(i"imported {$ importContacts(file) $}");
+    } catch (ImportFailed as e) {
+        println(i"import failed with {$ e.count $} error(s): {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW fe4e4340-0b47-57e4-b0d5-63f22f78ca7f
+@@@LOUP_TOPIC a declared concurrency limit for request processing
+@@@CHECK run
+@@@INSTRUCTION
+How does declaring a `maxParallel` setting, rather than spawning freely, help optimise a web server's report-generation endpoint? Show the endpoint processing a list of report sections with at most `maxParallel` threads at a time.
+@@@EXPLANATION
+The concurrency level becomes configuration: the endpoint processes sections in waves of at most `maxParallel` threads, starting a wave with `Thread.spawnWith`, joining it completely, then starting the next (§2-1.8.3). The number of simultaneous threads, and therefore CPU contention and memory, is bounded by one declared number that operators can tune per deployment, instead of growing with the size of the report. Results are collected in section order because each wave is joined in order. Sections are `Sendable` strings (§2-1.8.1). The program builds a seven-section report with `maxParallel = 3`.
+@@@CODE
+@mode(host.scripted)
+
+struct ReportConfig {
+    maxParallel: int;
+}
+
+func renderSection(name: string): string {
+    return i"[{$ name $}: {$ name.length() * 4 $} rows]";
+}
+
+func buildReport(sections: list[string], cfg: ReportConfig): list[string] {
+    var out: list[string] = [];
+    var start = 0;
+    var waves = 0;
+    while (start < sections.length()) {
+        let stop = if (start + cfg.maxParallel > sections.length()) {
+            sections.length()
+        } else {
+            start + cfg.maxParallel
+        };
+        let wave = sections.slice(start, stop);
+        let hs = wave.map(func(s: string) => Thread.spawnWith(func(): string { return renderSection(s); }));
+        for (h in hs) {
+            out.push(h.join());
+        }
+        waves = waves + 1;
+        start = stop;
+    }
+    out.push(i"({$ waves $} waves of at most {$ cfg.maxParallel $} threads)");
+    return out;
+}
+
+let sections = ["summary", "revenue", "costs", "headcount", "pipeline", "risks", "appendix"];
+for (line in buildReport(sections, ReportConfig(maxParallel = 3))) {
+    println(line);
+}
+@@@END
+
+@@@ROW 249f33b2-8e7c-5e40-82db-c9965e16adc8
+@@@LOUP_TOPIC a misuse-resistant library API around thread handles
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a library API so callers can't misuse thread handles (forget to join, join twice, join after detach)? Our PDF-merge library currently returns raw `ThreadHandle`s from `startMerge()`.
+@@@EXPLANATION
+Raw handles leave the join-once and no-join-after-detach rules to every caller, and violations surface as `LifetimeError`s in their code (§2-1.8.3). A safe design wraps the handle in a `MergeJob` class that owns it privately and offers one method, `result()`, which joins on first call, caches the value, and returns the cached value on later calls; it also remembers a failure and rethrows the same error on every call. Callers can then call `result()` as often as they like and can never reach the raw handle. The program starts two merges and reads each result twice, one of them failing.
+@@@CODE
+@mode(host.scripted)
+
+class MergeError : Exception {}
+
+func merge(files: list[string]): string {
+    if (files.length() < 2) {
+        throw MergeError("need at least two PDFs to merge");
+    }
+    return i"merged.pdf ({$ files.length() $} inputs)";
+}
+
+class MergeJob {
+    var handle: Option[ThreadHandle[string]];
+    var cached: Option[string] = None;
+    var failure: Option[string] = None;
+
+    new(files: list[string]) {
+        this.handle = Some(Thread.spawnWith(func(): string { return merge(files); }));
+    }
+
+    pub modifier func result(): string {
+        match this.handle {
+            Some(h) => {
+                this.handle = None;
+                try {
+                    this.cached = Some(h.join());
+                } catch (MergeError as e) {
+                    this.failure = Some(e.message);
+                }
+            },
+            None => {},
+        }
+        match this.failure {
+            Some(msg) => { throw MergeError(msg); }
+            None => { }
+        }
+        return this.cached.unwrap();
+    }
+}
+
+let good = MergeJob(["a.pdf", "b.pdf", "c.pdf"]);
+let bad = MergeJob(["only.pdf"]);
+safe {
+    println(good.result());
+    println(good.result());
+    for (i in 0..2) {
+        try {
+            println(bad.result());
+        } catch (MergeError as e) {
+            println(i"merge failed: {$ e.message $}");
+        }
+    }
+}
+@@@END

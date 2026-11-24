@@ -1,0 +1,1299 @@
+@@@ROW f31bd26d-6341-5f09-8489-3ed9b0637568
+@@@LOUP_TOPIC measuring rebuild scope before and after splitting a package
+@@@CHECK run
+@@@INSTRUCTION
+How does refactoring a big library package into members serve Loup's performance goals? Estimate it: for a set of recent changes, count how many modules depend on each changed module (and so need rebuilding and retesting) in the monolith versus the split layout.
+@@@EXPLANATION
+After a change, everything that depends on the changed module must be rebuilt and retested. In a monolith where every module imports a shared `common` module, a change there touches everything; after the split, members depend only on what they import, so the affected set shrinks. The model counts dependents from inline import graphs for both layouts.
+@@@CODE
+@mode(host.scripted)
+
+func dependents(graph: dict[string, list[string]], changed: string): int {
+    var hit: list[string] = [changed];
+    var i = 0;
+    while (i < hit.length()) {
+        for ((m, deps) in graph.entries()) {
+            if (deps.contains(hit[i]) and not hit.contains(m)) {
+                hit.push(m);
+            }
+        }
+        i = i + 1;
+    }
+    return hit.length();
+}
+
+let monolith: dict[string, list[string]] = {
+    "common": [],
+    "parse": ["common"],
+    "render": ["common"],
+    "net": ["common"],
+    "cache": ["common"],
+    "cli": ["parse", "render", "net", "cache"],
+};
+let split: dict[string, list[string]] = {
+    "text-core": [],
+    "parse": ["text-core"],
+    "render": ["text-core"],
+    "net": [],
+    "cache": [],
+    "cli": ["parse", "render", "net", "cache"],
+};
+
+for ((label, changed) in [("shared helpers", "common"), ("network code", "net")]) {
+    let after = if (changed == "common") { "text-core" } else { changed };
+    println(i"{$ label $}: monolith rebuilds {$ dependents(monolith, changed) $} modules, " +
+        i"split rebuilds {$ dependents(split, after) $}");
+}
+@@@END
+
+@@@ROW f659b2a1-5fe7-5a7e-8209-9fd5f9ffa71f
+@@@LOUP_TOPIC module-level state is shared by every importer in a program
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a thread-safe library whose `registry` member keeps a module-level `var` list. Explain how members relate to Loup's safety goals here: show that every importer in one program sees the same module state, and why the refactor makes that state immutable or explicit.
+@@@EXPLANATION
+A module is initialized once per program, so a module-level `var` in a member is one shared value for every module that imports it (§1-13.4). That makes it hidden global state: importers can affect each other, and it is awkward to reason about across threads. The demo has two members register names through the same registry, and the second registration sees the first. That is why the refactor removes the module `var`: either the registry becomes an immutable module `let`, or the application creates one registry object and passes it to each member, so any sharing shows at the call sites.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+func member(root: string, name: string, module: string, body: string): void {
+    createDir(join([root, name]));
+    writeText(join([root, name, name + ".lppkg"]), "name = \"" + name + "\"\nversion = \"1.0.0\"\n");
+    writeText(join([root, name, module + ".loup"]), "@mode(host.dual)\n\n" + body);
+}
+
+let base = join([env("TMPDIR") ?? "/tmp", i"modstate-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([base, "app"]));
+try {
+    member(
+        root,
+        "registry",
+        "names",
+        "var NAMES: list[string] = [];\n\npub func register(n: string): int {\n    NAMES.push(n);\n" +
+            "    return NAMES.length();\n}\n",
+    );
+    member(
+        root,
+        "alpha",
+        "init",
+        "from registry.names import (register);\n\npub func setup(): int { return register(\"a\"); }\n",
+    );
+    member(
+        root,
+        "beta",
+        "init",
+        "from registry.names import (register);\n\npub func setup(): int { return register(\"b\"); }\n",
+    );
+    let app = join([base, "app", "main.lpscr"]);
+    writeText(
+        app,
+        "@mode(host.scripted)\n\nfrom alpha.init import (setup as setupA);\n" +
+            "from beta.init import (setup as setupB);\n\n" +
+            "println(\"after a: \" + str(setupA()) + \" registered\");\n" +
+            "println(\"after b: \" + str(setupB()) + \" registered (same module state)\");\n",
+    );
+    println(run(["env", "LOUPPATH=" + root, "loup", "run", app]).stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 02e587ff-49be-5dc5-aac9-83b5b8b39908
+@@@LOUP_TOPIC a board-option matrix run on worker threads
+@@@CHECK run
+@@@HOST_SIDE test and CI orchestration that runs on the build host
+@@@INSTRUCTION
+How do you parallelize checks for an embedded repository that supports several boards? Build the matrix of board option values for a firmware member and run each configuration as its own `loup run --option` subprocess on a worker thread. The orchestration runs on the build host.
+@@@EXPLANATION
+Each board is just a different value of the member's option, so a configuration matrix is a list of `--option` flags; every configuration is an independent subprocess, so the runs can overlap on `spawnBlocking` workers. Results are collected in matrix order for a stable report. The script builds a `board` member and runs its matrix.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"matrix-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "board"]));
+createDir(join([base, "app"]));
+try {
+    writeText(
+        join([root, "board", "board.lppkg"]),
+        "name = \"board\"\nversion = \"1.0.0\"\n\n[options]\n" +
+            "model = { values = [\"mini\", \"pro\", \"max\"], default = \"mini\" }\n",
+    );
+    writeText(
+        join([root, "board", "ram.loup"]),
+        "@mode(host.dual)\n\npub func ramKiB(): int {\n" +
+            "    if const (options.model == \"max\") { return 1024; }\n" +
+            "    if const (options.model == \"pro\") { return 512; }\n    return 128;\n}\n",
+    );
+    let app = join([base, "app", "check.lpscr"]);
+    writeText(app, "@mode(host.scripted)\n\nfrom board.ram import (ramKiB);\n\nprintln(str(ramKiB()) + \" KiB\");\n");
+    let models = ["mini", "pro", "max"];
+    var tasks: list[Task[string]] = [];
+    for (m in models) {
+        tasks.push(spawnBlocking(func(): string {
+            let r = run(["env", "LOUPPATH=" + root, "loup", "run", "--option", "board.model=" + m, app]);
+            return r.stdout.decode().trim();
+        }));
+    }
+    for (i in 0..models.length()) {
+        println(i"board.model={$ models[i] $}: {$ await tasks[i] $}");
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 1b5c508b-4aa0-53b6-af52-943effd03e4e
+@@@LOUP_TOPIC laying out a new multi-package systems repository
+@@@CHECK run
+@@@INSTRUCTION
+How do you design the layout of a new systems repository with several packages? Imperatively generate the directory plan (package root, members with manifests, application directory, root test configuration) from a member list and print it as a tree.
+@@@EXPLANATION
+A workable layout keeps all member packages under one package root (the `LOUPPATH` entry), applications outside it so they consume members like any other user, and a root `loup-test.toml` so every member's tests can import its siblings. Each member directory uses its name's directory spelling and holds `<name>.lppkg`. The script prints the planned tree for three members.
+@@@CODE
+@mode(host.scripted)
+
+let repo = "kernel-tools";
+let members: list[(string, list[string])] = [("elf-parse", []), ("disasm", ["elf-parse"]), ("trace-view", ["disasm"])];
+println(repo + "/");
+println("  loup-test.toml            # louppath = \"packages\"");
+println("  packages/                 # the package root (LOUPPATH entry)");
+for ((name, deps) in members) {
+    let dir = name.replace("-", "_");
+    println(i"    {$ dir $}/");
+    println(i"      {$ name $}.lppkg");
+    if (deps.length() > 0) {
+        for (d in deps) {
+            println("        # [dependencies] " + d + " = { path = \"../" + d.replace("-", "_") + "\" }");
+        }
+    }
+    println("      index.loup");
+    println("      tests/");
+}
+
+println("  apps/");
+println("    inspect.lpscr            # imports members by package name");
+@@@END
+
+@@@ROW 2092a794-61d4-5c7c-9c02-23da5fbfde7f
+@@@LOUP_TOPIC smoke-running several CLI members concurrently
+@@@CHECK run
+@@@INSTRUCTION
+Our repository ships three small CLI tools, each its own member with a `main.lpscr`. Imperatively parallelize a smoke run: launch every tool with `--version` on its own worker thread and report the exit code and output per tool.
+@@@EXPLANATION
+Smoke runs of separate tools are independent processes, so starting each from its own `spawnBlocking` worker overlaps them; each worker gets the tool's path (a string) and returns a result line. Results are reported in tool order. The tools are tiny scripts that print a version when given `--version`; the `--` before it tells `loup run` that what follows belongs to the script, not to `loup run` itself.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"smoke-{$ monotonicNs() $}"]);
+let tools: list[(string, string)] = [("fmtlog", "1.2.0"), ("grepx", "0.9.1"), ("tally", "2.0.0")];
+try {
+    for ((name, version) in tools) {
+        createDir(join([base, name]));
+        writeText(join([base, name, name + ".lppkg"]), "name = \"" + name + "\"\nversion = \"" + version + "\"\n");
+        writeText(
+            join([base, name, "main.lpscr"]),
+            "@mode(host.scripted)\n\nif (args().length() > 0 and args()[0] == \"--version\") {\n" +
+                "    println(\"" + name + " " + version + "\");\n    exit(0);\n}\nexit(2);\n",
+        );
+    }
+    var tasks: list[Task[string]] = [];
+    for ((name, _) in tools) {
+        let path = join([base, name, "main.lpscr"]);
+        tasks.push(spawnBlocking(func(): string {
+            let r = run(["loup", "run", path, "--", "--version"]);
+            return "exit " + str(r.exit_code) + ": " + r.stdout.decode().trim();
+        }));
+    }
+    for (t in tasks) {
+        println(await t);
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 225a088e-9555-504c-b734-508012067f69
+@@@LOUP_TOPIC one portable wire-format library shared by firmware and host tools
+@@@CHECK run
+@@@LIB_NAME proto
+@@@INSTRUCTION
+How do you serialize data identically on an embedded device and its host tools? Put the frame encoder and decoder in one `@mode(portable)` library that the firmware and a host tool both import, and round-trip a reading from the host tool.
+@@@EXPLANATION
+When both ends import the same portable library, the wire format has one definition, so the encoder and decoder cannot drift apart (§1-2.4.7). The frame is four bytes (sensor id, value high and low, checksum) packed into one integer, since the portable subset has tuples and integers but no growable lists; the decoder returns `None` when the checksum does not match. The host tool encodes a reading, prints the bytes, decodes them back and shows a corrupted frame being rejected.
+@@@LIB
+@mode(portable)
+
+## Frame bytes [id, value high, value low, checksum] packed big-endian into one int.
+pub func encode(id: int, value: int): int {
+    let hi = value // 256;
+    let lo = value % 256;
+    let check = (id + hi + lo) % 256;
+    return ((id * 256 + hi) * 256 + lo) * 256 + check;
+}
+
+## (id, value) from a packed frame, or None when the checksum does not match.
+pub func decode(frame: int): Option[(int, int)] {
+    let check = frame % 256;
+    let lo = (frame // 256) % 256;
+    let hi = (frame // 65536) % 256;
+    let id = frame // 16777216;
+    if ((id + hi + lo) % 256 != check) {
+        return None;
+    }
+    return Some((id, hi * 256 + lo));
+}
+@@@CODE
+@mode(host.scripted)
+
+from proto import (encode, decode);
+
+let frame = encode(7, 1023);
+println(i"frame bytes: {$ [frame // 16777216, (frame // 65536) % 256, (frame // 256) % 256, frame % 256] $}");
+match decode(frame) {
+    Some((id, value)) => println(i"sensor {$ id $} value {$ value $}"),
+    None => println("checksum mismatch"),
+}
+match decode(frame + 256) {
+    Some(_) => println("corrupted frame accepted"),
+    None => println("corrupted frame rejected"),
+}
+@@@END
+
+@@@ROW 2a5bed9b-e72c-5936-8384-6946f7fbf4c2
+@@@LOUP_TOPIC a declarative task list run over every member
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate repository-wide tasks declaratively for a library repository? Describe the tasks once as TOML (format check, docs, tests) and run each task for each member, printing one status line per member and task.
+@@@EXPLANATION
+Keeping the task list as data makes the pipeline easy to review and extend; the runner maps each task name to the command it runs for a member: `loup fmt --check` on its modules, `loup doc` on its index, and `loup test --strict` on its directory. The script builds two members and runs the plan.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let plan = "tasks = [\"fmt-check\", \"doc\", \"test\"]\n";
+
+func command(task: string, dir: string): list[string] {
+    if (task == "fmt-check") {
+        return ["loup", "fmt", "--check", join([dir, "index.loup"])];
+    }
+    if (task == "doc") {
+        return ["loup", "doc", join([dir, "index.loup"])];
+    }
+    return ["loup", "test", "--strict", dir];
+}
+
+let root = join([env("TMPDIR") ?? "/tmp", i"tasks-{$ monotonicNs() $}"]);
+let members = ["bits", "words"];
+try {
+    for (m in members) {
+        createDir(join([root, m, "tests"]));
+        writeText(
+            join([root, m, "index.loup"]),
+            "@mode(host.dual)\n\n## The member's name.\npub func id(): string { return \"" + m + "\"; }\n",
+        );
+        writeText(
+            join([root, m, "tests", m + "_test.lpscr"]),
+            "@mode(host.scripted)\n\nfrom debug.assert import (expect);\n\n" +
+                "func test_ok(): void { expect(true, \"" + m + "\"); }\n",
+        );
+    }
+    let noTasks: list[Any] = [];
+    let tasks: list[string] = [str(t) for t in (parse(plan)["tasks"] as? list[Any]) ?? noTasks];
+    for (m in members) {
+        for (t in tasks) {
+            let r = run(command(t, join([root, m])));
+            println(i"{$ m $} {$ t $}: {$ if (r.exit_code == 0) {
+                "ok"
+            } else {
+                "FAILED"
+            } $}");
+        }
+    }
+} finally {
+    removeDir(root);
+}
+@@@END
+
+@@@ROW 433b749d-e133-5836-bb33-ecc20abf9974
+@@@LOUP_TOPIC cleaning up a LOUPPATH value before use
+@@@CHECK run
+@@@HOST_SIDE manifest, package and build tooling that runs on the build host
+@@@INSTRUCTION
+On our embedded build machines `LOUPPATH` has grown duplicated and stale entries. How do you optimize it maintainably? Normalize the entries, drop duplicates while keeping the first occurrence's position, and drop directories that do not exist.
+@@@EXPLANATION
+Roots are searched left to right and a missing directory is simply skipped, so stale entries cost lookups and hide mistakes, and a duplicate later in the list never changes the result. Keeping only the first occurrence of each normalized path preserves the search order exactly. The script creates two real roots in a scratch directory and cleans a messy value built around them.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, exists, removeDir);
+from io.path import (join, normalize);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"lpclean-{$ monotonicNs() $}"]);
+let pkgs = join([base, "pkgs"]);
+let vendor = join([base, "vendor"]);
+createDir(pkgs);
+createDir(vendor);
+try {
+    let messy = [pkgs, vendor + "/", join([base, "old-sdk"]), join([base, "pkgs", "..", "pkgs"]), "", vendor].join(":");
+    var kept: list[string] = [];
+    var dropped: list[string] = [];
+    for (entry in messy.split(":")) {
+        if (entry.length() == 0) {
+            continue;
+        }
+        let p = normalize(entry);
+        if (kept.contains(p)) {
+            dropped.push(p.replace(base, "<base>") + " (duplicate)");
+            continue;
+        }
+        if (not exists(p)) {
+            dropped.push(p.replace(base, "<base>") + " (missing)");
+            continue;
+        }
+        kept.push(p);
+    }
+    println(i"LOUPPATH={$ kept.join(":").replace(base, "<base>") $}");
+    for (d in dropped) {
+        println(i"dropped {$ d $}");
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 5435bf5d-b59f-5c79-9eb9-456a57ff3467
+@@@LOUP_TOPIC a reviewable summary of dependency-table changes
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle manifest changes in code review declaratively? Compare a member's old and new `[dependencies]` tables and print added, removed and changed entries, so reviewers see the dependency impact at a glance.
+@@@EXPLANATION
+A dependency change is easy to miss in a raw manifest diff, especially when only a version constraint or a path changes. Parsing both versions with `data.toml.parse` and comparing the tables entry by entry produces a short, reviewable summary. Values are compared by their printed form, which covers both constraint strings and `{ path = ... }` tables.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func depsOf(text: string): dict[string, Any] {
+    return ((parse(text).get("dependencies") ?? 0) as? dict[string, Any]).unwrap_or({});
+}
+
+let before = depsOf(
+    "[dependencies]\n\"loup.json\" = \"^1.2\"\nauth = { path = \"../auth\" }\nlegacy = { path = \"../legacy\" }\n",
+);
+let after = depsOf(
+    "[dependencies]\n\"loup.json\" = \"^1.4\"\nauth = { path = \"../auth\" }\nmetrics = { path = \"../metrics\" }\n",
+);
+var names = after.keys();
+for (k in before.keys()) {
+    if (not names.contains(k)) {
+        names.push(k);
+    }
+}
+
+names.sort(func(a: string, b: string) => a.compareTo(b));
+for (n in names) {
+    let had = before.get(n).is_some();
+    let has = after.get(n).is_some();
+    if (has and not had) {
+        println("+ " + n + " " + str(after[n]));
+    } else if (had and not has) {
+        println("- " + n + " " + str(before[n]));
+    } else if (str(before[n]) != str(after[n])) {
+        println("~ " + n + " " + str(before[n]) + " -> " + str(after[n]));
+    }
+}
+@@@END
+
+@@@ROW 7098de38-fcd6-52ca-b13e-e7173d0bf27d
+@@@LOUP_TOPIC one helper that runs loup commands with the repository's roots
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap `loup` invocations in a scalable systems repository so every script uses the same package roots? Write a `loupWith(args)` helper that prepends the repository's `LOUPPATH`, and use it for a run and a test.
+@@@EXPLANATION
+When each script sets `LOUPPATH` by hand, sooner or later one of them gets the order wrong and resolves a different copy of a package. A single helper that builds the command with the repository's roots (via `env LOUPPATH=...`) makes every run and test resolve the same way. The script builds a member with a test and uses the helper for both a `loup run` and a `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"wrapper-{$ monotonicNs() $}"]);
+let roots = [join([base, "pkgs"])];
+
+func loupWith(rest: list[string]): (int, string) {
+    var cmd = ["env", "LOUPPATH=" + roots.join(":"), "loup"];
+    for (a in rest) {
+        cmd.push(a);
+    }
+    let r = run(cmd);
+    return (r.exit_code, r.stdout.decode().trim());
+}
+
+createDir(join([base, "pkgs", "units"]));
+createDir(join([base, "apps"]));
+createDir(join([base, "tests"]));
+try {
+    writeText(join([base, "pkgs", "units", "units.lppkg"]), "name = \"units\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([base, "pkgs", "units", "size.loup"]),
+        "@mode(host.dual)\n\npub func kib(n: int): int { return n * 1024; }\n",
+    );
+    let app = join([base, "apps", "show.lpscr"]);
+    writeText(app, "@mode(host.scripted)\n\nfrom units.size import (kib);\n\nprintln(kib(4));\n");
+    writeText(
+        join([base, "tests", "size_test.lpscr"]),
+        "@mode(host.scripted)\n\nfrom debug.assert import (expectEq);\nfrom units.size import (kib);\n\n" +
+            "func test_kib(): void { expectEq(kib(2), 2048, \"2 KiB\"); }\n",
+    );
+    let (c1, out1) = loupWith(["run", app]);
+    println(i"run: exit {$ c1 $}, {$ out1 $}");
+    let (c2, out2) = loupWith(["test", "--strict", join([base, "tests"])]);
+    let summary = [l for l in out2.split("\n") if l.startsWith("test:")];
+    println(i"test: exit {$ c2 $}, {$ summary.join("") $}");
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW a378555d-099f-5ed1-8238-a8330752fce0
+@@@LOUP_TOPIC finding duplicated functions to move into a shared member
+@@@CHECK run
+@@@HOST_SIDE manifest, package and build tooling that runs on the build host
+@@@INSTRUCTION
+Two firmware members each grew their own copy of the same CRC and clamp helpers, wasting flash. How do you find such duplicates to refactor them into a shared member, memory-efficiently? Fingerprint function bodies across members and report identical ones. The script is build tooling and runs on the build host.
+@@@EXPLANATION
+Identical function bodies in different members are compiled twice; moving them into one shared member keeps a single copy and a single place to fix bugs. Normalizing whitespace and hashing each body finds exact duplicates even when names differ. The sources are inline; each function is assumed to be one line, which keeps the parser trivial for the demo.
+@@@CODE
+@mode(host.scripted)
+
+func fingerprint(body: string): int {
+    let text = body.replace(" ", "");
+    var h = 17;
+    for (i in 0..text.length()) {
+        h = (h * 131 + text.byteAt(i)) % 1000000007;
+    }
+    return h;
+}
+
+let members: dict[string, string] = {
+    "motor": "func clamp(v: int): int { return if (v < 0) { 0 } else if (v > 100) { 100 } else { v }; }\n" +
+        "func rpm(t: int): int { return 60000 // t; }",
+    "heater": "func limit(v: int): int { return if (v < 0) { 0 } else if (v > 100) { 100 } else { v }; }\n" +
+        "func watts(d: int): int { return d * 12; }",
+};
+
+var seen: dict[int, string] = {};
+var names = members.keys();
+names.sort(func(a: string, b: string) => a.compareTo(b));
+for (m in names) {
+    for (line in members[m].split("\n")) {
+        let name = line.substring(5, line.indexOf("("));
+        let body = line.substring(line.indexOf(")"), line.length());
+        let fp = fingerprint(body);
+        match seen.get(fp) {
+            Some(first) => println(i"{$ m $}.{$ name $} duplicates {$ first $}: move to a shared member"),
+            None => { seen[fp] = m + "." + name; },
+        }
+    }
+}
+@@@END
+
+@@@ROW aa95d18e-f2bb-596d-9157-d33b2c5acb70
+@@@LOUP_TOPIC replacing a module-level cache with an explicit instance
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI's `lookup` member caches results in a module-level `var` dict, which every importer and thread silently shares. How do you refactor it thread-safely? Show the explicit-instance design, where each owner holds its own cache and nothing is shared by accident.
+@@@EXPLANATION
+A module-level `var` is one value per program, shared by every importer, which makes caching behaviour depend on who imported the module first. Turning the cache into a class instance that callers create and pass around makes ownership explicit: two subsystems with two caches cannot interfere, and an instance stays on the thread that created it. The script runs two independent caches side by side.
+@@@CODE
+@mode(host.scripted)
+
+class LookupCache {
+    var entries: dict[string, string] = {};
+    pub var misses: int = 0;
+
+    ## The value for `key`, computing and remembering it on the first request.
+    pub modifier func get(key: string): string {
+        match this.entries.get(key) {
+            Some(v) => { return v; },
+            None => {},
+        }
+        this.misses = this.misses + 1;
+        let v = key.toUpperCase();
+        this.entries[key] = v;
+        return v;
+    }
+}
+
+let cliCache = LookupCache();
+let reportCache = LookupCache();
+safe {
+    cliCache.get("host");
+    cliCache.get("host");
+    reportCache.get("host");
+}
+println(i"cli cache misses: {$ cliCache.misses $}");
+println(i"report cache misses: {$ reportCache.misses $} (its own cache, unaffected by the cli's)");
+@@@END
+
+@@@ROW afd6371e-e34c-54fe-bcd3-a792213f373b
+@@@LOUP_TOPIC compile-time options versus run-time environment settings
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle production-versus-staging differences in a multi-package service at zero cost? Use a member option for what must be fixed at build time (the audit backend) and an environment variable for what may change per run (the log level), and show both.
+@@@EXPLANATION
+An option is decided when the program is compiled, so the unused branch costs nothing and cannot be switched by a stray environment variable; an environment variable is read at run time and suits values operators adjust. Splitting settings this way makes it explicit which ones are baked in. The script runs the service with `--option audit.backend=remote` and a `LOG_LEVEL` value.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"envopt-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "audit"]));
+createDir(join([base, "svc"]));
+try {
+    writeText(
+        join([root, "audit", "audit.lppkg"]),
+        "name = \"audit\"\nversion = \"1.0.0\"\n\n[options]\n" +
+            "backend = { values = [\"local\", \"remote\"], default = \"local\" }\n",
+    );
+    writeText(
+        join([root, "audit", "sink.loup"]),
+        "@mode(host.dual)\n\npub func backend(): string {\n" +
+            "    if const (options.backend == \"remote\") { return \"remote audit service\"; }\n" +
+            "    return \"local file\";\n}\n",
+    );
+    let svc = join([base, "svc", "main.lpscr"]);
+    writeText(
+        svc,
+        "@mode(host.scripted)\n\nfrom audit.sink import (backend);\n\n" +
+            "println(\"audit to: \" + backend() + \" (fixed at build)\");\n" +
+            "println(\"log level: \" + (env(\"LOG_LEVEL\") ?? \"info\") + \" (read at run time)\");\n",
+    );
+    let r = run(["env", "LOUPPATH=" + root, "LOG_LEVEL=debug", "loup", "run", "--option", "audit.backend=remote", svc]);
+    println(r.stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW c1c95203-6424-5050-b221-c19048cd8a1b
+@@@LOUP_TOPIC importing a function a member never made public
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug "cannot import private symbol" when an async task imports a helper from another member? Reproduce it with a non-`pub` async function, then fix it by making the function public, at zero cost.
+@@@EXPLANATION
+Only `pub` declarations can be imported from another module; importing a private one is a compile-time error naming the symbol, so nothing is paid at run time to enforce it. The fix is a decision about the member's API: mark the function `pub` (and document it) or call a public function that wraps it. The script builds the member both ways and runs the same importer.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+for (visibility in ["", "pub "]) {
+    let base = join([env("TMPDIR") ?? "/tmp", i"private-{$ monotonicNs() $}"]);
+    let root = join([base, "pkgs"]);
+    createDir(join([root, "feeds"]));
+    createDir(join([base, "app"]));
+    try {
+        writeText(join([root, "feeds", "feeds.lppkg"]), "name = \"feeds\"\nversion = \"1.0.0\"\n");
+        writeText(
+            join([root, "feeds", "poll.loup"]),
+            "@mode(host.dual)\n" +
+                "\n" +
+                "## Fetch the newest item title.\n" + visibility + "async func newest(): Task[string] " +
+                "{ return \"release notes\"; }\n",
+        );
+        let app = join([base, "app", "main.lpscr"]);
+        writeText(app, "@mode(host.scripted)\n\nfrom feeds.poll import (newest);\n\nprintln(await newest());\n");
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", app]);
+        let first = (r.stderr.decode() + r.stdout.decode()).split("\n")[0];
+        println(i"{$ if (visibility.length() == 0) { "private" } else { "pub" } $}: {$ first $}");
+    } finally {
+        removeDir(base);
+    }
+}
+@@@END
+
+@@@ROW df2e3279-f30b-5d22-850d-adb3d372142a
+@@@LOUP_TOPIC per-member benchmark scripts run from one place
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage performance checks for a library repository with several members? Keep a small benchmark script per member that imports the member and times its hot function with `core.time.timeIt`, and run them all from one driver.
+@@@EXPLANATION
+A benchmark next to each member keeps the measurement with the code it measures, and importing the member by package name means it measures exactly what users get. The driver runs each script and prints its line; exact timings vary between runs and machines, so each script reports whether its run took measurable time alongside the iteration count, rather than asserting a number.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"bench-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+let members: list[(string, string)] = [
+    (
+        "hashing",
+        "pub func work(n: int): int {\n    var h = 7;\n" +
+            "    for (i in 0..n) { h = (h * 31 + i) % 1000003; }\n    return h;\n}\n",
+    ),
+    (
+        "sorting",
+        "pub func work(n: int): int {\n    var xs: list[int] = [(i * 7919) % 1000 for i in 0..n];\n" +
+            "    xs.sort(func(a: int, b: int) => a - b);\n    return xs[0];\n}\n",
+    ),
+];
+try {
+    for ((m, body) in members) {
+        createDir(join([root, m, "bench"]));
+        writeText(join([root, m, m + ".lppkg"]), "name = \"" + m + "\"\nversion = \"1.0.0\"\n");
+        writeText(join([root, m, "hot.loup"]), "@mode(host.dual)\n\n" + body);
+        writeText(
+            join([root, m, "bench", "hot_bench.lpscr"]),
+            "@mode(host.scripted)\n\nfrom core.time import (timeIt);\nfrom " + m + ".hot import (work);\n" +
+                "\n" +
+                "let d = timeIt(func(): void { work(2000); });\n" +
+                "println(\"" + m + ": 2000 items, measurable: \" + str(d.totalNanoseconds() > 0));\n",
+        );
+    }
+    for ((m, _) in members) {
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", join([root, m, "bench", "hot_bench.lpscr"])]);
+        println(r.stdout.decode().trim());
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW f416720c-3976-5ebb-b3a5-7923b6f5d0f3
+@@@LOUP_TOPIC compile-time feature constants exported by a member
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a web server's optional features at zero cost when the decision belongs to a shared `features` member? Export `pub const` flags from it and branch on them with `if const` in the server, so disabled features are not compiled.
+@@@EXPLANATION
+A `pub const bool` imported from another member is a compile-time constant, so `if const (GZIP)` removes the disabled branch from the program entirely. Unlike options, which callers set per build, constants are a fixed policy that the `features` member owns and reviews. The script builds the member with gzip off and brotli on and runs a server that reports the encodings it would advertise.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"features-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "features"]));
+createDir(join([base, "server"]));
+try {
+    writeText(join([root, "features", "features.lppkg"]), "name = \"features\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([root, "features", "flags.loup"]),
+        "@mode(host.dual)\n\n## Compress responses with gzip.\npub const GZIP: bool = false;\n\n" +
+            "## Compress responses with brotli.\npub const BROTLI: bool = true;\n",
+    );
+    let main = join([base, "server", "main.lpscr"]);
+    writeText(
+        main,
+        "@mode(host.scripted)\n\nfrom features.flags import (GZIP, BROTLI);\n\n" +
+            "var encodings: list[string] = [\"identity\"];\nif const (GZIP) { encodings.push(\"gzip\"); }\n" +
+            "if const (BROTLI) { encodings.push(\"br\"); }\n" +
+            "println(\"Accept-Encoding support: \" + encodings.join(\", \"));\n",
+    );
+    println(run(["env", "LOUPPATH=" + root, "loup", "run", main]).stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 414950de-ebb2-59dc-a0ed-1dc48cc8289c
+@@@LOUP_TOPIC pitfall: a hyphenated directory for a hyphenated package
+@@@CHECK run
+@@@INSTRUCTION
+A library member named `rate-limit` lives in a directory called `rate-limit/`, and imports of it fail. At a high level, identify the pitfall and debug it: show the failing layout and the working one.
+@@@EXPLANATION
+Package names use hyphens, but directories and imports use the directory spelling, with every hyphen replaced by an underscore: `rate-limit` lives in `rate_limit/` and is imported as `rate_limit.<module>` (§1-13.3, §1-13.9). A directory named `rate-limit/` is never found, because the import path cannot contain a hyphen. The script tries both directory names with the same importer.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+for (dirName in ["rate-limit", "rate_limit"]) {
+    let base = join([env("TMPDIR") ?? "/tmp", i"hyphen-{$ monotonicNs() $}"]);
+    let root = join([base, "pkgs"]);
+    createDir(join([root, dirName]));
+    createDir(join([base, "app"]));
+    try {
+        writeText(join([root, dirName, "rate-limit.lppkg"]), "name = \"rate-limit\"\nversion = \"1.0.0\"\n");
+        writeText(
+            join([root, dirName, "bucket.loup"]),
+            "@mode(host.dual)\n\npub func capacity(): int { return 100; }\n",
+        );
+        let app = join([base, "app", "main.lpscr"]);
+        writeText(app, "@mode(host.scripted)\n\nfrom rate_limit.bucket import (capacity);\n\nprintln(capacity());\n");
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", app]);
+        let out = (r.stderr.decode() + r.stdout.decode()).split("\n")[0].replace(base, "<base>");
+        println(i"directory {$ dirName $}/: exit {$ r.exit_code $}, {$ out $}");
+    } finally {
+        removeDir(base);
+    }
+}
+@@@END
+
+@@@ROW 5916a16e-aa26-5890-a695-7c24f1afd2c2
+@@@LOUP_TOPIC pitfall: naming a member after a standard-library namespace
+@@@CHECK run
+@@@INSTRUCTION
+While refactoring our threaded networking code into its own member, we named the package `net`, and imports of it fail. At a high level, what's the pitfall? Show the error and the fix.
+@@@EXPLANATION
+The standard library reserves a set of first segments (`core`, `io`, `net`, `data`, ...), and a module under a reserved namespace is never taken from a package root: the import fails with `E_IMPORT_RESERVED_NAMESPACE`, naming the file that tried to supply it (§1-13.6). The fix is a distinct name, such as `netio` or a dotted `acme.net`. The script tries `net` and then `netio`.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+for (name in ["net", "netio"]) {
+    let base = join([env("TMPDIR") ?? "/tmp", i"reserved-{$ monotonicNs() $}"]);
+    let root = join([base, "pkgs"]);
+    createDir(join([root, name]));
+    createDir(join([base, "app"]));
+    try {
+        writeText(join([root, name, name + ".lppkg"]), "name = \"" + name + "\"\nversion = \"1.0.0\"\n");
+        writeText(
+            join([root, name, "pool.loup"]),
+            "@mode(host.dual)\n\npub func maxConnections(): int { return 64; }\n",
+        );
+        let app = join([base, "app", "main.lpscr"]);
+        writeText(
+            app,
+            "@mode(host.scripted)\n\nfrom " + name + ".pool import (maxConnections);\n\nprintln(maxConnections());\n",
+        );
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", app]);
+        let out = r.stderr.decode() + r.stdout.decode();
+        let shown = if (out.contains(
+            "E_IMPORT_RESERVED_NAMESPACE",
+        )) { "E_IMPORT_RESERVED_NAMESPACE" } else { out.trim() };
+        println(i"package {$ name $}: {$ shown $}");
+    } finally {
+        removeDir(base);
+    }
+}
+@@@END
+
+@@@ROW 5aa996c3-9db5-586b-a201-1479448a3bc2
+@@@LOUP_TOPIC pitfall: the same large table copied into several members
+@@@CHECK run
+@@@INSTRUCTION
+Our multi-threaded codec members each embed their own copy of a 4 KiB lookup table. Identify the memory pitfall and manage it: estimate the duplicated bytes across members and the saving from one shared table member.
+@@@EXPLANATION
+Copying a table into each member that needs it multiplies its size in the final program and gives each copy a chance to drift. Moving it to one small shared member (as a `pub const` or a function returning it) keeps one copy and one definition. The estimate below sums each copy's size and compares it with a single shared copy.
+@@@CODE
+@mode(host.scripted)
+
+let tables: list[(string, string, int)] = [
+    ("decode-a", "crc-table", 4096),
+    ("decode-b", "crc-table", 4096),
+    ("encode", "crc-table", 4096),
+    ("encode", "huffman-lengths", 288),
+    ("decode-a", "huffman-lengths", 288),
+];
+
+var byTable: dict[string, list[(string, int)]] = {};
+for ((member, table, bytes) in tables) {
+    var users = byTable.get(table) ?? [];
+    users.push((member, bytes));
+    byTable[table] = users;
+}
+var saving = 0;
+var names = byTable.keys();
+names.sort(func(a: string, b: string) => a.compareTo(b));
+for (t in names) {
+    let users = byTable[t];
+    if (users.length() < 2) {
+        continue;
+    }
+    let (_, size) = users[0];
+    let wasted = size * (users.length() - 1);
+    saving = saving + wasted;
+    println(i"{$ t $}: {$ users.length() $} copies, {$ wasted $} bytes duplicated");
+}
+println(i"moving shared tables into one member saves {$ saving $} bytes");
+@@@END
+
+@@@ROW 61796dd7-1f3f-5d15-a490-f6da74bd8bb6
+@@@LOUP_TOPIC pitfall: a mistyped root silently falling through to an old copy
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-constrained build box, our orchestration script set `LOUPPATH` with a typo in the first root, and the build quietly used an old copy of a member from the second root. Identify the pitfall and show how to catch it.
+@@@EXPLANATION
+A root that does not exist is simply skipped, so a typo does not fail: resolution continues to the next root, which may hold an older copy of the same package (§1-13.9). A cheap guard is to check that every root exists before running anything, and `--verbose` shows which copy each import used. The script reproduces the silent fallback, then runs the guard.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, exists, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"typo-{$ monotonicNs() $}"]);
+let current = join([base, "current"]);
+let old = join([base, "old"]);
+createDir(join([base, "app"]));
+try {
+    for ((root, v) in [(current, "2"), (old, "1")]) {
+        createDir(join([root, "codec"]));
+        writeText(join([root, "codec", "codec.lppkg"]), "name = \"codec\"\nversion = \"" + v + ".0.0\"\n");
+        writeText(
+            join([root, "codec", "ver.loup"]),
+            "@mode(host.dual)\n\npub func v(): string { return \"codec " + v + ".0.0\"; }\n",
+        );
+    }
+    let app = join([base, "app", "main.lpscr"]);
+    writeText(app, "@mode(host.scripted)\n\nfrom codec.ver import (v);\n\nprintln(v());\n");
+    let roots = [join([base, "curent"]), old];
+    let r = run(["env", "LOUPPATH=" + roots.join(":"), "loup", "run", app]);
+    println(i"with the typo: {$ r.stdout.decode().trim() $}");
+    for (root in roots) {
+        if (not exists(root)) {
+            println(i"guard: LOUPPATH entry does not exist: {$ root.replace(base, "<base>") $}");
+        }
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 795f1f8e-9f2d-5569-8d73-5f6decc9e76d
+@@@LOUP_TOPIC pitfall: path dependencies written relative to the repository root
+@@@CHECK run
+@@@INSTRUCTION
+During code review of a scalable repository, we keep seeing member manifests with `auth = { path = "libs/auth" }`, written as if from the repository root. Identify the pitfall and orchestrate a check that resolves each path from its own manifest and verifies it lands on a member.
+@@@EXPLANATION
+A path dependency is resolved relative to the directory of the manifest that declares it (Packages §1-13.4c), so `libs/auth` inside `services/api/` means `services/api/libs/auth`, which does not exist. The check joins each member's directory with its dependency paths, normalizes them, and confirms the result is a known member directory, suggesting the relative path when it is not.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+from io.path import (join, normalize);
+
+let members: dict[string, string] = {
+    "services/api": "[dependencies]\nauth = { path = \"libs/auth\" }\nlog = { path = \"../../libs/log\" }\n",
+    "libs/auth": "[dependencies]\n",
+    "libs/log": "[dependencies]\n",
+};
+
+var dirs = members.keys();
+dirs.sort(func(a: string, b: string) => a.compareTo(b));
+for (dir in dirs) {
+    let deps = ((parse(members[dir]).get("dependencies") ?? 0) as? dict[string, Any]).unwrap_or({});
+    for ((name, spec) in deps.entries()) {
+        let rel = str(((spec as? dict[string, Any]).unwrap_or({})).get("path") ?? "");
+        let target = normalize(join(["/repo", dir, rel])).replace("/repo/", "");
+        if (members.get(target).is_some()) {
+            println(i"{$ dir $} -> {$ name $}: ok ({$ target $})");
+        } else {
+            let ups = [".." for _ in 0..dir.split("/").length()].join("/");
+            println(
+                i"{$ dir $} -> {$ name $}: {$ rel $} resolves to {$ target $}" +
+                    i", which is not a member; did you mean {$ ups $}/{$ rel $}?",
+            );
+        }
+    }
+}
+@@@END
+
+@@@ROW 9472a52e-cce6-5052-b566-1fe37f48ec8c
+@@@LOUP_TOPIC pitfall: unquoted dotted package names in TOML tables
+@@@CHECK run
+@@@INSTRUCTION
+A memory-constrained app's generated manifest set options for the dotted member `acme.drv` with `[options.acme.drv]`, and the setting had no effect. Identify the serialization pitfall and show the difference with `data.toml.parse`.
+@@@EXPLANATION
+In TOML, dots in a table header separate keys, so `[options.acme.drv]` creates a table `acme` containing `drv` instead of a key named `acme.drv`; the package's settings must be written `[options."acme.drv"]` (§1-13.3). A generator that builds headers by string concatenation should always quote package names. Parsing both forms shows the keys TOML actually produces.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+
+func header(pkg: string, quoted: bool): string {
+    if (quoted) {
+        return "[options.\"" + pkg + "\"]";
+    }
+    return "[options." + pkg + "]";
+}
+
+let noTables: dict[string, Any] = {};
+for (quoted in [false, true]) {
+    let text = header("acme.drv", quoted) + "\nbuf = \"large\"\n";
+    let options = (parse(text)["options"] as? dict[string, Any]) ?? noTables;
+    println(i"{$ header("acme.drv", quoted) $} -> option tables for {$ options.keys() $}");
+}
+@@@END
+
+@@@ROW a24cbfad-7218-58b6-82d9-b966d0360b84
+@@@LOUP_TOPIC pitfall: setting a member's option without its package prefix
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI tool's README says to run with `--option buf=large`, but that fails because `buf` belongs to the `drv` member. Identify the pitfall, handle it safely, and show the failing and the correct flag.
+@@@EXPLANATION
+Options are package-scoped: a bare `--option buf=...` refers to the entry package's own `[options]`, and since the CLI declares none, it is `E_OPTION_UNKNOWN`. A dependency's option is addressed with its package name, `--option drv.buf=large` (§1-13.3). Rejecting the bare form keeps a typo from silently doing nothing. The script runs the CLI with both forms.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"prefix-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "drv"]));
+createDir(join([base, "cli"]));
+try {
+    writeText(
+        join([root, "drv", "drv.lppkg"]),
+        "name = \"drv\"\nversion = \"0.1.0\"\n\n[options]\n" +
+            "buf = { values = [\"small\", \"large\"], default = \"small\" }\n",
+    );
+    writeText(
+        join([root, "drv", "cfg.loup"]),
+        "@mode(host.dual)\n\npub func bufBytes(): int {\n" +
+            "    if const (options.buf == \"large\") { return 4096; }\n    return 256;\n}\n",
+    );
+    let cli = join([base, "cli", "main.lpscr"]);
+    writeText(cli, "@mode(host.scripted)\n\nfrom drv.cfg import (bufBytes);\n\nprintln(bufBytes());\n");
+    for (flag in ["buf=large", "drv.buf=large"]) {
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", "--option", flag, cli]);
+        println(i"--option {$ flag $}: exit {$ r.exit_code $}, {$ (r.stderr.decode() + r.stdout.decode()).trim() $}");
+    }
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 00a47efe-953e-5a97-b2ad-ae1554c4766d
+@@@LOUP_TOPIC ownership rules enforced inside every member package
+@@@CHECK run
+@@@INSTRUCTION
+For production validation, how do member packages relate to memory safety? Show that ownership rules hold across package boundaries: a member function that mutates a read-only parameter fails to compile as soon as an application imports it, and the `edits` version works.
+@@@EXPLANATION
+Every member is compiled with the same rules as the application: a parameter without a verb is read-only, so a member function that changes it is rejected with `E_READS_MUTATION` (§3-2.4.9). Package boundaries never weaken these checks, so an application can rely on a dependency's signatures at no run-time cost. The script builds the member with the faulty function, then with an `edits` parameter called as `edits: xs`.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let variants: list[(string, string, string)] = [
+    (
+        "read-only parameter",
+        "pub func addSample(xs: list[int]): void { xs.push(0); }\n",
+        "var xs = [1];\naddSample(xs);\n",
+    ),
+    (
+        "edits parameter",
+        "pub func addSample(edits xs: list[int]): void { xs.push(0); }\n",
+        "var xs = [1];\naddSample(edits: xs);\nprintln(xs.length());\n",
+    ),
+];
+
+for ((label, member, use) in variants) {
+    let base = join([env("TMPDIR") ?? "/tmp", i"own-{$ monotonicNs() $}"]);
+    let root = join([base, "pkgs"]);
+    createDir(join([root, "samples"]));
+    createDir(join([base, "app"]));
+    try {
+        writeText(join([root, "samples", "samples.lppkg"]), "name = \"samples\"\nversion = \"1.0.0\"\n");
+        writeText(join([root, "samples", "buf.loup"]), "@mode(host.dual)\n\n" + member);
+        let app = join([base, "app", "main.lpscr"]);
+        writeText(app, "@mode(host.scripted)\n\nfrom samples.buf import (addSample);\n\n" + use);
+        let r = run(["env", "LOUPPATH=" + root, "loup", "run", app]);
+        let out = r.stderr.decode() + r.stdout.decode();
+        let result = if (out.contains("E_READS_MUTATION")) { "E_READS_MUTATION" } else { "ran, length " + out.trim() };
+        println(i"{$ label $}: {$ result $}");
+    } finally {
+        removeDir(base);
+    }
+}
+@@@END
+
+@@@ROW 22226352-50fe-5c82-a9e6-f9100db4c314
+@@@LOUP_TOPIC sendable value types defined in a shared member
+@@@CHECK run
+@@@INSTRUCTION
+Declaratively validate the thread-safety contract between members: a `jobs` member defines the job struct that crosses to worker threads, and an application validates a batch of jobs on workers. How does this relate to memory safety?
+@@@EXPLANATION
+Structs are values: each worker receives its own copy, so no worker can see another's changes and nothing needs a lock. Defining the job type in its own member gives producers and workers one shared, sendable definition with `pub` fields. The application sends each job to a `spawnBlocking` worker that validates it and returns a verdict string.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"sendjobs-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "jobs"]));
+createDir(join([base, "app"]));
+try {
+    writeText(join([root, "jobs", "jobs.lppkg"]), "name = \"jobs\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([root, "jobs", "spec.loup"]),
+        "@mode(host.dual)\n\n## A unit of work; a value, so each worker gets its own copy.\n" +
+            "pub struct JobSpec {\n    pub id: int;\n    pub cpus: int;\n    pub memMiB: int;\n}\n\n" +
+            "## \"ok\" or the first rule the job breaks.\npub func validate(j: JobSpec): string {\n" +
+            "    if (j.cpus < 1 or j.cpus > 16) { return \"cpus out of range\"; }\n" +
+            "    if (j.memMiB > j.cpus * 4096) { return \"too much memory per cpu\"; }\n    return \"ok\";\n" +
+            "}\n",
+    );
+    let app = join([base, "app", "check.lpscr"]);
+    writeText(
+        app,
+        "@mode(host.scripted)\n\nfrom jobs.spec import (JobSpec, validate);\n\n" +
+            "let batch = [JobSpec(id = 1, cpus = 2, memMiB = 4096), JobSpec(id = " +
+                "2, cpus = 0, memMiB = 10), JobSpec(id = 3, cpus = 1, memMiB = 9000)];\n" +
+            "var tasks: list[Task[string]] = [];\n" +
+            "for (j in batch) { tasks.push(spawnBlocking(func() => str(j.id) + \": \" + validate(j))); }\n" +
+            "for (t in tasks) { println(await t); }\n",
+    );
+    println(run(["env", "LOUPPATH=" + root, "loup", "run", app]).stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 29eddeae-8b16-57ad-8375-b865dccbaa5c
+@@@LOUP_TOPIC value semantics at a portable calibration library's API
+@@@CHECK run
+@@@LIB_NAME calib
+@@@INSTRUCTION
+We're refactoring an embedded calibration library that returns its per-channel offsets to callers. How does memory safety relate here? Show from a host harness that a caller changing the returned offsets cannot corrupt the library's own table, because they are a value.
+@@@EXPLANATION
+The offsets are a struct, and structs are values: returning them gives the caller a copy, so the caller can patch its copy without affecting what the library hands out next time, and no defensive cloning is needed. The library is `@mode(portable)`, where the offsets table is a module-level constant (the subset has no module-level mutable state, §1-2.4.7). The harness changes its copy and asks the library again.
+@@@LIB
+@mode(portable)
+
+## Per-channel calibration offsets.
+pub struct Offsets {
+    pub var ch0: int;
+    pub var ch1: int;
+    pub var ch2: int;
+    pub var ch3: int;
+}
+
+pub let FACTORY: Offsets = Offsets(ch0 = 3, ch1 = -1, ch2 = 0, ch3 = 2);
+
+## The factory offsets. Returns a copy.
+pub func offsets(): Offsets {
+    return FACTORY;
+}
+@@@CODE
+@mode(host.scripted)
+
+from calib import (offsets);
+
+var mine = offsets();
+mine.ch0 = 99;
+let fresh = offsets();
+println(i"caller's copy: ch0={$ mine.ch0 $} ch1={$ mine.ch1 $}");
+println(i"library's table: ch0={$ fresh.ch0 $} ch1={$ fresh.ch1 $}");
+@@@END
+
+@@@ROW 2d2c74b1-6285-54e6-ba00-1b02eccc17dc
+@@@LOUP_TOPIC use-after-take caught across a package boundary
+@@@CHECK run
+@@@INSTRUCTION
+In production debugging, a teammate asks whether ownership transfer still protects us when the `takes` function lives in another member. Show memory-efficient code where an app hands a buffer to a member's `takes` function and then uses it again, and the diagnostic it gets.
+@@@EXPLANATION
+A `takes` parameter transfers ownership, and using the binding afterwards is `E_USE_AFTER_TAKE` at compile time (§3-2.4.9), wherever the receiving function is declared. The check is in the caller's code, so it works the same across package boundaries and costs nothing at run time. The script builds the member and an app that reuses the buffer, then prints the diagnostic code.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"taketest-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "uplink"]));
+createDir(join([base, "app"]));
+try {
+    writeText(join([root, "uplink", "uplink.lppkg"]), "name = \"uplink\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([root, "uplink", "send.loup"]),
+        "@mode(host.dual)\n\npub class Frame {\n    pub var bytes: list[int] = [];\n}\n\n" +
+            "## Queue `f` for transmission. Takes ownership of `f`.\n" +
+            "pub func enqueue(takes f: Frame): int { return f.bytes.length(); }\n",
+    );
+    let app = join([base, "app", "main.lpscr"]);
+    writeText(
+        app,
+        "@mode(host.scripted)\n\nfrom uplink.send import (Frame, enqueue);\n\nlet f = Frame();\n" +
+            "println(enqueue(takes: f));\nprintln(f.bytes.length());\n",
+    );
+    let r = run(["env", "LOUPPATH=" + root, "loup", "run", app]);
+    let out = r.stderr.decode() + r.stdout.decode();
+    println(i"exit {$ r.exit_code $}, use after take reported: {$ out.contains("E_USE_AFTER_TAKE") $}");
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 5e513090-9776-5540-a202-ab75db0ffefe
+@@@LOUP_TOPIC an inventory of unsafe constructs per member for review
+@@@CHECK run
+@@@INSTRUCTION
+During code review of a performance-tuned repository, implement an inventory of the constructs that opt out of normal safety checks, per member (`@unsafe` annotations and `extern native` declarations), so reviewers know which members need extra scrutiny.
+@@@EXPLANATION
+Most of the language's memory-safety guarantees are checked automatically, and the few escape hatches are explicit in the source: an `@unsafe("reason")` annotation or an `extern native` declaration. Because they are explicit, a review tool can list them per member and require each to carry a reason. The scan reads inline sources and prints the count and lines per member.
+@@@CODE
+@mode(host.scripted)
+
+let sources: dict[string, string] = {
+    "codec/simd.loup": "@unsafe(\"sendable: guarded by external lock\") " +
+        "class Scratch implements Sendable { pub var n: int = 0; }\n" +
+        "pub func fast(): int { return 0; }",
+    "codec/zlib.loup": "extern native \"z\" func inflate(src: bytes): bytes;",
+    "api/routes.loup": "pub func route(): int { return 0; }",
+};
+
+var byMember: dict[string, list[string]] = {};
+for ((path, text) in sources.entries()) {
+    let member = path.split("/")[0];
+    for (line in text.split("\n")) {
+        if (line.contains("@unsafe(") or line.contains("extern native")) {
+            var hits = byMember.get(member) ?? [];
+            hits.push(path + ": " + line);
+            byMember[member] = hits;
+        }
+    }
+}
+for (m in ["api", "codec"]) {
+    let hits = byMember.get(m) ?? [];
+    println(i"{$ m $}: {$ hits.length() $} unsafe construct(s)");
+    for (h in hits) {
+        println(i"  {$ h $}");
+    }
+}
+@@@END
+
+@@@ROW 6114f454-d9b2-5bc5-b882-6694149bb5cd
+@@@LOUP_TOPIC an Option-returning member API forcing absence handling
+@@@CHECK run
+@@@INSTRUCTION
+Concisely show a CLI reading its config through a `settings` member whose `get` returns `Option`: the caller handles a missing key with `??`. How does that relate to memory safety?
+@@@EXPLANATION
+Absence is a value (`None`), not a null pointer, so a missing setting can never be dereferenced by accident: the type forces each caller to choose a default or handle the case, and the member's signature says so to every importer. The script builds the member and a CLI that reads one key that exists and one that does not, falling back to `less` for the pager.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"optapi-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "settings"]));
+createDir(join([base, "cli"]));
+try {
+    writeText(join([root, "settings", "settings.lppkg"]), "name = \"settings\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([root, "settings", "store.loup"]),
+        "@mode(host.dual)\n\npub func get(key: string): Option[string] {\n" +
+            "    if (key == \"color\") { return Some(\"auto\"); }\n    return None;\n}\n",
+    );
+    let cli = join([base, "cli", "main.lpscr"]);
+    writeText(
+        cli,
+        "@mode(host.scripted)\n\nfrom settings.store import (get);\n\n" +
+            "println(\"color=\" + (get(\"color\") ?? \"never\"));\n" +
+            "println(\"pager=\" + (get(\"pager\") ?? \"less\"));\n",
+    );
+    println(run(["env", "LOUPPATH=" + root, "loup", "run", cli]).stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END
+
+@@@ROW 88adc614-7b35-57d8-b128-07852e944dd4
+@@@LOUP_TOPIC a noescape callback in a member's API
+@@@CHECK run
+@@@INSTRUCTION
+For a performant library member that iterates over large buffers with a caller-supplied callback, declare the callback `noescape` and explain how that relates to memory safety; show a caller using it.
+@@@EXPLANATION
+A `noescape fn` parameter promises the callback is only called during this call and never stored, returned or sent to another thread; the compiler enforces that (`E_NOESCAPE_ESCAPE`) and can then skip reference counting for the closure and keep its captures on the stack (§1-4.4). The caller can pass a closure that updates its own local through `nonlocal`, since the closure cannot outlive the call. The member is built and called from an application.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (createDir, removeDir, writeText);
+from io.path import (join);
+from io.proc import (run);
+from system.time import (monotonicNs);
+
+let base = join([env("TMPDIR") ?? "/tmp", i"noescape-{$ monotonicNs() $}"]);
+let root = join([base, "pkgs"]);
+createDir(join([root, "scan"]));
+createDir(join([base, "app"]));
+try {
+    writeText(join([root, "scan", "scan.lppkg"]), "name = \"scan\"\nversion = \"1.0.0\"\n");
+    writeText(
+        join([root, "scan", "each.loup"]),
+        "@mode(host.dual)\n\n" +
+            "## Call `f` for every sample; `f` is noescape: it runs only during this call.\n" +
+            "pub func eachSample(xs: list[int], f: noescape fn(int): void): void {\n" +
+            "    for (x in xs) { f(x); }\n}\n",
+    );
+    let app = join([base, "app", "main.lpscr"]);
+    writeText(
+        app,
+        "@mode(host.scripted)\n\nfrom scan.each import (eachSample);\n\n" +
+            "func peak(xs: list[int]): int {\n    var best = 0;\n    eachSample(xs, func(x: int): void {\n" +
+            "        nonlocal best;\n        if (x > best) { best = x; }\n    });\n    return best;\n}\n\n" +
+            "println(\"peak \" + str(peak([3, 41, 7, 19])));\n",
+    );
+    println(run(["env", "LOUPPATH=" + root, "loup", "run", app]).stdout.decode().trim());
+} finally {
+    removeDir(base);
+}
+@@@END

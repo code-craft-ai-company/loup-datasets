@@ -1,0 +1,1606 @@
+@@@ROW f45362cd-f5a0-5c71-96f7-cfc0f95f4750
+@@@LOUP_TOPIC flushing a buffered serializer from close()
+@@@CHECK run
+@@@INSTRUCTION
+Our production metrics exporter buffers serialized data points and writes them out in batches of 100. What's the best practice in Loup for making sure the last partial batch is flushed when the exporter is done, even if the export loop throws halfway?
+@@@EXPLANATION
+Put the flush in `close()` and make the exporter `implements Closeable`, then always use it inside `with (exp = …) { … }`: the block calls `close()` on every way out, including exceptions (§1-6.6), so the final partial batch is written. Batching itself stays scalable because `write` only touches the buffer until it is full. Do not rely on `finalize()` for this: it runs only when the last reference goes away, which may be much later than the end of the export. The program exports 250 points, then a run that fails after 130, and shows both final flushes.
+@@@CODE
+@mode(host.scripted)
+
+class Exporter implements Closeable {
+    let batchSize: int;
+    var buffer: list[string] = [];
+    pub var flushed: int = 0;
+
+    new(batchSize: int) {
+        this.batchSize = batchSize;
+    }
+
+    pub modifier func write(name: string, value: int): void {
+        this.buffer.push(i"{$ name $} {$ value $}");
+        if (this.buffer.length() == this.batchSize) {
+            this.flush();
+        }
+    }
+
+    modifier func flush(): void {
+        if (this.buffer.length() > 0) {
+            println(i"  flushed batch of {$ this.buffer.length() $}");
+            this.flushed = this.flushed + this.buffer.length();
+            this.buffer = [];
+        }
+    }
+
+    pub modifier func close(): void {
+        this.flush();
+    }
+}
+
+func export(points: int, failAt: int): void {
+    with (exp = Exporter(100)) {
+        for (i in 0..points) {
+            if (i == failAt) {
+                throw RuntimeError(i"collector died at point {$ i $}");
+            }
+            safe {
+                exp.write("cpu.load", i % 100);
+            }
+        }
+    }
+}
+
+export(250, -1);
+try {
+    export(250, 130);
+} catch (RuntimeError as e) {
+    println(i"export failed: {$ e.message $}");
+}
+@@@END
+@@@ROW 0acff9e2-553b-5bae-afd9-ce8bfee283dd
+@@@LOUP_TOPIC explicit close, with, and del with finalize compared
+@@@CHECK run
+@@@INSTRUCTION
+For a JSON-lines writer exported by our library, compare three cleanup styles in Loup step by step: callers calling `close()` themselves, callers using `with`, and callers using `del` with a `finalize()` method. Which should the library document as the primary one?
+@@@EXPLANATION
+An explicit `close()` works only if every caller remembers it on every path, including exceptions. `with` makes the closing structural: `close()` runs when the block ends however it ends (§1-6.6), which is why it should be the documented style. `del name;` runs `finalize()` immediately and makes the binding unusable (`E_USE_AFTER_DEL`, §1-6.11); it suits lifetimes that do not match a block. A library can implement `Finalizable` and make `finalize()` call the same idempotent close as a safety net (§1-8.9), but because it runs only when the last reference goes away, it cannot be the primary mechanism. The program shows all three, each writing its last line on close.
+@@@CODE
+@mode(host.scripted)
+
+class JsonLines implements Closeable, Finalizable {
+    pub let name: string;
+    var pending: list[string] = [];
+    var closed: bool = false;
+
+    new(name: string) {
+        this.name = name;
+    }
+
+    pub modifier func add(json: string): void {
+        this.pending.push(json);
+    }
+
+    modifier func finish(): void {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        println(i"{$ this.name $}: wrote {$ this.pending.length() $} line(s)");
+    }
+
+    pub modifier func close(): void {
+        this.finish();
+    }
+
+    pub modifier func finalize(): void {
+        this.finish();
+    }
+}
+
+# 1. Manual close: correct only if every path reaches it.
+let manual = JsonLines("manual");
+safe {
+    manual.add("{\"a\":1}");
+    manual.close();
+}
+
+# 2. with: closed on every exit.
+with (w = JsonLines("with-block")) {
+    safe {
+        w.add("{\"b\":2}");
+        w.add("{\"c\":3}");
+    }
+}
+
+# 3. del: finalize() runs at a point you choose.
+let later = JsonLines("del");
+safe {
+    later.add("{\"d\":4}");
+}
+del later;
+@@@END
+@@@ROW 154d2890-e1f1-5c0c-8581-caddf2473806
+@@@LOUP_TOPIC try/finally, with and Scoped for per-request resources
+@@@CHECK run
+@@@INSTRUCTION
+Each request in our API server borrows a database transaction. Compare `try`/`finally`, `with` + `Closeable`, and a custom `Scoped[T]` for managing it safely, and show which one lets the cleanup know whether the request failed.
+@@@EXPLANATION
+`try`/`finally` runs cleanup on every path and needs no extra types, but each handler must repeat the pattern. `with` + `Closeable` moves the cleanup into the resource (`close()`), so handlers cannot forget it, but `close()` does not learn whether the block failed (§1-6.6). A `Scoped[T]` implementation receives the exception in `scope_exit(error)`, so it can commit on success and roll back on failure, and its return value decides whether the exception is suppressed (§1-11.2). For transactions, `Scoped` is the safe choice. The program handles a good and a bad request with each approach.
+@@@CODE
+@mode(host.scripted)
+
+class Txn implements Closeable {
+    pub let id: int;
+    new(id: int) {
+        this.id = id;
+    }
+    pub func close(): void {
+        println(i"  txn {$ this.id $}: released (outcome unknown)");
+    }
+}
+
+class ScopedTxn implements Scoped[int] {
+    let id: int;
+    new(id: int) {
+        this.id = id;
+    }
+    pub func scope_enter(): int {
+        return this.id;
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        match error {
+            Some(_) => println(i"  txn {$ this.id $}: rollback"),
+            None => println(i"  txn {$ this.id $}: commit"),
+        }
+        return false;
+    }
+}
+
+func handle(style: string, id: int, fail: bool): void {
+    if (style == "finally") {
+        try {
+            if (fail) {
+                throw RuntimeError("bad input");
+            }
+        } finally {
+            println(i"  txn {$ id $}: released in finally");
+        }
+    } else if (style == "with") {
+        with (t = Txn(id)) {
+            if (fail) {
+                throw RuntimeError("bad input");
+            }
+        }
+    } else {
+        with (t = ScopedTxn(id)) {
+            if (fail) {
+                throw RuntimeError("bad input");
+            }
+        }
+    }
+}
+
+var id = 1;
+for (style in ["finally", "with", "scoped"]) {
+    println(style);
+    for (fail in [false, true]) {
+        try {
+            handle(style, id, fail);
+        } catch (RuntimeError as e) {
+            println(i"  request failed: {$ e.message $}");
+        }
+        id = id + 1;
+    }
+}
+@@@END
+@@@ROW 18ecd0b5-baa0-5dca-827f-3aed57e881a6
+@@@LOUP_TOPIC ARC release versus explicit resource cleanup
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked me to add a destructor-like method to every class in our order-routing service "to free memory faster". Compare what Loup does automatically for memory with what `finalize()`/`close()` are for, and tell me which classes actually need cleanup code.
+@@@EXPLANATION
+Memory needs no cleanup code in Loup: class instances are reference-counted (ARC semantics in every mode, §1-8.1.1), and in native builds an object is freed the moment its last reference goes away, with no collector pauses; structs and collections are values. Writing a `finalize()` just to "free memory" adds work and does nothing useful. Cleanup code belongs only on classes that own something outside memory: a socket, a file, a lock, a hardware handle. Those should implement `Closeable` and be used with `with`, optionally with a `finalize()` safety net for `del`. The program routes orders through plain classes with no cleanup at all, and through one `Closeable` venue connection that is closed deterministically.
+@@@CODE
+@mode(host.scripted)
+
+## Plain data and logic: memory is reclaimed automatically, no cleanup code.
+class Order {
+    pub let id: int;
+    pub let qty: int;
+    new(id: int, qty: int) {
+        this.id = id;
+        this.qty = qty;
+    }
+}
+
+class Router {
+    pub func venueFor(o: Order): string {
+        return if (o.qty > 500) { "dark-pool" } else { "lit-exchange" };
+    }
+}
+
+## Owns an outside resource: deterministic close via with.
+class VenueConnection implements Closeable {
+    pub let venue: string;
+    new(venue: string) {
+        this.venue = venue;
+        println(i"connect {$ venue $}");
+    }
+    pub func send(o: Order): void {
+        println(i"  -> {$ this.venue $}: order {$ o.id $} x{$ o.qty $}");
+    }
+    pub func close(): void {
+        println(i"disconnect {$ this.venue $}");
+    }
+}
+
+let router = Router();
+let orders = [Order(1, 100), Order(2, 900), Order(3, 50)];
+with (lit = VenueConnection("lit-exchange")) {
+    for (o in orders) {
+        if (router.venueFor(o) == "lit-exchange") {
+            lit.send(o);
+        }
+    }
+}
+println("orders and router need no cleanup code");
+@@@END
+@@@ROW 1ea5f322-5ef8-5bf8-a396-cc24f7dd6c7f
+@@@LOUP_TOPIC a consuming release versus a scoped on/off helper in portable firmware code
+@@@LIB_NAME pwmrelease
+@@@CHECK run
+@@@INSTRUCTION
+On a motor controller's firmware, compare releasing the PWM channel through a consuming `release(takes)` call, versus a scoped helper that switches the channel on, runs a block of work, and always switches it off. Which gives the tightest, most declarative guarantees?
+@@@EXPLANATION
+A consuming release, `release(takes ch)`, gives compile-time protection against aliasing and use-after-release: the channel is a `unique class` with one owner, and after the call the binding is gone (`E_USE_AFTER_TAKE`, §1-8.11, §3-2.4.9). A scoped helper ties the on/off pair to a block of work declaratively: `withChannel` enables the channel, runs the body, and disables it after the body returns, whether the body succeeded or returned an error, and the body is a `noescape` function, so it cannot keep the channel (§3-2.4.1). For a channel that lives for a phase of the program, the consuming release is the tighter guarantee; for "on for exactly this work", the scoped helper is clearer. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness uses both, including a run that stalls.
+@@@LIB
+@mode(portable)
+
+pub enum Fault { Stall }
+
+pub unique class PwmChannel {
+    pub let pin: int;
+    pub var on: bool = false;
+    pub var duty: int = 0;
+
+    new(pin: int) {
+        this.pin = pin;
+    }
+
+    pub modifier func enable(): void {
+        this.on = true;
+    }
+    pub modifier func disable(): void {
+        this.on = false;
+        this.duty = 0;
+    }
+    pub modifier func setDuty(percent: int): void {
+        this.duty = percent;
+    }
+}
+
+## A: explicit, consuming release; the channel cannot be used afterwards.
+pub func release(takes ch: PwmChannel): int {
+    ch.disable();
+    return ch.pin;
+}
+
+## B: scoped use; the channel is switched off however the body ends.
+pub func withChannel(
+    edits ch: PwmChannel,
+    body: noescape fn(edits PwmChannel): Result[int, Fault]
+): Result[int, Fault] {
+    ch.enable();
+    let r = body(edits: ch);
+    ch.disable();
+    return r;
+}
+@@@CODE
+@mode(host.scripted)
+
+from pwmrelease import (Fault, PwmChannel, release, withChannel);
+
+unique let motor = PwmChannel(5);
+motor.enable();
+motor.setDuty(40);
+motor.setDuty(75);
+println(i"PWM{$ motor.pin $} at {$ motor.duty $}%");
+println(i"PWM{$ release(takes: motor) $} off (release)");
+
+unique let fan = PwmChannel(6);
+for (stall in [false, true]) {
+    let r = withChannel(edits: fan, func(edits c: PwmChannel): Result[int, Fault] {
+        c.setDuty(60);
+        if (stall) {
+            return Err(Fault.Stall);
+        }
+        return Ok(c.duty);
+    });
+    let what = match r {
+        Ok(d) => i"ran at {$ d $}%",
+        Err(Fault.Stall) => "stalled",
+    };
+    println(i"fan {$ what $}; on afterwards: {$ fan.on $}");
+}
+@@@END
+@@@ROW 2103ffc9-df6f-59fa-95af-cdb8df5746f9
+@@@LOUP_TOPIC takes-receiver close versus a runtime closed flag
+@@@CHECK run
+@@@INSTRUCTION
+In review, I keep seeing `if (this.closed) { throw ... }` checks at the top of every method of our stream classes. Compare that runtime approach with declaring `close()` as a `takes` method in Loup. Which is cheaper and easier to maintain?
+@@@EXPLANATION
+A runtime flag costs a check in every method and only fails when the bad call actually executes, possibly in production. Declaring `pub takes func close()` makes `close()` consume its receiver: after `s.close()`, any further use of `s` is a compile-time error (`E_USE_AFTER_TAKE`, §3-2.4.9), so use-after-close cannot ship and the methods need no flag checks. The limit is aliasing: the check follows the binding, so a second reference to the same object made earlier is not tracked; for a type that must never be aliased, bind it with `unique let` or declare it a `unique class` (§3-2.4.7). The program shows both classes; the rejected call is in a comment.
+@@@CODE
+@mode(host.scripted)
+
+class FlagStream {
+    pub let name: string;
+    var closed: bool = false;
+    new(name: string) {
+        this.name = name;
+    }
+    pub func send(msg: string): void {
+        if (this.closed) {
+            throw RuntimeError(i"{$ this.name $}: send after close");
+        }
+        println(i"{$ this.name $} <- {$ msg $}");
+    }
+    pub modifier func close(): void {
+        this.closed = true;
+        println(i"{$ this.name $} closed");
+    }
+}
+
+class TakeStream {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+    }
+    pub func send(msg: string): void {
+        println(i"{$ this.name $} <- {$ msg $}");
+    }
+    pub takes func close(): void {
+        println(i"{$ this.name $} closed");
+    }
+}
+
+let a = FlagStream("flag");
+a.send("hello");
+safe {
+    a.close();
+}
+try {
+    a.send("late");
+} catch (RuntimeError as e) {
+    println(i"runtime check caught: {$ e.message $}");
+}
+
+let b = TakeStream("takes");
+b.send("hello");
+b.close();
+# b.send("late");   // E_USE_AFTER_TAKE: rejected at compile time
+@@@END
+@@@ROW 3e2f6cea-86e3-5b58-916c-68abab276556
+@@@LOUP_TOPIC try/finally versus with and Closeable for temp-file cleanup
+@@@CHECK run
+@@@INSTRUCTION
+I'm wrapping temp-file handling in our `pkgbuild` CLI, which creates a scratch manifest in several commands. Compare a `try`/`finally` block with a `with` block over a `Closeable` temp-file class for removing the file, and tell me which one stays maintainable as more commands need it.
+@@@EXPLANATION
+Both run the removal on every way out of the block, including a `return` or an exception (§1-6.9, §1-6.6). `try`/`finally` keeps the cleanup next to the code that needs it, which is fine for a one-off, but every command that needs a temp file repeats the create-and-remove pair, and one forgotten `finally` leaks a file. `with` plus a `Closeable` temp-file class puts creation in the constructor and removal in `close()`, so the logic lives in one class and every use site gets it on all exit paths automatically. For a CLI where several commands need scratch files, `with` is the maintainable choice. The program shows both versions and checks that neither leaves its file behind.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func buildWithFinally(path: string): int {
+    writeText(path, "manifest v1\n");
+    try {
+        return readText(path).length();
+    } finally {
+        remove(path);
+    }
+}
+
+class TempFile implements Closeable {
+    pub let path: string;
+    new(path: string, contents: string) {
+        this.path = path;
+        writeText(path, contents);
+    }
+    pub func close(): void {
+        remove(this.path);
+    }
+}
+
+func buildWithBlock(path: string): int {
+    var size = 0;
+    with (tmp = TempFile(path, "manifest v2 with deps\n")) {
+        size = readText(tmp.path).length();
+    }
+    return size;
+}
+
+println(i"finally: {$ buildWithFinally("pkg-a.tmp") $} bytes, left behind: {$ exists("pkg-a.tmp") $}");
+println(i"with:    {$ buildWithBlock("pkg-b.tmp") $} bytes, left behind: {$ exists("pkg-b.tmp") $}");
+@@@END
+@@@ROW 4d631769-2090-5914-bd47-37bf1f8e8aae
+@@@LOUP_TOPIC per-request allocation versus pooled leases released by Scoped
+@@@CHECK run
+@@@INSTRUCTION
+For a high-traffic web server, compare creating and closing a fresh `Encoder` resource per request with leasing one from a small pool through a `Scoped[T]` that returns it on exit. How does each scale, and how do they compare on cleanup guarantees?
+@@@EXPLANATION
+Creating a resource per request is simplest and, with `with` + `Closeable`, the cleanup is guaranteed, but setup and teardown are paid on every request. A pool amortizes setup: a `Scoped[T]` lease takes an encoder from the pool when it is created at the start of the `with`, hands it to the block from `scope_enter()`, and puts it back in `scope_exit()`, so the guarantee is the same (the encoder returns to the pool on every exit, including exceptions, §1-11.2) while the expensive setup happens only once in this run. The program serves eight requests both ways and counts how many encoders were created.
+@@@CODE
+@mode(host.scripted)
+
+var created = 0;
+
+class Encoder implements Closeable {
+    pub let id: int;
+    new() {
+        created = created + 1;
+        this.id = created;
+    }
+    pub func encode(body: string): string {
+        return i"gz[{$ body.length() $}]#{$ this.id $}";
+    }
+    pub func close(): void {}
+}
+
+class Pool {
+    pub var idle: list[Encoder] = [];
+    pub func lease(): Lease {
+        return Lease(this);
+    }
+    pub modifier func take(): Encoder {
+        if (this.idle.length() == 0) {
+            return Encoder();
+        }
+        return this.idle.pop();
+    }
+    pub modifier func giveBack(e: Encoder): void {
+        this.idle.push(e);
+    }
+}
+
+class Lease implements Scoped[Encoder] {
+    let pool: Pool;
+    let enc: Encoder;
+    new(pool: Pool) {
+        this.pool = pool;
+        safe {
+            this.enc = this.pool.take();
+        }
+    }
+    pub func scope_enter(): Encoder {
+        return this.enc;
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        safe {
+            this.pool.giveBack(this.enc);
+        }
+        return false;
+    }
+}
+
+for (r in 0..8) {
+    with (enc = Encoder()) {
+        enc.encode("response body");
+    }
+}
+println(i"per-request: {$ created $} encoders created");
+
+created = 0;
+let pool = Pool();
+for (r in 0..8) {
+    with (enc = pool.lease()) {
+        enc.encode("response body");
+    }
+}
+println(i"pooled: {$ created $} encoder(s) created, {$ pool.idle.length() $} idle");
+@@@END
+@@@ROW 7ec6bb8d-385c-5f3f-b14d-ce8c031b7ff5
+@@@LOUP_TOPIC with blocks and try/finally inside async functions
+@@@CHECK run
+@@@INSTRUCTION
+Design question for an async crawler: each fetch opens a connection that must be closed. Is it more idiomatic in Loup to use `with` inside the `async func` or to wrap the body in `try`/`finally`? Compare them with a running example.
+@@@EXPLANATION
+Both work inside an `async func`, and both release the connection when the task finishes, returns early or throws; an exception still comes out of the `await`. `with` is the idiomatic design when the connection is a reusable type: implement `Closeable` once and every fetch gets correct cleanup (§1-6.6). `try`/`finally` suits one-off cleanup that does not deserve its own class. Both functions surface the exception at the caller's `await` (§1-6.9 for `finally`). The program fetches two pages each way, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+class Connection implements Closeable {
+    pub let host: string;
+    new(host: string) {
+        this.host = host;
+    }
+    pub func get(path: string): string {
+        if (path.contains("missing")) {
+            throw RuntimeError(i"404 {$ this.host $}{$ path $}");
+        }
+        return i"<html>{$ path $}</html>";
+    }
+    pub func close(): void {
+        println(i"  closed {$ this.host $}");
+    }
+}
+
+async func fetchWith(host: string, path: string): Task[int] {
+    var size = 0;
+    with (c = Connection(host)) {
+        size = c.get(path).length();
+    }
+    return size;
+}
+
+async func fetchFinally(host: string, path: string): Task[int] {
+    let c = Connection(host);
+    try {
+        return c.get(path).length();
+    } finally {
+        c.close();
+    }
+}
+
+for (path in ["/index", "/missing"]) {
+    try {
+        println(i"with: {$ await fetchWith("a.example", path) $} bytes");
+    } catch (RuntimeError as e) {
+        println(i"with: {$ e.message $}");
+    }
+    try {
+        println(i"finally: {$ await fetchFinally("b.example", path) $} bytes");
+    } catch (RuntimeError as e) {
+        println(i"finally: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 97991e46-7637-51da-9c36-a40932acba44
+@@@LOUP_TOPIC cleanup of child tasks in an await group
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+Concise comparison: when one child task in an `await group` fails, how do the other children's resources get released in Loup, compared with running the same steps sequentially? I'm orchestrating three uploads that each hold a staging slot.
+@@@EXPLANATION
+Each child should own its resource and release it itself with `try`/`finally` (or `with`), because the group only propagates the exception (§2-1.2); it does not know about the children's resources. Run sequentially, the same code releases each slot as each step finishes, and a failure stops the later steps before they acquire anything. The per-child `finally` is what keeps the design correct however the children overlap. The program runs the group with a failing second upload.
+@@@CODE
+@mode(host.scripted)
+
+async func upload(name: string, fail: bool): Task[int] {
+    println(i"  {$ name $}: staging slot acquired");
+    try {
+        if (fail) {
+            throw RuntimeError(i"{$ name $} rejected by server");
+        }
+        return 1;
+    } finally {
+        println(i"  {$ name $}: staging slot released");
+    }
+}
+
+async func uploadAll(): Task[int] {
+    var a = 0;
+    var b = 0;
+    var c = 0;
+    await group {
+        a = spawn upload("logo.png", false);
+        b = spawn upload("video.mp4", true);
+        c = spawn upload("readme.txt", false);
+    }
+    return a + b + c;
+}
+
+try {
+    println(await uploadAll());
+} catch (RuntimeError as e) {
+    println(i"group failed: {$ e.message $}");
+}
+@@@END
+@@@ROW 9ac4cec4-c01a-57e0-ac13-73d3000752dd
+@@@LOUP_TOPIC thread-owned cleanup versus main-thread cleanup
+@@@CHECK run
+@@@INSTRUCTION
+With very little memory, I run 3 worker threads that each need a large scratch table. Compare releasing each table inside its own thread with keeping them alive until the main thread cleans up after `join()`, briefly.
+@@@EXPLANATION
+If each thread creates its table inside its body and releases it (`with` or `try`/`finally`) before returning a small result, peak memory is bounded by the tables of threads still running, and nothing outlives its thread; ordinary class instances cannot cross the thread boundary anyway (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). Returning the tables to the main thread for later cleanup would keep all three alive at once and would require them to be Sendable values. The thread-owned design is both smaller and simpler. The program runs the thread-owned version and prints each release before its result is collected.
+@@@CODE
+@mode(host.scripted)
+
+class ScratchTable implements Closeable {
+    pub let owner: int;
+    pub var cells: list[int] = [];
+    new(owner: int, size: int) {
+        this.owner = owner;
+        for (i in 0..size) {
+            this.cells.push(i * owner);
+        }
+    }
+    pub func close(): void {
+        println(i"worker {$ this.owner $}: scratch table released");
+    }
+}
+
+func work(id: int): int {
+    var result = 0;
+    with (t = ScratchTable(id, 5000)) {
+        for (v in t.cells) {
+            result = (result + v) % 10007;
+        }
+    }
+    return result;
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (id in 1..4) {
+    handles.push(Thread.spawnWith(func() => work(id)));
+}
+for (h in handles) {
+    println(i"result {$ h.join() $}");
+}
+@@@END
+@@@ROW a3cc0a18-c864-5150-ad07-faf9ed334e89
+@@@LOUP_TOPIC Closeable versus Scoped[T] for CLI resources
+@@@CHECK run
+@@@INSTRUCTION
+For a `notes` CLI that opens a notebook database, compare implementing `Closeable` with implementing `Scoped[T]` for the database handle. When does the extra flexibility of `Scoped` pay off, and when is it just more code?
+@@@EXPLANATION
+`Closeable` needs one method, `close()`, and `with` binds the object itself (§1-6.6); it is the right default when the block works with the resource directly and cleanup does not care how the block ended. `Scoped[T]` has two methods: `scope_enter()` can return a different value than the resource (here, a read-only list of note titles), and `scope_exit(error)` sees the exception and can suppress it by returning `true` (§1-11.2). It pays off for transactions, leases or views; otherwise it is extra code. The program opens the notebook both ways.
+@@@CODE
+@mode(host.scripted)
+
+class Notebook implements Closeable {
+    pub var titles: list[string] = ["groceries", "ideas", "todo"];
+    pub func close(): void {
+        println("notebook closed");
+    }
+}
+
+class TitlesView implements Scoped[list[string]] {
+    let book: Notebook;
+    new() {
+        this.book = Notebook();
+    }
+    pub func scope_enter(): list[string] {
+        return this.book.titles;
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        this.book.close();
+        match error {
+            Some(_) => {
+                println("view: error suppressed, showing nothing");
+                return true;
+            },
+            None => {
+                return false;
+            },
+        }
+    }
+}
+
+with (nb = Notebook()) {
+    println(i"Closeable: {$ nb.titles.length() $} notes, first '{$ nb.titles[0] $}'");
+}
+with (titles = TitlesView()) {
+    println(i"Scoped: titles {$ titles $}");
+}
+with (titles = TitlesView()) {
+    println(titles[10]);
+}
+println("CLI continues");
+@@@END
+@@@ROW aa0e9af4-1f28-5e9d-bfa6-e534c7bbc56e
+@@@LOUP_TOPIC @must_resolve obligations versus Closeable cleanup
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+In production, a payment `Authorization` must always be either captured or voided; silently dropping one is a bug. Compare enforcing that with a `Closeable` (void it in `close()`) versus marking the class `@must_resolve` in a `host.native` build. Which validates the rule more safely?
+@@@EXPLANATION
+`Closeable` guarantees that something runs at block exit, but it decides the outcome implicitly (here, a void), which can hide a forgotten capture. `@must_resolve` on a `unique class` turns the obligation into a compile-time rule: every binding of the type must be moved into a `takes` parameter before its scope ends, and an abandoned one is `E_UNRESOLVED` (§1-8.12.3). The code must therefore explicitly call `capture` or `voidAuthorization`, and the compiler validates that every path does. For obligations, `@must_resolve` is the safer tool; `Closeable` remains right for plain resources. The program resolves two authorizations explicitly; the rejected variant is in a comment.
+@@@CODE
+@mode(host.native)
+
+@must_resolve
+unique class Authorization {
+    pub let id: string;
+    pub let cents: int;
+    new(id: string, cents: int) {
+        this.id = id;
+        this.cents = cents;
+    }
+}
+
+func capture(takes a: Authorization): void {
+    println(i"captured {$ a.id $} for {$ a.cents $} cents");
+}
+
+func voidAuthorization(takes a: Authorization): void {
+    println(i"voided {$ a.id $}");
+}
+
+func checkout(inStock: bool): void {
+    unique let auth = Authorization(if (inStock) { "A-1" } else { "A-2" }, 4999);
+    if (inStock) {
+        capture(takes: auth);
+    } else {
+        voidAuthorization(takes: auth);
+    }
+}
+
+# func forgetful(): void {
+#     unique let auth = Authorization("A-3", 100);
+# }   // E_UNRESOLVED: 'auth' is a `@must_resolve` value and must be consumed
+
+func main(): void {
+    checkout(true);
+    checkout(false);
+}
+@@@END
+@@@ROW bfb5d2e1-0209-52dd-bb58-d47143b45812
+@@@LOUP_TOPIC strong cycles, weak back-references and when finalize can run
+@@@CHECK run
+@@@INSTRUCTION
+In a document-model library, sections point to their parent document and the document holds its sections. Compare strong back-references with `weak` ones in terms of when cleanup can happen under ARC, and show the weak version in use.
+@@@EXPLANATION
+Under ARC, a parent holding its children while each child holds its parent strongly forms a cycle: no count reaches zero, so in a native build neither object is freed or finalized when the outside references go away (§1-8.1.1). Declaring the back-reference `weak var parent: Document?` breaks the cycle, because a weak reference does not keep its target alive (§1-8.6); it is an `Option`, assigned with `Some(...)`. Code that reads the parent must therefore handle `None`, which the `match` in `path()` does. The program builds the weak version and walks from a section to its document.
+@@@CODE
+@mode(host.scripted)
+
+class Section {
+    pub let title: string;
+    pub weak var parent: Document?;
+    new(title: string) {
+        this.title = title;
+    }
+    pub func path(): string {
+        return match this.parent {
+            Some(d) => i"{$ d.name $} > {$ this.title $}",
+            None => this.title,
+        };
+    }
+}
+
+class Document {
+    pub let name: string;
+    pub var sections: list[Section] = [];
+    new(name: string) {
+        this.name = name;
+    }
+    pub modifier func add(edits s: Section): void {
+        s.parent = Some(this);
+        this.sections.push(s);
+    }
+}
+
+let doc = Document("Design Notes");
+let goals = Section("Goals");
+let memory = Section("Memory model");
+safe {
+    doc.add(edits: goals);
+    doc.add(edits: memory);
+}
+for (s in doc.sections) {
+    println(s.path());
+}
+println("document -> sections is strong; section -> document is weak");
+@@@END
+@@@ROW e845c78c-764e-5cca-a3d5-03139f050ab7
+@@@LOUP_TOPIC explicit release, consuming unmount and a scoped helper for an SD card
+@@@LIB_NAME sdlogger
+@@@CHECK run
+@@@INSTRUCTION
+For an embedded data logger that owns an SD-card handle, compare three ways to express cleanup idiomatically in Loup firmware: a public `release()` method callers invoke, a consuming `unmount(takes)` call, and a scoped helper that releases the card when a block of logging ends. What does each communicate to readers?
+@@@EXPLANATION
+A public `release()` method works but depends on every caller remembering it; making it idempotent, as here, at least makes a second call harmless. A consuming `unmount(takes card)` turns "use after unmount" into a compile error, because the binding is gone after the call (§3-2.4.9). A scoped helper, `withCard(edits card, body)`, ties the release to a block of work, so a logging session cannot forget it. In host code a class can also declare `implements Finalizable` to make a `finalize()` cleanup contract visible in its header (§1-8.9); firmware keeps cleanup explicit, because the release must happen at a known point. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness shows all three.
+@@@LIB
+@mode(portable)
+
+pub unique class SdCard {
+    pub let slot: int;
+    pub var mounted: bool = true;
+    pub var pending: int = 0;
+
+    new(slot: int) {
+        this.slot = slot;
+    }
+
+    pub modifier func log(): void {
+        this.pending = this.pending + 1;
+    }
+
+    ## 1: a release method callers must remember; idempotent, so a second call does nothing.
+    pub modifier func release(): int {
+        if (not this.mounted) {
+            return 0;
+        }
+        let flushed = this.pending;
+        this.pending = 0;
+        this.mounted = false;
+        return flushed;
+    }
+}
+
+## 2: a consuming unmount: after it, the card cannot be used at all.
+pub func unmount(takes card: SdCard): int {
+    return card.release();
+}
+
+## 3: a scoped helper: the card is released when the body returns.
+pub func withCard(edits card: SdCard, body: noescape fn(edits SdCard): void): int {
+    body(edits: card);
+    return card.release();
+}
+@@@CODE
+@mode(host.scripted)
+
+from sdlogger import (SdCard, unmount, withCard);
+
+unique let c = SdCard(2);
+c.log();
+c.log();
+c.log();
+println(i"sd{$ c.slot $}: release flushed {$ c.release() $} records");
+println(i"sd{$ c.slot $}: second release flushed {$ c.release() $} records");
+
+unique let b = SdCard(1);
+b.log();
+println(i"sd1: unmount flushed {$ unmount(takes: b) $} records");
+# b.log();   // E_USE_AFTER_TAKE: the card was unmounted
+
+unique let a = SdCard(0);
+let flushed = withCard(edits: a, func(edits card: SdCard): void {
+    card.log();
+    card.log();
+});
+println(i"sd0: scoped use flushed {$ flushed $} records, mounted {$ a.mounted $}");
+@@@END
+@@@ROW f3d93b5c-9a25-540c-afa1-df60c8ec0ddb
+@@@LOUP_TOPIC cleanup inside spawnBlocking bodies versus around them
+@@@CHECK run
+@@@INSTRUCTION
+In an async image service, CPU-heavy resizing runs through `spawnBlocking`, and each resize needs a temporary working buffer object. Compare creating and releasing that object inside the blocking closure versus around the `await`, and validate which one Loup's thread-safety rules even allow.
+@@@EXPLANATION
+Everything captured by a `spawnBlocking` closure must be Sendable, and an ordinary class instance is not, so creating the buffer outside and capturing it is rejected with `E_BLOCKING_CAPTURE` (§2-1.9.3). The valid and thread-safe design creates the working buffer inside the closure's work function and releases it there with `with`, so it never crosses a thread boundary; only plain data goes in and a number comes out. The program validates cleanup with a counter of live buffers that must be zero afterwards; the rejected variant is in a comment.
+@@@CODE
+@mode(host.scripted)
+
+var liveBuffers = 0;
+
+class WorkBuffer implements Closeable {
+    pub var pixels: list[int] = [];
+    new(size: int) {
+        liveBuffers = liveBuffers + 1;
+        for (i in 0..size) {
+            this.pixels.push(i % 256);
+        }
+    }
+    pub func close(): void {
+        liveBuffers = liveBuffers - 1;
+    }
+}
+
+func resize(width: int, target: int): int {
+    var checksum = 0;
+    with (buf = WorkBuffer(width)) {
+        var i = 0;
+        while (i < buf.pixels.length()) {
+            checksum = (checksum + buf.pixels[i]) % 65521;
+            i = i + width / target;
+        }
+    }
+    return checksum;
+}
+
+# let shared = WorkBuffer(4000);
+# await spawnBlocking(func() => shared.pixels.length());   // E_BLOCKING_CAPTURE: WorkBuffer is not Sendable
+
+for (w in [4000, 1920]) {
+    let sum = await spawnBlocking(func() => resize(w, 320));
+    println(i"resized {$ w $}px: checksum {$ sum $}");
+}
+println(i"live work buffers after all resizes: {$ liveBuffers $}");
+@@@END
+@@@ROW 00ef373f-9143-5a8d-81f2-e7826c60b103
+@@@LOUP_TOPIC ARC release and finalize timing in native code
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Explain Loup's equivalent of destructors at the low level: what happens to reference counts when bindings go away in a `host.native` program, when exactly `finalize()` runs, and how `del` differs when another reference to the object still exists.
+@@@EXPLANATION
+In native builds every class instance carries a reference count: storing a reference adds one, a binding going out of scope or being overwritten removes one, and when the count reaches zero `finalize()` runs (if declared), the object's fields are released in turn and the memory is freed, deterministically and without a collector (§1-8.1.1, §1-8.9). `del name;` is different: on a class that implements `Finalizable` it calls `finalize()` immediately and ends that binding, even if other references to the object exist (§1-6.11), which is why `finalize()` should be safe to run more than once. The program deletes a binding while a registry still holds the object, so `finalize()` runs and the registry can still read the object's fields; it then ends a scratch buffer's life with `del` as well.
+@@@CODE
+@mode(host.native)
+
+class Buffer implements Finalizable {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+    }
+    pub func finalize(): void {
+        println(i"finalize {$ this.name $}");
+    }
+}
+
+class Registry {
+    pub var items: list[Buffer] = [];
+    pub modifier func keep(shares b: Buffer): void {
+        this.items.push(b);
+    }
+}
+
+func main(): void {
+    let registry = Registry();
+    let frame = Buffer("frame-0");
+    safe {
+        registry.keep(shares: frame);
+    }
+    del frame;
+    println(i"registry still references {$ registry.items[0].name $}");
+    let scratch = Buffer("scratch");
+    println(i"using {$ scratch.name $}");
+    del scratch;
+}
+@@@END
+@@@ROW 0a065d9c-dab4-533c-8e20-d2e80c4b2d19
+@@@LOUP_TOPIC Closeable and with as the deterministic cleanup contract
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a high-level HTTP client library. Teach me Loup's model for "destructors": what should a `Client` expose so users get deterministic cleanup of its connections, and how does that differ from relying on the object being freed?
+@@@EXPLANATION
+Loup frees memory automatically (ARC semantics), but freeing is not the moment to close connections: you rarely want network teardown tied to whichever reference happens to be last. The library should therefore make the client `implements Closeable` (one `close()` method) and document `with (client = Client(...)) { ... }`, which calls `close()` on every exit path (§1-6.6, §1-11.2). Optionally add a `finalize()` that calls the same idempotent close as a safety net for users who `del` the client. The program uses the client in a `with` block, including a failed request.
+@@@CODE
+@mode(host.scripted)
+
+class Client implements Closeable {
+    pub let base: string;
+    var open: list[string] = [];
+
+    new(base: string) {
+        this.base = base;
+    }
+
+    pub modifier func get(path: string): int {
+        let conn = i"{$ this.base $}#{$ this.open.length() $}";
+        if (not this.open.contains(conn)) {
+            this.open.push(conn);
+        }
+        if (path == "/fail") {
+            throw RuntimeError(i"GET {$ path $}: 503");
+        }
+        return 200;
+    }
+
+    pub func close(): void {
+        println(i"closing {$ this.open.length() $} connection(s) to {$ this.base $}");
+    }
+}
+
+try {
+    with (client = Client("https://api.example.com")) {
+        safe {
+            println(i"/users -> {$ client.get("/users") $}");
+            println(i"/fail -> {$ client.get("/fail") $}");
+        }
+    }
+} catch (RuntimeError as e) {
+    println(i"request error: {$ e.message $}");
+}
+@@@END
+@@@ROW 141177d0-d58c-5afa-9b2e-77a10065103e
+@@@LOUP_TOPIC del as explicit end-of-life for evicted cache entries
+@@@CHECK run
+@@@INSTRUCTION
+Explain `del` and `finalize()` imperatively, using a tiny thumbnail cache on a memory-starved device: when the cache exceeds 2 entries, the oldest entry is evicted and its decoded bitmap must be released right then, not "eventually".
+@@@EXPLANATION
+`del name;` calls the object's `finalize()` immediately and makes the binding unusable afterwards (`E_USE_AFTER_DEL`, §1-6.11); the class declares `implements Finalizable` for that. The cache removes the oldest entry from its list with `remove(0)`, binds it to a local, and deletes that local, so the release happens at a known point in the code. The explicit `del` runs `finalize()` at the eviction point, so eviction is deterministic even if another part of the program still holds the entry. The program inserts four thumbnails and shows two evictions.
+@@@CODE
+@mode(host.scripted)
+
+class Bitmap implements Finalizable {
+    pub let key: string;
+    pub let bytes: int;
+    new(key: string, bytes: int) {
+        this.key = key;
+        this.bytes = bytes;
+    }
+    pub func finalize(): void {
+        println(i"  released {$ this.key $} ({$ this.bytes $} bytes)");
+    }
+}
+
+class ThumbCache {
+    let capacity: int;
+    var entries: list[Bitmap] = [];
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+    pub modifier func put(b: Bitmap): void {
+        this.entries.push(b);
+        while (this.entries.length() > this.capacity) {
+            let evicted = this.entries.remove(0);
+            println(i"evicting {$ evicted.key $}");
+            del evicted;
+        }
+    }
+    pub func keys(): list[string] {
+        var out: list[string] = [];
+        for (e in this.entries) {
+            out.push(e.key);
+        }
+        return out;
+    }
+}
+
+let cache = ThumbCache(2);
+safe {
+    for (name in ["cat.jpg", "dog.jpg", "owl.jpg", "fox.jpg"]) {
+        cache.put(Bitmap(name, 4096));
+    }
+}
+println(i"cached: {$ cache.keys() $}");
+@@@END
+@@@ROW 1bd9f292-d109-5332-84a7-65309f46256b
+@@@LOUP_TOPIC rules for finalize bodies and validating them
+@@@CHECK run
+@@@INSTRUCTION
+I'm adding `implements Finalizable` to a few classes in a shared library that other teams use from threads. Explain the rules a `finalize()` body must follow in Loup and show how to validate that it is safe to run more than once.
+@@@EXPLANATION
+The specification restricts `finalize()`: it must not throw (an exception during release is caught and logged rather than propagated), must not `await`, may run on any task context, and must not touch fields whose types are themselves `Finalizable` except through `weak` references, because finalization order is unspecified (§1-8.9). `del` runs it even when other references exist, so it should be idempotent. In a library shared across threads, keep `finalize()` limited to releasing the object's own resource. The program validates idempotence by calling the release path twice (explicit `close()` and then `del`) and checking the release counter.
+@@@CODE
+@mode(host.scripted)
+
+var releases = 0;
+
+class Session implements Finalizable {
+    pub let id: string;
+    var released: bool = false;
+    new(id: string) {
+        this.id = id;
+    }
+    modifier func releaseOnce(): void {
+        if (this.released) {
+            return;
+        }
+        this.released = true;
+        releases = releases + 1;
+        println(i"session {$ this.id $} released");
+    }
+    pub modifier func close(): void {
+        this.releaseOnce();
+    }
+    pub modifier func finalize(): void {
+        this.releaseOnce();
+    }
+}
+
+let s = Session("s-91");
+safe {
+    s.close();
+}
+del s;
+println(i"release count: {$ releases $}");
+if (releases != 1) {
+    throw RuntimeError("finalize is not idempotent");
+}
+println("validated: release ran exactly once");
+@@@END
+@@@ROW 1e1d4d95-6bbb-59c1-9d9e-3fd83eb7bbbe
+@@@LOUP_TOPIC a Scoped journal writer used from async code
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to make journal writes robust in an async order processor: entries are serialized into a pending list during processing and must be committed as one block only if processing succeeds, otherwise discarded. Show a `Scoped[T]` doing it.
+@@@EXPLANATION
+A `Scoped[T]` resource sees how the block ended: `scope_exit(error)` gets `None` on success and `Some(exception)` on failure (§1-11.2). The journal returns its pending list holder from `scope_enter()`, collects serialized entries during the block, and in `scope_exit` either appends them to the committed journal or discards them, then returns `false` so failures still propagate to the `await`. This gives all-or-nothing serialization without relying on finalizers. The program processes one order successfully and one that fails mid-way.
+@@@CODE
+@mode(host.scripted)
+
+class Journal {
+    pub var committed: list[string] = [];
+    pub modifier func commit(entries: list[string]): void {
+        for (e in entries) {
+            this.committed.push(e);
+        }
+    }
+}
+
+class Batch {
+    pub var pending: list[string] = [];
+    pub modifier func add(e: string): void {
+        this.pending.push(e);
+    }
+}
+
+class JournalScope implements Scoped[Batch] {
+    let journal: Journal;
+    let batch: Batch;
+    new(journal: Journal) {
+        this.journal = journal;
+        this.batch = Batch();
+    }
+    pub func scope_enter(): Batch {
+        return this.batch;
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        match error {
+            Some(_) => println(i"  discarded {$ this.batch.pending.length() $} entries"),
+            None => {
+                safe {
+                    this.journal.commit(this.batch.pending);
+                }
+            },
+        }
+        return false;
+    }
+}
+
+let journal = Journal();
+
+async func process(order: string, items: list[int]): Task[void] {
+    with (b = JournalScope(journal)) {
+        for (qty in items) {
+            if (qty <= 0) {
+                throw ValueError(i"{$ order $}: bad quantity {$ qty $}");
+            }
+            safe {
+                b.add(i"{$ order $} qty={$ qty $}");
+            }
+        }
+    }
+}
+
+await process("ord-1", [2, 1]);
+try {
+    await process("ord-2", [3, 0, 5]);
+} catch (ValueError as e) {
+    println(i"failed: {$ e.message $}");
+}
+println(i"journal: {$ journal.committed $}");
+@@@END
+@@@ROW 23a716de-10a5-595b-90d6-f5cfc6811d37
+@@@LOUP_TOPIC debugging connections that are never released
+@@@CHECK run
+@@@INSTRUCTION
+Our web server's open-socket count keeps climbing. Each `Socket` class has a `finalize()` that closes it, and we assumed that runs when the request is done. The handler also appends each socket to a module-level `recent` list that the debug page reads. Explain why the sockets never close and how to debug and fix it so it scales.
+@@@EXPLANATION
+Under ARC, `finalize()` runs when the last reference to an object goes away (§1-8.9), and the debug list is a reference: every socket appended to `recent` stays alive, so its finalizer never runs and the count grows by one per request. Finalizers make the release point depend on who else holds the object, which is exactly what went wrong here. To debug, count open sockets in the constructor and the close path and print the count after a batch of requests; to fix, make `Socket` a `Closeable` used in `with`, which closes it at the end of the handler on every exit path no matter who still refers to it (§1-6.6), and keep only plain values such as a request id in the debug list. The program runs 100 requests with the finalizer-reliant design and the `with` design and compares the counters.
+@@@CODE
+@mode(host.scripted)
+
+var openSockets = 0;
+var recent: list[Socket] = [];
+
+class Socket implements Closeable, Finalizable {
+    var closed: bool = false;
+    new() {
+        openSockets = openSockets + 1;
+    }
+    pub modifier func close(): void {
+        this.shut();
+    }
+    modifier func shut(): void {
+        if (not this.closed) {
+            this.closed = true;
+            openSockets = openSockets - 1;
+        }
+    }
+    pub modifier func finalize(): void {
+        this.shut();
+    }
+}
+
+func handleRelyingOnFinalize(): int {
+    let s = Socket();
+    recent.push(s);
+    return 200;
+}
+
+var recentIds: list[int] = [];
+
+func handleWithBlock(id: int): int {
+    var status = 0;
+    recentIds.push(id);
+    with (s = Socket()) {
+        status = 200;
+    }
+    return status;
+}
+
+for (i in 0..100) {
+    handleRelyingOnFinalize();
+}
+println(i"relying on finalize: {$ openSockets $} sockets still open");
+openSockets = 0;
+for (i in 0..100) {
+    handleWithBlock(i);
+}
+println(i"with blocks: {$ openSockets $} sockets still open");
+@@@END
+@@@ROW 30f60ff6-dc79-52dd-a99d-ee5b3924d0e6
+@@@LOUP_TOPIC try/finally around each connection in an async loop
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to manage connections in a long-running async poller that checks five health endpoints every cycle, so that a failing endpoint never leaves its connection open and the cycle continues with the next endpoint.
+@@@EXPLANATION
+Open each connection inside the loop body and release it in a `finally` that belongs to that iteration; then catch the failure per endpoint so the loop continues. The `finally` runs before the `catch` handler sees the exception, so the connection is closed even for the failing endpoint, and nothing accumulates across cycles (§1-6.9). This is cheap: one close call per check, no reliance on finalizers. The program polls five endpoints for two cycles and reports the open-connection count at the end.
+@@@CODE
+@mode(host.scripted)
+
+var open = 0;
+
+class Conn {
+    pub let url: string;
+    new(url: string) {
+        this.url = url;
+        open = open + 1;
+    }
+    pub func check(): int {
+        if (this.url.contains("billing")) {
+            throw RuntimeError(i"{$ this.url $}: timeout");
+        }
+        return 200;
+    }
+    pub func close(): void {
+        open = open - 1;
+    }
+}
+
+async func pollOnce(url: string): Task[int] {
+    let c = Conn(url);
+    try {
+        return c.check();
+    } finally {
+        c.close();
+    }
+}
+
+let endpoints = ["/auth", "/billing", "/search", "/media", "/users"];
+for (cycle in 1..3) {
+    var healthy = 0;
+    for (u in endpoints) {
+        try {
+            await pollOnce(u);
+            healthy = healthy + 1;
+        } catch (RuntimeError as e) {
+            println(i"cycle {$ cycle $}: {$ e.message $}");
+        }
+    }
+    println(i"cycle {$ cycle $}: {$ healthy $}/{$ endpoints.length() $} healthy, open connections {$ open $}");
+}
+@@@END
+@@@ROW 32243582-4e78-5829-9fc6-b49ab2fce146
+@@@LOUP_TOPIC an output file writer closed by with in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, at a high level, how a CLI that serializes a report to disk should handle "closing the file" in Loup, so the file is written even when the report fails halfway. Use a CSV report writer as the example.
+@@@EXPLANATION
+The writer collects rows and writes them out in `close()`; making it `implements Closeable` lets the CLI use `with (out = CsvWriter(path)) { ... }`, and the block calls `close()` when it ends, including when a row fails validation and throws (§1-6.6). That is the deterministic "destructor": it runs at the end of the block, not whenever the last reference to the writer happens to go. Rows written before the failure still reach the file, which is usually what a report wants; a stricter design would use `Scoped[T]` to discard on error. The program writes a report, then reads it back.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+class CsvWriter implements Closeable {
+    let path: string;
+    var rows: list[string] = [];
+    new(path: string, header: string) {
+        this.path = path;
+        this.rows.push(header);
+    }
+    pub modifier func row(fields: list[string]): void {
+        this.rows.push(fields.join(","));
+    }
+    pub func close(): void {
+        writeText(this.path, this.rows.join("\n") + "\n");
+        println(i"wrote {$ this.rows.length() - 1 $} row(s) to {$ this.path $}");
+    }
+}
+
+try {
+    with (out = CsvWriter("report.csv", "region,sales")) {
+        safe {
+            out.row(["north", "1200"]);
+            out.row(["south", "980"]);
+        }
+        throw RuntimeError("east region missing from source data");
+    }
+} catch (RuntimeError as e) {
+    println(i"report incomplete: {$ e.message $}");
+}
+print(readText("report.csv"));
+remove("report.csv");
+@@@END
+@@@ROW 3d4275d8-7feb-5aca-89e6-e40db643e356
+@@@LOUP_TOPIC memory reclaimed automatically, files closed explicitly
+@@@CHECK run
+@@@INSTRUCTION
+Explain the split between memory and resources in Loup for a production log archiver that serializes thousands of entries into compressed chunk files: which parts need no cleanup code at all, and which must be closed explicitly?
+@@@EXPLANATION
+All the in-memory data, the entry structs, the lists of serialized lines and the intermediate chunk strings, needs no cleanup code: structs and collections are values, class instances are reference-counted, and storage is reclaimed when nothing refers to it (§1-8.1.1, §1-10.3). Only the chunk files are outside memory, so only they get a `Closeable` wrapper used with `with`, which writes and closes each chunk deterministically (§1-6.6). Keeping chunks small also bounds peak memory, since each chunk's lines become unreachable after its block. The program archives 2,500 entries into chunk files and removes them afterwards.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+class ChunkFile implements Closeable {
+    pub let path: string;
+    var lines: list[string] = [];
+    new(path: string) {
+        this.path = path;
+    }
+    pub modifier func add(line: string): void {
+        this.lines.push(line);
+    }
+    pub func close(): void {
+        writeText(this.path, this.lines.join("\n"));
+    }
+}
+
+let total = 2500;
+let perChunk = 1000;
+var chunks: list[string] = [];
+var start = 0;
+while (start < total) {
+    let path = i"archive-{$ chunks.length() $}.log";
+    with (f = ChunkFile(path)) {
+        var i = start;
+        while (i < total and i < start + perChunk) {
+            safe {
+                f.add(i"{$ i $} level=info msg=heartbeat");
+            }
+            i = i + 1;
+        }
+    }
+    chunks.push(path);
+    start = start + perChunk;
+}
+for (c in chunks) {
+    println(i"{$ c $}: {$ readText(c).split("\n").length() $} entries");
+    remove(c);
+}
+@@@END
+@@@ROW 487c90d6-be02-52ef-9002-b53fa05f9bd0
+@@@LOUP_TOPIC unique ownership handed through stages to a consuming last stage
+@@@LIB_NAME dmapipe
+@@@CHECK run
+@@@INSTRUCTION
+At a low level, explain how a DMA channel object should be orchestrated through a capture pipeline in Loup firmware so that exactly one stage owns it at any time and it is released exactly once at the end.
+@@@EXPLANATION
+Declare the channel a `unique class`: it can never be aliased, so "exactly one owner" is a compile-time fact (§1-8.11). Stages that only configure it borrow it with `edits` and hand it back; the stage that keeps it receives it with `takes`, which moves ownership and makes the previous binding unusable (`E_USE_AFTER_TAKE`, §3-2.4.9). Because the last stage takes the channel and ends its life before returning, the channel is released exactly once, at the end of the pipeline. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness runs the configure, capture and release stages.
+@@@LIB
+@mode(portable)
+
+pub unique class DmaChannel {
+    pub let number: int;
+    pub var transfers: int = 0;
+    pub var circular: bool = false;
+
+    new(number: int) {
+        this.number = number;
+    }
+
+    pub modifier func configure(): void {
+        this.circular = true;
+    }
+
+    pub modifier func transfer(bytes: int): void {
+        this.transfers = this.transfers + 1;
+    }
+}
+
+## Configuration borrows the channel exclusively and gives it back.
+pub func configure(edits ch: DmaChannel): void {
+    ch.configure();
+}
+
+## The capture stage takes the channel and releases it at the end: exactly once.
+pub func captureAndRelease(takes ch: DmaChannel, frames: int): int {
+    for (i in 0..frames) {
+        ch.transfer(512);
+    }
+    return ch.transfers;
+}
+@@@CODE
+@mode(host.scripted)
+
+from dmapipe import (DmaChannel, configure, captureAndRelease);
+
+unique let ch = DmaChannel(3);
+println(i"DMA{$ ch.number $} claimed");
+configure(edits: ch);
+println(i"configure DMA{$ ch.number $}: circular {$ ch.circular $}");
+let n = captureAndRelease(takes: ch, 2);
+# ch.transfer(1);   // E_USE_AFTER_TAKE: the capture stage owns and released it
+println(i"DMA3 released after {$ n $} transfers");
+@@@END
+@@@ROW 49504989-dda8-52b9-b296-d48b39adc316
+@@@LOUP_TOPIC compile-time validated obligations with @must_resolve
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Explain how Loup can validate at compile time, with zero runtime cost, that every lease acquired in a production scheduler is either renewed or returned, rather than silently dropped. Use a `host.native` example.
+@@@EXPLANATION
+`@must_resolve` on a class makes every local binding of it an obligation that must be moved into a `takes` parameter before the binding's block ends; if not, compilation fails with `E_UNRESOLVED` (§1-8.12.3). Applied to a `unique class`, the lease can neither be duplicated nor abandoned, so "renew or return" is checked statically on every path, and nothing is checked at run time. This is stronger than a destructor, which would run some default action silently. The program acquires two leases and resolves each one explicitly; the abandoning version is shown in a comment.
+@@@CODE
+@mode(host.native)
+
+@must_resolve
+unique class Lease {
+    pub let job: string;
+    pub let seconds: int;
+    new(job: string, seconds: int) {
+        this.job = job;
+        this.seconds = seconds;
+    }
+}
+
+func renew(takes l: Lease): Lease {
+    println(i"renewed {$ l.job $} for {$ l.seconds * 2 $}s");
+    return Lease(l.job, l.seconds * 2);
+}
+
+func giveBack(takes l: Lease): void {
+    println(i"returned lease for {$ l.job $}");
+}
+
+func main(): void {
+    unique let nightly = Lease("nightly-etl", 60);
+    unique let longer = renew(takes: nightly);
+    giveBack(takes: longer);
+
+    unique let adhoc = Lease("adhoc-report", 30);
+    giveBack(takes: adhoc);
+    # unique let dropped = Lease("forgotten", 10);   // E_UNRESOLVED at the end of main
+}
+@@@END
+@@@ROW 5b43bc5b-e410-5fa4-bc5a-49b563fb36b6
+@@@LOUP_TOPIC refactoring finalizer-reliant cleanup to with
+@@@CHECK run
+@@@INSTRUCTION
+During review of a memory-sensitive importer I found this pattern: a `Spool` class releases its 1 MB staging buffer in `finalize()`, and each import also appends its `Spool` to a `history` list so the summary report can print sizes later. Explain why memory keeps growing and refactor it.
+@@@EXPLANATION
+`finalize()` runs when the last reference to an object goes away (§1-8.9), and the `history` list holds a reference to every spool, so none of them is ever finalized and each import leaves its staging buffer behind. The refactor makes the release explicit and independent of who holds the object: `Spool implements Closeable`, `close()` clears the buffer, and each import uses `with` so the buffer is dropped at the end of its block on every path (§1-6.6); the history keeps only the plain numbers the report needs. The finalizer can stay as an idempotent safety net. The program measures the staged bytes still held after three imports, before and after the refactor.
+@@@CODE
+@mode(host.scripted)
+
+var heldBytes = 0;
+
+class Spool implements Closeable, Finalizable {
+    pub var staged: int = 0;
+    pub modifier func stage(bytes: int): void {
+        this.staged = this.staged + bytes;
+        heldBytes = heldBytes + bytes;
+    }
+    pub modifier func close(): void {
+        this.drop();
+    }
+    modifier func drop(): void {
+        heldBytes = heldBytes - this.staged;
+        this.staged = 0;
+    }
+    pub modifier func finalize(): void {
+        this.drop();
+    }
+}
+
+var history: list[Spool] = [];
+var sizes: list[int] = [];
+
+func importOld(): void {
+    let s = Spool();
+    safe {
+        s.stage(1000000);
+    }
+    history.push(s);
+}
+
+func importNew(): void {
+    with (s = Spool()) {
+        safe {
+            s.stage(1000000);
+        }
+        sizes.push(s.staged);
+    }
+}
+
+for (n in 0..3) {
+    importOld();
+}
+println(i"finalizer-reliant: {$ heldBytes $} bytes still staged");
+heldBytes = 0;
+for (n in 0..3) {
+    importNew();
+}
+println(i"with-based: {$ heldBytes $} bytes still staged");
+@@@END
+@@@ROW 73dc1219-45dc-5467-af50-0b30f5949ee3
+@@@LOUP_TOPIC takes-receiver close as zero-cost use-after-close prevention
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a websocket session type in our server can make "send after close" impossible without a single runtime check, and design the type so callers still get a summary back when they close it.
+@@@EXPLANATION
+Writing the verb `takes` before `func` makes a method consume its receiver: after `session.close()`, the compiler rejects any further use of `session` with `E_USE_AFTER_TAKE` (§3-2.4.9). The rule is enforced entirely at compile time, so it costs nothing at run time, and `close()` can still return a value, here the number of frames sent. Sending uses a `modifier` method called in `safe { }`, because it updates the session's counter. The protection follows the binding; to rule out aliases too, use `unique let` for the session. The program sends frames, closes, and prints the summary; the rejected call is in a comment.
+@@@CODE
+@mode(host.scripted)
+
+class WsSession {
+    pub let peer: string;
+    var frames: int = 0;
+    new(peer: string) {
+        this.peer = peer;
+    }
+    pub modifier func send(text: string): void {
+        this.frames = this.frames + 1;
+        println(i"-> {$ this.peer $}: {$ text $}");
+    }
+    pub takes func close(): int {
+        println(i"close frame to {$ this.peer $}");
+        return this.frames;
+    }
+}
+
+unique let session = WsSession("10.1.2.3:51122");
+safe {
+    session.send("{\"type\":\"hello\"}");
+    session.send("{\"type\":\"tick\",\"n\":1}");
+}
+let sent = session.close();
+# safe { session.send("late"); }   // E_USE_AFTER_TAKE: the session was consumed by close()
+println(i"session closed after {$ sent $} frames");
+@@@END
+@@@ROW 78785264-f10a-5c34-a4e8-4f53a3683df3
+@@@LOUP_TOPIC releasing shared state in a synchronized class used by threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+In review: several threads in our `host.native` ingestion service check out file handles from a shared registry and must return them. Explain how Loup orchestrates release safely when the registry is shared across threads, and show the pattern.
+@@@EXPLANATION
+An ordinary class cannot be captured by a thread closure (`E_NON_SENDABLE_CAPTURE`), so the shared registry is a `synchronized class implements Sendable`: every `modifier` method takes the instance's lock, so checkout and return cannot interleave (§3-2.4.13, §2-1.8.1). Each thread returns its handle in a `try`/`finally`, so the release happens on every path in the same thread that checked it out. After joining, the registry should report zero handles out. The program runs three threads, one of which fails mid-work.
+@@@CODE
+@mode(host.native)
+
+synchronized class HandleRegistry implements Sendable {
+    var out: int = 0;
+    var issued: int = 0;
+
+    pub modifier func checkout(): int {
+        this.out = this.out + 1;
+        this.issued = this.issued + 1;
+        return this.issued;
+    }
+
+    pub modifier func giveBack(): void {
+        this.out = this.out - 1;
+    }
+
+    pub modifier func outstanding(): int {
+        return this.out;
+    }
+}
+
+func ingest(reg: HandleRegistry, fail: bool): void {
+    let h = reg.checkout();
+    try {
+        if (fail) {
+            throw RuntimeError(i"handle {$ h $}: parse error");
+        }
+    } finally {
+        reg.giveBack();
+    }
+}
+
+func main(): void {
+    let reg = HandleRegistry();
+    var threads: list[Thread] = [];
+    for (i in 0..3) {
+        threads.push(Thread.spawn(func(): void {
+            try {
+                ingest(reg, i == 1);
+            } catch (RuntimeError as e) {
+                println(e.message);
+            }
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    println(i"handles outstanding after join: {$ reg.outstanding() $}");
+}
+@@@END

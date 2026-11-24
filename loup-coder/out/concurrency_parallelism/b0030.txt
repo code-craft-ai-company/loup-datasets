@@ -1,0 +1,1437 @@
+@@@ROW 4d1b89e8-957c-55d6-80ea-0aba4768506c
+@@@LOUP_TOPIC a single writer thread serialising records produced by sensor threads
+@@@CHECK run
+@@@LIB_NAME buoylog
+@@@INSTRUCTION
+On a marine buoy's logger, three sensor threads produce readings and one thread writes them to the SD card in a compact text format. What are the high-level best practices for splitting that work between threads so the log is consistent and the card is written by exactly one thread?
+@@@EXPLANATION
+Give each job one owner. Sensor threads only measure and return their readings as `Sendable` values through `Thread.spawnWith`/`join()` (§2-1.8.3); they never touch the log. One writer thread receives the collected readings and serialises them, so the card (a single shared resource) is only ever written by one thread and needs no lock. Joining all sensor threads before starting the writer gives a clear phase boundary, and sorting by timestamp in the writer makes the file independent of which sensor finished first. The `Reading` struct, the `Sensor` enum and the timestamping rule are the sensor firmware's, so they come from a `@mode(portable)` library, `buoylog`, and the logger only turns values into text (§1-2.4.7). The program measures with three threads and writes the log with one.
+@@@LIB
+@mode(portable)
+
+pub enum Sensor { Wave, Wind, Sst }
+
+pub struct Reading {
+    pub let t: int;
+    pub let sensor: Sensor;
+    pub let value: int;
+}
+
+pub func offsetMs(s: Sensor): int {
+    return match s {
+        Sensor.Wave => 4,
+        Sensor.Wind => 4,
+        Sensor.Sst => 3,
+    };
+}
+
+pub func reading(s: Sensor, index: int, base: int): Reading {
+    return Reading(t = index * 10 + offsetMs(s), sensor = s, value = base + index);
+}
+@@@CODE
+@mode(host.scripted)
+
+from buoylog import (Sensor, Reading, reading);
+
+func label(s: Sensor): string {
+    return match s {
+        Sensor.Wave => "wave",
+        Sensor.Wind => "wind",
+        Sensor.Sst => "sst",
+    };
+}
+
+func sample(sensor: Sensor, base: int): list[Reading] {
+    var out: list[Reading] = [];
+    for (i in 0..2) {
+        out.push(reading(sensor, i, base));
+    }
+    return out;
+}
+
+func writeLog(rs: list[Reading]): list[string] {
+    var sorted = rs;
+    sorted.sort(func(a: Reading, b: Reading) => a.t - b.t);
+    return sorted.map(func(r: Reading) => i"{$ r.t $};{$ label(r.sensor) $};{$ r.value $}");
+}
+
+struct Source {
+    sensor: Sensor;
+    base: int;
+}
+
+let sources = [
+    Source(sensor = Sensor.Wave, base = 120),
+    Source(sensor = Sensor.Wind, base = 14),
+    Source(sensor = Sensor.Sst, base = 183),
+];
+var hs: list[ThreadHandle[list[Reading]]] = [];
+for (src in sources) {
+    hs.push(Thread.spawnWith(func(): list[Reading] { return sample(src.sensor, src.base); }));
+}
+var all: list[Reading] = [];
+for (h in hs) {
+    for (r in h.join()) {
+        all.push(r);
+    }
+}
+let writer = Thread.spawnWith(func(): list[string] { return writeLog(all); });
+for (line in writer.join()) {
+    println(line);
+}
+@@@END
+
+@@@ROW 6ad8d1e2-e58e-514d-8e97-d430fbcbed4c
+@@@LOUP_TOPIC parallel serialisation with order preserved by join order
+@@@CHECK run
+@@@INSTRUCTION
+Our synchronous web server's search endpoint serialises up to 50 result documents to JSON per request, and that is now the slowest part. What are the performant best practices for serialising them on threads while keeping the response order identical to the ranking order?
+@@@EXPLANATION
+Serialise in parallel but assemble in order: start one `Thread.spawnWith` per chunk of documents, keep the handles in a list in ranking order, and join them in that same order, so the response is concatenated exactly as ranked regardless of which thread finished first (§2-1.8.3). Chunking (a few documents per thread rather than one) keeps thread overhead small relative to the work. Each thread captures only its chunk of `Sendable` structs (§2-1.8.1) and returns strings, so there is no shared buffer and no lock. The program serialises five ranked results in chunks of two.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+struct Doc {
+    rank: int;
+    title: string;
+    score: int;
+}
+
+func toJson(d: Doc): string {
+    let doc: dict[string, Any] = {"rank": d.rank, "title": d.title, "score": d.score};
+    return stringify(doc);
+}
+
+let results = [
+    Doc(rank = 1, title = "Tent 2P", score = 98), Doc(rank = 2, title = "Tent 3P", score = 91),
+    Doc(rank = 3, title = "Tarp", score = 77), Doc(rank = 4, title = "Bivy", score = 70),
+    Doc(rank = 5, title = "Hammock", score = 64),
+];
+let CHUNK = 2;
+var hs: list[ThreadHandle[list[string]]] = [];
+var start = 0;
+while (start < results.length()) {
+    let chunk = results.slice(start, if (start + CHUNK > results.length()) { results.length() } else { start + CHUNK });
+    hs.push(Thread.spawnWith(func(): list[string] { return chunk.map(func(d: Doc) => toJson(d)); }));
+    start = start + CHUNK;
+}
+var parts: list[string] = [];
+for (h in hs) {
+    for (p in h.join()) {
+        parts.push(p);
+    }
+}
+println("[" + parts.join(",") + "]");
+@@@END
+
+@@@ROW 6b5f4ed8-e88b-5cd5-a28c-470312490a89
+@@@LOUP_TOPIC thread-parallel work from async code through ThreadPool.run
+@@@CHECK run
+@@@INSTRUCTION
+Our async ingestion service needs thread-parallel CPU work (hashing uploaded chunks), and the debugging story is messy because some code started raw threads from async handlers. What are the extensible best practices here, and how should failures in that work be surfaced for debugging?
+@@@EXPLANATION
+OS threads and async tasks are separate execution models, and an async task may not call `Thread.spawn` directly; the specified way to run thread-parallel work from async code is `ThreadPool.run` (§2-1.8.3, §2-1.8.4). Create the pool once at start-up, pass it to the handlers that need it, and shut it down when the service stops; extending the service with new kinds of CPU work then means submitting new closures, not managing threads. `run` returns a `Task[T]` that the handler awaits, and a closure's exception is rethrown at that `await`, so a handler can catch a specific error and report the failing chunk by index. The program hashes chunks from async handlers through a shared pool, with one corrupt chunk.
+@@@CODE
+@mode(host.scripted)
+
+class CorruptChunk : Exception {}
+
+func hashChunk(index: int, data: list[int]): int {
+    if (data.length() == 0) {
+        throw CorruptChunk(i"chunk {$ index $} is empty");
+    }
+    var h = 17;
+    for (b in data) {
+        h = (h * 31 + b) % 1000003;
+    }
+    return h;
+}
+
+async func ingest(pool: ThreadPool, upload: string, chunks: list[list[int]]): Task[string] {
+    var digests: list[int] = [];
+    var i = 0;
+    for (c in chunks) {
+        let idx = i;
+        let data = c;
+        try {
+            let d: int = await pool.run(func(): int { return hashChunk(idx, data); });
+            digests.push(d);
+        } catch (CorruptChunk as e) {
+            return i"{$ upload $}: rejected ({$ e.message $})";
+        }
+        i = i + 1;
+    }
+    return i"{$ upload $}: {$ digests.length() $} chunks hashed {$ digests $}";
+}
+
+let pool = ThreadPool.new(4);
+println(await ingest(pool, "video.mp4", [[1, 2, 3], [4, 5], [6]]));
+println(await ingest(pool, "broken.zip", [[9, 9], []]));
+pool.shutdown();
+@@@END
+
+@@@ROW 73652d9f-e157-52e9-b25b-83f056cf8484
+@@@LOUP_TOPIC a helper that always joins and wraps thread outcomes
+@@@CHECK run
+@@@INSTRUCTION
+Several parts of our web backend spawn threads and some forget to join them, losing errors. What are the robust best practices for wrapping thread use in one helper so every thread is joined and every failure becomes visible to the caller?
+@@@EXPLANATION
+Put the spawn-and-join discipline in one place: a helper `runAll(jobs)` takes a list of closures, starts one `Thread.spawnWith` per job, keeps every handle, and joins each exactly once, so no thread can be forgotten and none can be joined twice (a second `join()` is a `LifetimeError`, §2-1.8.3). Because `join()` rethrows a body's exception, the helper catches it per job and turns it into an outcome value, so one failing job neither hides the others' results nor crashes the caller. Callers then deal only with the list of outcomes. Job closures must capture only `Sendable` values (§2-1.8.1). The program runs three backend jobs, one of which fails.
+@@@CODE
+@mode(host.scripted)
+
+enum Outcome {
+    Done(string),
+    Failed(string),
+}
+
+func runAll(jobs: list[fn(): string]): list[Outcome] {
+    var handles: list[ThreadHandle[string]] = [];
+    for (j in jobs) {
+        handles.push(Thread.spawnWith(j));
+    }
+    var out: list[Outcome] = [];
+    for (h in handles) {
+        try {
+            out.push(Outcome.Done(h.join()));
+        } catch (RuntimeError as e) {
+            out.push(Outcome.Failed(e.message));
+        }
+    }
+    return out;
+}
+
+let region = "eu-1";
+let jobs: list[fn(): string] = [
+    func(): string { return i"cache warmed in {$ region $}"; },
+    func(): string { throw RuntimeError("search index unreachable"); },
+    func(): string { return "sitemap rebuilt"; },
+];
+for (o in runAll(jobs)) {
+    match o {
+        Outcome.Done(msg) => println(i"ok:     {$ msg $}"),
+        Outcome.Failed(msg) => println(i"failed: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW 7b64ebab-1662-573d-a0f0-ccc0be2d1554
+@@@LOUP_TOPIC concise fan-out and fan-in with spawnWith
+@@@CHECK run
+@@@INSTRUCTION
+In the synchronous part of our web server, a dashboard request needs data from four internal services. What's the concise best-practice way to orchestrate the four calls on threads and combine the results?
+@@@EXPLANATION
+The concise orchestration is "map to handles, map to results": `services.map(func(s: string) => Thread.spawnWith(...))` starts one thread per call, and mapping the handles through `join()` waits for all of them and collects their values in the original order (§2-1.8.3). Each closure captures only the service name, a `string`, so the capture check passes trivially (§2-1.8.1). An exception in any call surfaces at its `join()`, so a single `try` around the collection handles failures. Combining is then ordinary code over a list. The program fetches four widgets for a dashboard.
+@@@CODE
+@mode(host.scripted)
+
+func fetchWidget(service: string): string {
+    return match service {
+        "orders" => "orders: 182 today",
+        "revenue" => "revenue: 9,420 EUR",
+        "tickets" => "tickets: 7 open",
+        _ => i"{$ service $}: ok",
+    };
+}
+
+let services = ["orders", "revenue", "tickets", "uptime"];
+let widgets = services
+    .map(func(s: string) => Thread.spawnWith(func(): string { return fetchWidget(s); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+println(i"dashboard ({$ widgets.length() $} widgets)");
+for (w in widgets) {
+    println(i"  {$ w $}");
+}
+@@@END
+
+@@@ROW 858b605e-66a6-5d36-b245-a04f02287887
+@@@LOUP_TOPIC bounding the number of threads by chunking work
+@@@CHECK run
+@@@INSTRUCTION
+What are the robust design practices for using threads on a device with very little RAM, where each thread costs a stack? Our parcel-sorting controller processes 200 barcode scans per batch, and a junior dev spawned one thread per scan.
+@@@EXPLANATION
+Each OS thread has its own stack and kernel bookkeeping, so the number of threads, not the number of items, is what must be bounded. The robust design fixes a small thread count up front (validated to be at least 1 and at most the number of items), splits the items into that many contiguous chunks, and lets each thread process a whole chunk and return its results through `join()` (§2-1.8.3). Memory use is then independent of the batch size. A thread's failure still surfaces at its `join()`, so error handling does not change. The program sorts a batch of 12 scans with 3 threads.
+@@@CODE
+@mode(host.scripted)
+
+func chuteFor(barcode: string): string {
+    let region = barcode.slice(0, 2);
+    return match region {
+        "DE" => "chute A",
+        "FR" => "chute B",
+        _ => "chute X (manual)",
+    };
+}
+
+func sortBatch(scans: list[string], threads: int): list[string] {
+    if (threads < 1) {
+        throw ValueError("need at least one thread");
+    }
+    let n = if (threads > scans.length()) { scans.length() } else { threads };
+    let size = (scans.length() + n - 1) / n;
+    var hs: list[ThreadHandle[list[string]]] = [];
+    var start = 0;
+    while (start < scans.length()) {
+        let stop = if (start + size > scans.length()) { scans.length() } else { start + size };
+        let chunk = scans.slice(start, stop);
+        hs.push(Thread.spawnWith(func(): list[string] {
+            return chunk.map(func(b: string) => i"{$ b $} -> {$ chuteFor(b) $}");
+        }));
+        start = stop;
+    }
+    var out: list[string] = [];
+    for (h in hs) {
+        for (r in h.join()) {
+            out.push(r);
+        }
+    }
+    return out;
+}
+
+var scans: list[string] = [];
+for (i in 0..12) {
+    scans.push((if (i % 3 == 0) { "DE" } else if (i % 3 == 1) { "FR" } else { "US" }) + str(1000 + i));
+}
+let routed = sortBatch(scans, 3);
+println(i"{$ routed.length() $} scans routed with 3 threads; first three:");
+for (r in routed.slice(0, 3)) {
+    println(i"  {$ r $}");
+}
+@@@END
+
+@@@ROW a74da3c7-b05f-57ec-80b7-5042c3d8a3a6
+@@@LOUP_TOPIC a declarative pool-backed parallel step inside async code
+@@@CHECK run
+@@@INSTRUCTION
+Show the best-practice way to implement a CPU-heavy step (resampling audio clips) inside an async media service declaratively: the async handler states which clips to process, and the threads are managed by something created once for the whole service.
+@@@EXPLANATION
+An async task may not start OS threads directly; the specified bridge to thread-parallel work is a `ThreadPool` and its `run` method (§2-1.8.3, §2-1.8.4). The service creates the pool once with a fixed size, the async handler declares the work as a list of clips and submits each with `pool.run(...)`, and awaits the `Task[T]` that `run` returns, which yields the closure's value or rethrows its exception. The pool's lifecycle is explicit: `shutdown()` at service exit, after which further `run` calls fail with a `LifetimeError`. Closures capture only `Sendable` values (§2-1.8.1). The program resamples three clips from an async handler.
+@@@CODE
+@mode(host.scripted)
+
+struct Clip {
+    name: string;
+    samples: int;
+    fromHz: int;
+}
+
+func resample(c: Clip, toHz: int): string {
+    let out = c.samples * toHz / c.fromHz;
+    return i"{$ c.name $}: {$ c.samples $} @ {$ c.fromHz $} Hz -> {$ out $} @ {$ toHz $} Hz";
+}
+
+async func resampleAll(pool: ThreadPool, clips: list[Clip], toHz: int): Task[list[string]] {
+    var out: list[string] = [];
+    for (c in clips) {
+        let line: string = await pool.run(func(): string { return resample(c, toHz); });
+        out.push(line);
+    }
+    return out;
+}
+
+let pool = ThreadPool.new(2);
+let clips = [
+    Clip(name = "intro.wav", samples = 441000, fromHz = 44100),
+    Clip(name = "voice.wav", samples = 160000, fromHz = 16000),
+    Clip(name = "outro.wav", samples = 96000, fromHz = 96000),
+];
+for (line in await resampleAll(pool, clips, 48000)) {
+    println(line);
+}
+pool.shutdown();
+try {
+    let late: string = await pool.run(func(): string { return "too late"; });
+} catch (LifetimeError as e) {
+    println("after shutdown: LifetimeError");
+}
+@@@END
+
+@@@ROW e4378817-31c1-5d71-855b-2b54ce158cf2
+@@@LOUP_TOPIC reusing one ThreadPool across batches instead of creating threads per batch
+@@@CHECK run
+@@@INSTRUCTION
+Our trade-reconciliation job creates fresh threads for every 1-minute batch, and thread creation shows up in profiles. What are the best practices for optimising this so the cost of threads is paid once, and how is the pool's lifetime managed?
+@@@EXPLANATION
+Creating and tearing down OS threads costs a stack allocation and kernel work each time, so per-batch threads pay that cost every minute. A `ThreadPool` creates its workers once (`ThreadPool.new(n)`), and each batch submits its work with `run` and awaits the `Task[T]` it returns for the closure's result (§2-1.8.4). The pool is created before the first batch and shut down after the last; using it after `shutdown()` raises a `LifetimeError`, which turns a lifecycle bug into an immediate error rather than lost work. `pool.size()` documents the fixed worker count. Closures capture only `Sendable` values (§2-1.8.1). The program reconciles three batches on one pool.
+@@@CODE
+@mode(host.scripted)
+
+struct Trade {
+    id: string;
+    ourQty: int;
+    theirQty: int;
+}
+
+func reconcile(batch: list[Trade]): int {
+    return batch.filter(func(t: Trade) => t.ourQty != t.theirQty).length();
+}
+
+let pool = ThreadPool.new(4);
+let batches = [
+    [Trade(id = "T1", ourQty = 100, theirQty = 100), Trade(id = "T2", ourQty = 50, theirQty = 40)],
+    [Trade(id = "T3", ourQty = 10, theirQty = 10)],
+    [Trade(id = "T4", ourQty = 7, theirQty = 8), Trade(id = "T5", ourQty = 3, theirQty = 2)],
+];
+var minute = 0;
+for (b in batches) {
+    let batch = b;
+    let breaks: int = await pool.run(func(): int { return reconcile(batch); });
+    println(i"minute {$ minute $}: {$ batch.length() $} trades, {$ breaks $} break(s)");
+    minute = minute + 1;
+}
+println(i"all batches used the same pool of {$ pool.size() $} workers");
+pool.shutdown();
+@@@END
+
+@@@ROW ee7c5f65-cb7b-55c0-b104-41c4675d46d7
+@@@LOUP_TOPIC sizing threads with Thread.hardwareConcurrency
+@@@CHECK run
+@@@INSTRUCTION
+What are the best practices for sizing the number of compute threads in a production risk-calculation service so it neither oversubscribes the machine nor leaves cores idle, without hard-coding a number that breaks on the next server generation?
+@@@EXPLANATION
+`Thread.hardwareConcurrency()` reports the number of cores the machine provides (§2-1.8.3), so the thread count can be derived at start-up instead of hard-coded. Practices: use roughly one compute thread per core for CPU-bound work (more threads than cores only adds switching), never fewer than one, and never more than the number of work items; keep the formula in one function so it is tested and documented. Each thread then gets a contiguous share of the work and returns its result through `join()`. The program computes the thread count for a portfolio and values it in parallel.
+@@@CODE
+@mode(host.scripted)
+
+func computeThreads(items: int): int {
+    var n = Thread.hardwareConcurrency();
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > items) {
+        n = items;
+    }
+    return n;
+}
+
+func valueSlice(positions: list[int]): int {
+    var v = 0;
+    for (p in positions) {
+        v = v + p * 101 / 100;
+    }
+    return v;
+}
+
+let portfolio = [12000, 8000, 45000, 3000, 22000, 9100, 17500];
+let n = computeThreads(portfolio.length());
+let size = (portfolio.length() + n - 1) / n;
+var hs: list[ThreadHandle[int]] = [];
+var start = 0;
+while (start < portfolio.length()) {
+    let stop = if (start + size > portfolio.length()) { portfolio.length() } else { start + size };
+    let slice = portfolio.slice(start, stop);
+    hs.push(Thread.spawnWith(func(): int { return valueSlice(slice); }));
+    start = stop;
+}
+var total = 0;
+for (h in hs) {
+    total = total + h.join();
+}
+println(
+    i"thread count derived from the machine: within " +
+    i"1..{$ portfolio.length() $}: {$ n >= 1 and n <= portfolio.length() $}"
+);
+println(i"portfolio value after 1% uplift: {$ total $}");
+@@@END
+
+@@@ROW f613877a-fe6e-5fa0-84fe-1898489bbc7d
+@@@LOUP_TOPIC chunked spawnBlocking calls from async code
+@@@CHECK run
+@@@HOST_SIDE the OTA service is host software that checksums firmware blobs before serving them; it does not run on the device
+@@@INSTRUCTION
+What are the low-level best practices for parallelising a large CPU loop (computing a position-weighted checksum over a 4 KB firmware blob) from inside an async OTA service, without blocking the event loop or starting raw threads from async code?
+@@@EXPLANATION
+Split the blob into a few large chunks, compute a partial result per chunk with `spawnBlocking`, and combine the partials in order (§2-1.9.3). This keeps CPU work off the event loop, uses the runtime's own blocking pool instead of raw threads (which an async task may not start directly, §2-1.8.3), and needs no locks because each closure captures only its own chunk, a `Sendable` `list[int]` (§2-1.8.1). Chunks should be big enough that scheduling overhead is small. Because each byte is weighted by its absolute position, the per-chunk sums simply add up, so the result is deterministic and independent of the chunk count. The program checksums a blob in four chunks from an async handler.
+@@@CODE
+@mode(host.scripted)
+
+func partialSum(chunk: list[int], offset: int): int {
+    var s = 0;
+    var i = 0;
+    for (b in chunk) {
+        s = (s + b * (offset + i + 1)) % 4294967291;
+        i = i + 1;
+    }
+    return s;
+}
+
+async func checksum(blob: list[int], chunks: int): Task[int] {
+    let size = (blob.length() + chunks - 1) / chunks;
+    var tasks: list[Task[int]] = [];
+    var start = 0;
+    while (start < blob.length()) {
+        let stop = if (start + size > blob.length()) { blob.length() } else { start + size };
+        let chunk = blob.slice(start, stop);
+        let offset = start;
+        tasks.push(spawnBlocking(func(): int { return partialSum(chunk, offset); }));
+        start = stop;
+    }
+    var total = 0;
+    for (t in tasks) {
+        total = (total + await t) % 4294967291;
+    }
+    return total;
+}
+
+var blob: list[int] = [];
+for (i in 0..4096) {
+    blob.push((i * 131 + 7) % 256);
+}
+let parallel = await checksum(blob, 4);
+let single = await checksum(blob, 1);
+println(i"checksum (4 chunks): {$ parallel $}");
+println(i"matches single-chunk result: {$ parallel == single $}");
+@@@END
+
+@@@ROW fadf06b5-a380-52b0-80cb-f9e6f86bc6d5
+@@@LOUP_TOPIC managing join and detach for CLI helper threads
+@@@CHECK run
+@@@INSTRUCTION
+In our `backup-cli`, some helper threads do work whose result we need and one only sends an anonymous usage ping. What are the zero-overhead best practices for managing those handles, when is `detach()` appropriate, and what happens if code later tries to join a detached thread?
+@@@EXPLANATION
+Join every thread whose result or failure matters: `join()` returns the value or rethrows the exception, and each handle may be joined once (§2-1.8.3). `detach()` releases a thread you will never wait for, which fits only fire-and-forget work whose failure must not affect the program, such as a usage ping; after `detach()`, `join()` is invalid and raises a `LifetimeError`, so a detached handle should simply be dropped. Keep the two kinds visibly separate in code: a list of handles you join, and explicit `detach()` calls with a comment saying why. Neither choice adds run-time overhead. The program joins two backup helpers, detaches the ping, and shows the error from joining the detached handle.
+@@@CODE
+@mode(host.scripted)
+
+func compressDir(dir: string): int {
+    return dir.length() * 1024;
+}
+
+func sendUsagePing(version: string): void {
+    let payload = i"backup-cli {$ version $} run";
+}
+
+var helpers: list[ThreadHandle[int]] = [];
+for (d in ["/home/ana/photos", "/home/ana/docs"]) {
+    helpers.push(Thread.spawnWith(func(): int { return compressDir(d); }));
+}
+
+# Fire-and-forget: the ping's outcome must never affect the backup.
+let ping = Thread.spawn(func(): void { sendUsagePing("3.2.0"); });
+ping.detach();
+
+var total = 0;
+for (h in helpers) {
+    total = total + h.join();
+}
+println(i"compressed {$ total $} bytes");
+try {
+    ping.join();
+} catch (LifetimeError as e) {
+    println("joining the detached ping: LifetimeError (drop detached handles instead)");
+}
+@@@END
+
+@@@ROW fc8ecb04-cb93-5ac8-b9a3-196dd1f6c460
+@@@LOUP_TOPIC bounded per-thread output for serialisation under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+On a 64 KB-RAM network appliance, worker threads summarise firewall logs and their summaries are serialised into one status report. At a high level, what are the best practices for keeping each thread's output small and the final serialisation bounded?
+@@@EXPLANATION
+Bound the output at the source. Each worker reduces its slice of the log to a fixed-size summary struct (counts per action plus the top offender) instead of returning lines, so what crosses back through `join()` is a few integers and a short string, independent of the log size (§2-1.8.3). The struct is implicitly `Sendable` (§2-1.8.1). The main thread then merges summaries, still fixed-size, and serialises one compact report line. Nothing is accumulated per log line anywhere, so memory use depends on the number of threads, not the traffic. The program summarises two log slices.
+@@@CODE
+@mode(host.scripted)
+
+struct Summary {
+    allowed: int;
+    blocked: int;
+    topBlockedIp: string;
+    topBlockedCount: int;
+}
+
+func summarise(lines: list[string]): Summary {
+    var allowed = 0;
+    var blocked = 0;
+    var perIp: dict[string, int] = {};
+    for (l in lines) {
+        let f = l.split(" ");
+        if (f[0] == "ALLOW") {
+            allowed = allowed + 1;
+        } else {
+            blocked = blocked + 1;
+            perIp[f[1]] = (perIp.get(f[1]) ?? 0) + 1;
+        }
+    }
+    var top = "-";
+    var topN = 0;
+    for (ip in perIp.keys()) {
+        if (perIp[ip] > topN) {
+            top = ip;
+            topN = perIp[ip];
+        }
+    }
+    return Summary(allowed = allowed, blocked = blocked, topBlockedIp = top, topBlockedCount = topN);
+}
+
+let slices = [
+    ["ALLOW 10.0.0.2", "BLOCK 203.0.113.9", "BLOCK 203.0.113.9", "ALLOW 10.0.0.7"],
+    ["BLOCK 198.51.100.4", "ALLOW 10.0.0.2", "BLOCK 203.0.113.9"],
+];
+var hs: list[ThreadHandle[Summary]] = [];
+for (s in slices) {
+    hs.push(Thread.spawnWith(func(): Summary { return summarise(s); }));
+}
+var allowed = 0;
+var blocked = 0;
+var top = "-";
+var topN = 0;
+for (h in hs) {
+    let s = h.join();
+    allowed = allowed + s.allowed;
+    blocked = blocked + s.blocked;
+    if (s.topBlockedCount > topN) {
+        top = s.topBlockedIp;
+        topN = s.topBlockedCount;
+    }
+}
+println(i"status: allowed={$ allowed $} blocked={$ blocked $} top_offender={$ top $}");
+@@@END
+
+@@@ROW 08845bb3-9171-5fe9-999b-57829c981fef
+@@@LOUP_TOPIC await group versus thread joins versus ThreadPool.run
+@@@CHECK run
+@@@INSTRUCTION
+Compare three declarative ways to say "run these three quote calculations and continue when all are done" in a travel-pricing service: an `await group` of async children, threads joined from synchronous code, and `ThreadPool.run` called from async code. When does each fit?
+@@@EXPLANATION
+`await group` declares structured concurrency for async tasks: the children belong to the block, which finishes only when all of them have, and the first failure ends the group (§2-1.2); it suits I/O-shaped work that awaits things. Threads with `spawnWith`/`join()` express the same "all done" point for synchronous code, and each `join()` returns that thread's value or rethrows its exception (§2-1.8.3); they suit CPU-bound work in synchronous paths. From async code, CPU-bound work goes through `ThreadPool.run`, because an async task may not start OS threads directly (§2-1.8.3, §2-1.8.4). The program prices the same three trips all three ways.
+@@@CODE
+@mode(host.scripted)
+
+func quote(route: string): int {
+    return route.length() * 37;
+}
+
+synchronized class Quotes implements Sendable {
+    var total: int = 0;
+    pub modifier func add(n: int): void {
+        this.total = this.total + n;
+    }
+    pub modifier func sum(): int {
+        return this.total;
+    }
+}
+
+async func quoteTask(q: Quotes, route: string): Task[void] {
+    q.add(quote(route));
+}
+
+async func viaGroup(routes: list[string]): Task[int] {
+    let q = Quotes();
+    await group {
+        for (r in routes) {
+            spawn quoteTask(q, r);
+        }
+    }
+    return q.sum();
+}
+
+func viaThreads(routes: list[string]): int {
+    let hs = routes.map(func(r: string) => Thread.spawnWith(func(): int { return quote(r); }));
+    var sum = 0;
+    for (h in hs) {
+        sum = sum + h.join();
+    }
+    return sum;
+}
+
+async func viaPool(pool: ThreadPool, routes: list[string]): Task[int] {
+    var sum = 0;
+    for (r in routes) {
+        let v: int = await pool.run(func(): int { return quote(r); });
+        sum = sum + v;
+    }
+    return sum;
+}
+
+let ROUTES = ["LIS-BER", "BER-OSL", "OSL-REK"];
+let pool = ThreadPool.new(3);
+println(i"await group:      {$ await viaGroup(ROUTES) $}");
+println(i"threads + join:   {$ viaThreads(ROUTES) $}");
+println(i"ThreadPool.run:   {$ await viaPool(pool, ROUTES) $}");
+pool.shutdown();
+@@@END
+
+@@@ROW 0db32e11-601c-59c3-8e54-479c9d60860d
+@@@LOUP_TOPIC thread-per-item versus fixed chunks versus a pool for validation work
+@@@CHECK run
+@@@INSTRUCTION
+We validate batches of customer records (email and postcode checks) and the batch size varies from 10 to 100,000. Compare three ways of spreading the validation across threads: a thread per record, a fixed number of threads over chunks, and a `ThreadPool`. Which one scales?
+@@@EXPLANATION
+A thread per record is the simplest code, but the number of OS threads, each with its own stack, grows with the batch, so a large batch exhausts memory long before it saves time. A fixed number of threads over contiguous chunks keeps the thread count constant (§2-1.8.3); each thread validates its chunk and returns its errors through `join()`, so it scales with the batch at constant overhead. A `ThreadPool` also caps the number of workers and additionally reuses them across batches, with an explicit `shutdown()` (§2-1.8.4). For one-off batches use fixed chunks; for a service that validates continuously, keep a pool. All three give identical results. The program validates the same records three ways and compares the error counts and threads used.
+@@@CODE
+@mode(host.scripted)
+
+struct Customer {
+    email: string;
+    postcode: string;
+}
+
+func invalid(c: Customer): bool {
+    return not c.email.contains("@") or c.postcode.length() != 5;
+}
+
+var records: list[Customer] = [];
+for (i in 0..12) {
+    let email = if (i % 5 == 0) { "broken" } else { i"user{$ i $}@shop.example" };
+    let pc = if (i % 4 == 0) { "123" } else { "10115" };
+    records.push(Customer(email = email, postcode = pc));
+}
+
+let perItem = records.map(func(c: Customer) => Thread.spawnWith(func(): bool { return invalid(c); }));
+let errorsPerItem = perItem.filter(func(h: ThreadHandle[bool]) => h.join()).length();
+
+let CHUNKS = 3;
+let size = records.length() / CHUNKS;
+var chunkHandles: list[ThreadHandle[int]] = [];
+for (k in 0..CHUNKS) {
+    let slice = records.slice(k * size, k * size + size);
+    chunkHandles.push(Thread.spawnWith(func(): int { return slice.filter(func(c: Customer) => invalid(c)).length(); }));
+}
+var errorsChunked = 0;
+for (h in chunkHandles) {
+    errorsChunked = errorsChunked + h.join();
+}
+
+let pool = ThreadPool.new(CHUNKS);
+var errorsPooled = 0;
+for (k in 0..CHUNKS) {
+    let slice = records.slice(k * size, k * size + size);
+    let n: int = await pool.run(func(): int { return slice.filter(func(c: Customer) => invalid(c)).length(); });
+    errorsPooled = errorsPooled + n;
+}
+pool.shutdown();
+
+println(i"thread per record: {$ errorsPerItem $} invalid using {$ records.length() $} threads");
+println(i"fixed chunks:      {$ errorsChunked $} invalid using {$ CHUNKS $} threads");
+println(i"thread pool:       {$ errorsPooled $} invalid using a pool of {$ CHUNKS $}");
+@@@END
+
+@@@ROW 112f0a89-09bb-5864-a9b5-f3b19bff0ac6
+@@@LOUP_TOPIC Thread.spawn with shared state versus spawnWith with return values
+@@@CHECK run
+@@@INSTRUCTION
+For a production fraud-rules engine, compare two thread designs for collecting rule hits: `Thread.spawn` workers that add into a shared `Atomic[int]`, versus `Thread.spawnWith` workers that return their hit counts. Which design performs better and which is easier to keep correct?
+@@@EXPLANATION
+`Thread.spawn` runs a `void` body, so results must leave through shared state; an `Atomic[int]` makes the additions safe, and its `fetchAdd` is cheap (§2-1.8.2), but correctness depends on everyone using the atomic and on reading it only after every thread has been joined. `Thread.spawnWith` returns the body's value through its `ThreadHandle`, so each worker's result travels back with the `join()` that waits for it (§2-1.8.3): there is no shared state at all, and a result cannot be read before it exists. Performance is comparable: one atomic operation per worker versus one returned integer per worker. The return-value design is easier to keep correct and is the default; shared atomics fit when observers need a running total while threads are still working. The program evaluates the same transactions with both designs.
+@@@CODE
+@mode(host.scripted)
+
+struct Txn {
+    cents: int;
+    country: string;
+}
+
+func hits(batch: list[Txn]): int {
+    var n = 0;
+    for (t in batch) {
+        if (t.cents > 100000) {
+            n = n + 1;
+        }
+        if (t.country == "XX") {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+let BATCHES = [
+    [Txn(cents = 250000, country = "DE"), Txn(cents = 900, country = "XX")],
+    [Txn(cents = 120, country = "FR")],
+    [Txn(cents = 300000, country = "XX")],
+];
+
+let sharedHits = Atomic.new(0);
+var workers: list[Thread] = [];
+for (b in BATCHES) {
+    workers.push(Thread.spawn(func(): void { sharedHits.fetchAdd(hits(b)); }));
+}
+for (w in workers) {
+    w.join();
+}
+
+var returned = 0;
+let handles = BATCHES.map(func(b: list[Txn]) => Thread.spawnWith(func(): int { return hits(b); }));
+for (h in handles) {
+    returned = returned + h.join();
+}
+
+println(i"spawn + shared Atomic: {$ sharedHits.load() $} rule hits");
+println(i"spawnWith + join:      {$ returned $} rule hits");
+@@@END
+
+@@@ROW 187fc1aa-2ba4-5481-b136-953147e0ddfa
+@@@LOUP_TOPIC join versus detach for a package's background threads
+@@@CHECK run
+@@@INSTRUCTION
+Our low-level metrics package starts a background thread to flush buffered samples. Compare managing that thread by keeping the handle and joining it in `close()` versus detaching it immediately. What does each mean for flushed data, errors, and the package's users?
+@@@EXPLANATION
+Keeping the handle and joining it in `close()` gives the package a definite end: `close()` returns only after the flush has finished, any exception from the flush is rethrown by `join()` to the caller of `close()`, and the handle can be joined only once, so `close()` must guard against being called twice (§2-1.8.3). Detaching immediately makes `close()` instant but gives up all of that: the package can no longer tell whether the flush finished or failed, and a later `join()` on the detached handle is a `LifetimeError`. For data that must not be lost, join; reserve detach for best-effort work. The program shows a joined flusher that reports its result and a detached one that cannot.
+@@@CODE
+@mode(host.scripted)
+
+class FlushError : Exception {}
+
+func flush(samples: list[int]): int {
+    if (samples.length() == 0) {
+        throw FlushError("nothing to flush");
+    }
+    return samples.length();
+}
+
+class MetricsClient {
+    var flusher: Option[ThreadHandle[int]] = None;
+    pub modifier func start(samples: list[int]): void {
+        this.flusher = Some(Thread.spawnWith(func(): int { return flush(samples); }));
+    }
+    pub modifier func close(): string {
+        match this.flusher {
+            Some(h) => {
+                this.flusher = None;
+                try {
+                    return i"closed after flushing {$ h.join() $} samples";
+                } catch (FlushError as e) {
+                    return i"closed, flush failed: {$ e.message $}";
+                }
+            },
+            None => return "already closed",
+        }
+    }
+}
+
+let joined = MetricsClient();
+safe {
+    joined.start([12, 15, 11]);
+    println(joined.close());
+    println(joined.close());
+    joined.start([]);
+    println(joined.close());
+}
+
+let detached = Thread.spawnWith(func(): int { return flush([1, 2]); });
+detached.detach();
+try {
+    detached.join();
+} catch (LifetimeError as e) {
+    println("detached flusher: outcome unknowable, join() is a LifetimeError");
+}
+@@@END
+
+@@@ROW 1b4fdcd5-9fd8-50ea-a77f-30e8512a5c1c
+@@@LOUP_TOPIC exceptions at join versus Result values from validation threads
+@@@CHECK run
+@@@INSTRUCTION
+In a high-level schema-validation package, each document is validated on its own thread. Compare reporting invalid documents by throwing (and rethrowing at `join()`) with returning a `Result` from the thread. How does each change the package's API and its callers?
+@@@EXPLANATION
+Throwing keeps the validator's signature simple, and `join()` rethrows the exception in the caller's thread (§2-1.8.3), but each `join()` then needs its own `try`, and the exception type becomes part of the package's API. Returning `Result[int, string]` makes failure part of the return type: it is `Sendable` because both arguments are (§2-1.8.1), it crosses `join()` as an ordinary value, and callers handle valid and invalid documents in one `match` without any exception plumbing. For validation, where invalid input is an expected outcome, `Result` is usually the better API; exceptions remain right for unexpected failures. The program validates the same documents both ways.
+@@@CODE
+@mode(host.scripted)
+
+class SchemaError : Exception {}
+
+func checkOrThrow(doc: string): int {
+    if (not doc.contains("id=")) {
+        throw SchemaError(i"missing id in '{$ doc $}'");
+    }
+    return doc.split(";").length();
+}
+
+func checkResult(doc: string): Result[int, string] {
+    if (not doc.contains("id=")) {
+        return Err(i"missing id in '{$ doc $}'");
+    }
+    return Ok(doc.split(";").length());
+}
+
+let DOCS = ["id=1;name=a", "name=b", "id=3;name=c;tag=x"];
+
+println("throwing validator:");
+let throwing = DOCS.map(func(d: string) => Thread.spawnWith(func(): int { return checkOrThrow(d); }));
+for (h in throwing) {
+    try {
+        println(i"  valid, {$ h.join() $} fields");
+    } catch (SchemaError as e) {
+        println(i"  invalid: {$ e.message $}");
+    }
+}
+
+println("Result validator:");
+let results = DOCS.map(func(d: string) => Thread.spawnWith(func(): Result[int, string] { return checkResult(d); }));
+for (h in results) {
+    match h.join() {
+        Ok(n) => println(i"  valid, {$ n $} fields"),
+        Err(why) => println(i"  invalid: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW 283300a8-1a3b-5afd-b5c2-78d782009ca4
+@@@LOUP_TOPIC imperative loops versus map-based fan-out for spawning threads
+@@@CHECK run
+@@@INSTRUCTION
+Compare an imperative loop that pushes `ThreadHandle`s into a list and sums their results with an expression-style version using `map` for parallelising a solar-farm inverter report. Are they equivalent, and when does each read better?
+@@@EXPLANATION
+Both versions start one thread per inverter with `Thread.spawnWith` and wait with `join()` in the same order (§2-1.8.3), so they are equivalent: same threads, same results, same failure behaviour (an exception surfaces at the corresponding `join()`). The imperative loop leaves room for extra steps between spawning and joining, such as logging, filtering or a per-thread `try`; the `map` version reads as a single transformation, "inverters to handles to watts", and suits the case where nothing else happens. Both capture only the inverter struct, which is `Sendable` (§2-1.8.1). The program computes the farm's output both ways.
+@@@CODE
+@mode(host.scripted)
+
+struct Inverter {
+    id: string;
+    voltsDc: int;
+    ampsDc: int;
+    efficiencyPct: int;
+}
+
+func outputWatts(i: Inverter): int {
+    return i.voltsDc * i.ampsDc * i.efficiencyPct / 100;
+}
+
+let INVERTERS = [
+    Inverter(id = "inv-1", voltsDc = 600, ampsDc = 9, efficiencyPct = 97),
+    Inverter(id = "inv-2", voltsDc = 580, ampsDc = 8, efficiencyPct = 96),
+    Inverter(id = "inv-3", voltsDc = 610, ampsDc = 0, efficiencyPct = 97),
+];
+
+var handles: list[ThreadHandle[int]] = [];
+for (inv in INVERTERS) {
+    handles.push(Thread.spawnWith(func(): int { return outputWatts(inv); }));
+}
+var loopTotal = 0;
+for (h in handles) {
+    let w = h.join();
+    if (w == 0) {
+        println("  note: one inverter reports zero output");
+    }
+    loopTotal = loopTotal + w;
+}
+
+let mapTotal = INVERTERS
+    .map(func(inv: Inverter) => Thread.spawnWith(func(): int { return outputWatts(inv); }))
+    .map(func(h: ThreadHandle[int]) => h.join())
+    .reduce(0, func(acc: int, w: int) => acc + w);
+
+println(i"imperative loop: {$ loopTotal $} W");
+println(i"map pipeline:    {$ mapTotal $} W");
+@@@END
+
+@@@ROW 36bd935e-b9de-59f1-8d5c-014bc9cdc729
+@@@LOUP_TOPIC ThreadPool versus thread-per-request in a code review
+@@@CHECK run
+@@@INSTRUCTION
+Code review on our synchronous thumbnail server: every request does `Thread.spawnWith(...)` and `join()`. A reviewer suggests a `ThreadPool`. Compare the two for performance and resource management, and show the reviewed version.
+@@@EXPLANATION
+Thread-per-request creates and destroys an OS thread on every request, so thread creation cost and peak thread count grow with traffic; under a burst the server can run out of memory for stacks. A `ThreadPool` creates a fixed number of workers once (`ThreadPool.new(n)`), each request submits its work with `run`, and the pool's size caps resource use (§2-1.8.4). The pool also has an explicit lifecycle: `shutdown()` when the server stops, after which `run` raises a `LifetimeError` instead of silently dropping work. Awaiting the `Task[T]` that `run` returns delivers results and exceptions just as `join()` would. The program serves the same requests both ways and reports how many threads each created.
+@@@CODE
+@mode(host.scripted)
+
+func thumbnail(path: string): string {
+    return i"{$ path $} -> 200x200";
+}
+
+let REQUESTS = ["/img/a.jpg", "/img/b.jpg", "/img/c.jpg", "/img/d.jpg", "/img/e.jpg"];
+
+var threadsCreated = 0;
+var before: list[string] = [];
+for (r in REQUESTS) {
+    let t = Thread.spawnWith(func(): string { return thumbnail(r); });
+    threadsCreated = threadsCreated + 1;
+    before.push(t.join());
+}
+
+let pool = ThreadPool.new(2);
+var after: list[string] = [];
+for (r in REQUESTS) {
+    let result: string = await pool.run(func(): string { return thumbnail(r); });
+    after.push(result);
+}
+let poolSize = pool.size();
+pool.shutdown();
+
+println(i"thread per request: {$ before.length() $} responses, {$ threadsCreated $} threads created");
+println(i"thread pool:        {$ after.length() $} responses, {$ poolSize $} workers reused");
+println(i"same responses: {$ str(before) == str(after) $}");
+@@@END
+
+@@@ROW 55cad02b-ca33-5c56-8529-ae5b49b0e1d2
+@@@LOUP_TOPIC threads versus isolated worker scripts
+@@@CHECK run
+@@@INSTRUCTION
+Compare two declarative ways to run a markdown-to-HTML conversion in parallel for a static-site generator: OS threads in the same script, and an isolated worker script reached by messages. What does each isolate, and what crosses between the parts?
+@@@EXPLANATION
+Threads run in the same program: a closure captures `Sendable` values (copies of strings here) and returns its result through `join()` (§2-1.8.1, §2-1.8.3), so the conversion function is shared code and the data flow is checked by the compiler. A worker script is a separate program with its own state; everything crosses as serialised messages (§2-1.10.2, §2-1.10.4), so the worker cannot see any of the generator's objects at all, which is stronger isolation and allows replacing the worker independently, at the cost of message conversion. Threads suit trusted, CPU-bound helper code; workers suit components you want isolated or swappable. The program converts the same pages with threads and with a worker.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeText);
+
+func toHtml(md: string): string {
+    if (md.startsWith("## ")) {
+        return "<h2>" + md.slice(3, md.length()) + "</h2>";
+    }
+    return "<p>" + md + "</p>";
+}
+
+let PAGES = ["## Getting started", "Install the CLI."];
+
+let viaThreads = PAGES
+    .map(func(p: string) => Thread.spawnWith(func(): string { return toHtml(p); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+println(i"threads: {$ viaThreads.join("") $}");
+
+let WORKER = "@mode(host.scripted)\n" +
+    "\n" +
+    "pub async func workerMain(channel: WorkerChannel): Task[void] {\n" +
+    "    while (true) {\n" +
+    "        let msg = await channel.receive();\n" +
+    "        if (msg == None) {\n" +
+    "            break;\n" +
+    "        }\n" +
+    "        let md = str(msg);\n" +
+    "        if (md.startsWith(\"## \")) {\n" +
+    "            channel.reply(\"<h2>\" + md.slice(3, md.length()) + \"</h2>\");\n" +
+    "        } else {\n" +
+    "            channel.reply(\"<p>\" + md + \"</p>\");\n" +
+    "        }\n" +
+    "    }\n" +
+    "}\n";
+
+async func viaWorker(pages: list[string]): Task[string] {
+    writeText("./md2html_worker_55cad02b.lpscr", WORKER);
+    let w = await spawnWorker("./md2html_worker_55cad02b.lpscr");
+    for (p in pages) {
+        w.send(p);
+    }
+    var out: list[string] = [];
+    while (true) {
+        let r = await w.receive();
+        if (r == None) {
+            break;
+        }
+        out.push(str(r));
+    }
+    await w.join();
+    return out.join("");
+}
+
+println(i"worker:  {$ await viaWorker(PAGES) $}");
+@@@END
+
+@@@ROW 8f750ff0-3c3d-593e-82ff-baa20996701f
+@@@LOUP_TOPIC threads versus spawnBlocking for serialisation work
+@@@CHECK run
+@@@INSTRUCTION
+Our systems-monitoring daemon has a synchronous collector loop and an async HTTP status endpoint, and both must serialise a large process table. Compare using `Thread.spawnWith` from the synchronous loop with `spawnBlocking` from the async endpoint for that serialisation. Which fits where, and are the results identical?
+@@@EXPLANATION
+In synchronous code, `Thread.spawnWith` plus `join()` is the direct tool: the caller blocks in `join()`, which is fine because a synchronous loop has nothing else to do meanwhile (§2-1.8.3). In async code, blocking would stall every task, and an async task may not start OS threads directly anyway, so the async endpoint uses `spawnBlocking`, which runs the same synchronous function on the blocking pool and returns a `Task[string]` to await (§2-1.9.3). Both closures capture the same `Sendable` process list (§2-1.8.1) and call the same serialiser, so the output is identical. The program serialises the table both ways and compares.
+@@@CODE
+@mode(host.scripted)
+
+struct Proc {
+    pid: int;
+    name: string;
+    rssKb: int;
+}
+
+func serializeTable(procs: list[Proc]): string {
+    var rows: list[string] = ["PID NAME RSS"];
+    for (p in procs) {
+        rows.push(str(p.pid) + " " + p.name + " " + str(p.rssKb));
+    }
+    return rows.join(" | ");
+}
+
+let TABLE = [
+    Proc(pid = 1, name = "init", rssKb = 1200),
+    Proc(pid = 412, name = "nginx", rssKb = 38000),
+    Proc(pid = 977, name = "postgres", rssKb = 512000)
+];
+
+func collectorLoop(procs: list[Proc]): string {
+    let t = Thread.spawnWith(func(): string { return serializeTable(procs); });
+    return t.join();
+}
+
+async func statusEndpoint(procs: list[Proc]): Task[string] {
+    return await spawnBlocking(func(): string { return serializeTable(procs); });
+}
+
+let fromLoop = collectorLoop(TABLE);
+let fromEndpoint = await statusEndpoint(TABLE);
+println(i"collector: {$ fromLoop $}");
+println(i"identical from the async endpoint: {$ fromLoop == fromEndpoint $}");
+@@@END
+
+@@@ROW ceb169db-0f98-5bb8-b83a-42b23a47b603
+@@@LOUP_TOPIC captured copies versus a shared let-field object in thread design
+@@@CHECK run
+@@@INSTRUCTION
+In review of a genome-alignment tool, I noticed each worker thread captures the full reference sequence list. Compare that design with passing the threads one shared immutable object holding the reference. What does each cost in memory, and are both safe?
+@@@EXPLANATION
+Both designs are safe. Capturing the list directly gives each thread its own copy, because a captured `list` is a `Sendable` value (§2-1.8.1); memory grows linearly with the number of threads, which is fine for small data and wasteful for a reference genome. Putting the reference in a class with a `let` field lets the class declare `implements Sendable`, and threads share the one instance by reference; since the field can never change, concurrent reads need no lock. The shared-object design is the memory-efficient choice for large read-only data, and the copy design remains simplest for small inputs. The program aligns reads against one shared reference.
+@@@CODE
+@mode(host.scripted)
+
+class Reference implements Sendable {
+    pub let bases: string;
+    new(bases: string) {
+        this.bases = bases;
+    }
+}
+
+func align(ref: Reference, read: string): string {
+    let pos = ref.bases.indexOf(read);
+    if (pos < 0) {
+        return i"{$ read $}: unmapped";
+    }
+    return i"{$ read $}: maps at {$ pos $}";
+}
+
+let reference = Reference("ACGTTGCAAGCTTAGGCTAACGTA");
+let READS = ["GCAAG", "TTAGG", "CCCCC", "AACGT"];
+let results = READS
+    .map(func(r: string) => Thread.spawnWith(func(): string { return align(reference, r); }))
+    .map(func(h: ThreadHandle[string]) => h.join());
+for (line in results) {
+    println(line);
+}
+println(i"{$ READS.length() $} threads shared one reference of {$ reference.bases.length() $} bases");
+@@@END
+
+@@@ROW f6a8a781-6d27-5dfe-8714-a3871ad077cf
+@@@LOUP_TOPIC the same thread code in a host.native file
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+For a numerics package that ships as native code, show how a parallel sum written with `Thread.spawnWith` looks in a `host.native` file, and compare it with the scripted version: what changes in the program's structure, and what stays exactly the same?
+@@@EXPLANATION
+The thread API is the same in every host mode: `Thread.spawnWith`, `join()`, the `Sendable` capture rule and exceptions rethrown at `join()` are identical (§2-1.8.3, §2-1.8.1). What changes is the program structure: a `host.native` file may not contain top-level statements, so the work lives in `func main(): void`, which the runtime calls after module initialisation (§1-2.4). In a native binary the threads run on separate cores, which is the zero-cost part of the comparison: there is no interpreter between the closure and the hardware. The program splits a sum of squares across four threads in a native file.
+@@@CODE
+@mode(host.native)
+
+func sumOfSquares(lo: int, hi: int): int {
+    var total = 0;
+    for (i in lo..hi) {
+        total = total + i * i;
+    }
+    return total;
+}
+
+func main(): void {
+    let N = 4000;
+    let parts = 4;
+    let step = N / parts;
+    var handles: list[ThreadHandle[int]] = [];
+    for (p in 0..parts) {
+        let lo = p * step;
+        let hi = lo + step;
+        handles.push(Thread.spawnWith(func(): int { return sumOfSquares(lo, hi); }));
+    }
+    var total = 0;
+    for (h in handles) {
+        total = total + h.join();
+    }
+    println(i"sum of squares below {$ N $}: {$ total $}");
+}
+@@@END
+
+@@@ROW f941a4d3-9f1f-5a3c-a2e5-413953af3481
+@@@LOUP_TOPIC thread-per-connection versus a pool versus async tasks for request validation
+@@@CHECK run
+@@@INSTRUCTION
+Our API gateway validates incoming request signatures. Compare three ways to scale that: one OS thread per connection, a fixed `ThreadPool`, and async tasks on the event loop. Which scales to 10,000 mostly idle connections, and where should the CPU-heavy signature check run?
+@@@EXPLANATION
+One OS thread per connection is simple, but 10,000 connections means 10,000 stacks, mostly idle; it does not scale to many idle connections. Async tasks are the right shape for connections that mostly wait: they are cheap, and thousands can be suspended at `await` points on one event loop (§2-1.1). The CPU-heavy part, verifying a signature, should not run on the event loop itself; from async code it goes to a `ThreadPool` via `run` (or to `spawnBlocking`), whose fixed size bounds CPU parallelism independently of the connection count (§2-1.8.4, §2-1.9.3). The scalable design is therefore async connections plus a pool for verification. The program handles connections as async tasks that verify on a shared pool.
+@@@CODE
+@mode(host.scripted)
+
+struct SignedRequest {
+    conn: int;
+    body: string;
+    signature: int;
+}
+
+func sign(body: string, key: int): int {
+    var h = key;
+    for (part in body.split("&")) {
+        h = (h * 131 + part.length()) % 100003;
+    }
+    return h;
+}
+
+func verify(r: SignedRequest, key: int): bool {
+    return sign(r.body, key) == r.signature;
+}
+
+async func handleConnection(pool: ThreadPool, r: SignedRequest, key: int): Task[string] {
+    let ok: bool = await pool.run(func(): bool { return verify(r, key); });
+    return i"conn {$ r.conn $}: {$ if (ok) { "accepted" } else { "401 bad signature" } $}";
+}
+
+let KEY = 7919;
+let pool = ThreadPool.new(2);
+let requests = [
+    SignedRequest(conn = 1, body = "user=ana&amount=10", signature = sign("user=ana&amount=10", KEY)),
+    SignedRequest(conn = 2, body = "user=bo&amount=99", signature = 12345),
+    SignedRequest(conn = 3, body = "user=cy", signature = sign("user=cy", KEY)),
+];
+var tasks: list[Task[string]] = [];
+for (r in requests) {
+    tasks.push(handleConnection(pool, r, KEY));
+}
+for (t in tasks) {
+    println(await t);
+}
+pool.shutdown();
+@@@END
+
+@@@ROW fb112cb9-0978-5f91-8339-64384519a5e9
+@@@LOUP_TOPIC returning results from package threads: join, atomics or a collector
+@@@CHECK run
+@@@INSTRUCTION
+For an idiomatic image-statistics package, compare three ways for worker threads to hand results back: returning them through `ThreadHandle[T].join()`, adding into an `Atomic[int]`, and pushing into a `synchronized` collector. Implement all three for "count bright pixels".
+@@@EXPLANATION
+Returning through `join()` is the idiomatic default: each thread's result travels with the handle, nothing is shared, and exceptions arrive at the same place (§2-1.8.3). An `Atomic[int]` suits a single running total that observers may want to read before all threads finish; each update is one `fetchAdd` (§2-1.8.2), but the final value is only meaningful after every thread has been joined. A `synchronized class ... implements Sendable` collector suits structured results that arrive incrementally, at the cost of a lock per push (§3-2.4.13). All three need the threads to be joined before the result is complete. The program counts bright pixels in three image tiles each way.
+@@@CODE
+@mode(host.scripted)
+
+func brightCount(tile: list[int]): int {
+    return tile.filter(func(p: int) => p > 200).length();
+}
+
+synchronized class TileCounts implements Sendable {
+    var counts: list[int] = [];
+    pub modifier func add(n: int): void {
+        this.counts.push(n);
+    }
+    pub modifier func total(): int {
+        return this.counts.reduce(0, func(a: int, b: int) => a + b);
+    }
+}
+
+let TILES = [[255, 10, 220, 30], [201, 202, 5], [0, 0, 0, 250]];
+
+let viaJoin = TILES
+    .map(func(t: list[int]) => Thread.spawnWith(func(): int { return brightCount(t); }))
+    .map(func(h: ThreadHandle[int]) => h.join())
+    .reduce(0, func(a: int, b: int) => a + b);
+
+let atomicTotal = Atomic.new(0);
+var ts: list[Thread] = [];
+for (t in TILES) {
+    ts.push(Thread.spawn(func(): void { atomicTotal.fetchAdd(brightCount(t)); }));
+}
+for (t in ts) {
+    t.join();
+}
+
+let collector = TileCounts();
+var cs: list[Thread] = [];
+for (t in TILES) {
+    cs.push(Thread.spawn(func(): void { collector.add(brightCount(t)); }));
+}
+for (c in cs) {
+    c.join();
+}
+
+println(i"join results:    {$ viaJoin $} bright pixels");
+println(i"atomic total:    {$ atomicTotal.load() $} bright pixels");
+println(i"sync collector:  {$ collector.total() $} bright pixels");
+@@@END
+
+@@@ROW 026bb7d3-cbae-59f3-b9df-f27188f58664
+@@@LOUP_TOPIC Thread.spawn versus Thread.spawnWith and join semantics
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, at a low level, the difference between `Thread.spawn` and `Thread.spawnWith` and what `join()` does in each case, using a `log-compress` CLI where some threads only write compressed files and others must report the compressed size.
+@@@EXPLANATION
+`Thread.spawn(body)` takes a body that returns nothing and gives back a `Thread`; its `join()` returns `void`, so it is for work whose effect is all that matters, such as writing a file (§2-1.8.3). `Thread.spawnWith(body)` takes a body that returns a value of a `Sendable` type `T` and gives back a `ThreadHandle[T]`; its `join()` waits for the thread and returns that value. In both cases `join()` blocks the caller until the thread has finished, rethrows the body's exception if it threw, and may be called only once per handle. Bodies capture only `Sendable` values (§2-1.8.1). The program compresses logs with both kinds of thread.
+@@@CODE
+@mode(host.scripted)
+
+let written = Atomic.new(0);
+
+func compressedSize(text: string): int {
+    return text.length() / 3 + 20;
+}
+
+func writeCompressed(name: string, text: string): void {
+    written.fetchAdd(1);
+}
+
+let LOGS: dict[string, string] = {
+    "app.log": "INFO start INFO ready WARN slow",
+    "db.log": "INFO checkpoint INFO checkpoint"
+};
+
+var writers: list[Thread] = [];
+for (name in LOGS.keys()) {
+    let text = LOGS[name];
+    writers.push(Thread.spawn(func(): void { writeCompressed(name, text); }));
+}
+for (w in writers) {
+    w.join();
+}
+println(i"spawn: {$ written.load() $} files written (join returned nothing)");
+
+var sizers: list[(string, ThreadHandle[int])] = [];
+for (name in LOGS.keys()) {
+    let text = LOGS[name];
+    sizers.push((name, Thread.spawnWith(func(): int { return compressedSize(text); })));
+}
+for ((name, h) in sizers) {
+    println(i"spawnWith: {$ name $} -> {$ h.join() $} bytes (join returned the value)");
+}
+@@@END
+
+@@@ROW 0cabc69b-cdb1-52f5-9b3a-b62856bfe388
+@@@LOUP_TOPIC debugging thread failures through join
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to debug failures inside threads in a geodesy package, where a worker computing a great-circle distance throws for invalid coordinates. Where does the exception go, what information does the caller get, and why does that cost nothing when no error happens?
+@@@EXPLANATION
+An exception that escapes a `Thread.spawnWith` body is kept with the thread and rethrown by `join()` in the joining thread, with its original type and message (§2-1.8.3). Debugging therefore happens at the join site: catch the specific exception type there, and include the job's identity (here the city pair) in the exception message or fields so the report says which input failed. Nothing extra runs when no exception is thrown: `join()` simply returns the value. The common mistake is never joining a thread, which means its exception is never seen. The program computes three distances, one with an invalid latitude.
+@@@CODE
+@mode(host.scripted)
+
+class CoordinateError : Exception {}
+
+func approxDistanceKm(lat1: int, lon1: int, lat2: int, lon2: int): int {
+    for (lat in [lat1, lat2]) {
+        if (lat < -90 or lat > 90) {
+            throw CoordinateError(i"latitude {$ lat $} out of range");
+        }
+    }
+    let dLat = lat2 - lat1;
+    let dLon = lon2 - lon1;
+    return (dLat * dLat + dLon * dLon / 2) * 111 / 10;
+}
+
+struct Leg {
+    label: string;
+    lat1: int;
+    lon1: int;
+    lat2: int;
+    lon2: int;
+}
+
+let LEGS = [
+    Leg(label = "LIS-MAD", lat1 = 38, lon1 = -9, lat2 = 40, lon2 = -3),
+    Leg(label = "BAD-ROW", lat1 = 95, lon1 = 0, lat2 = 10, lon2 = 0),
+    Leg(label = "OSL-STO", lat1 = 59, lon1 = 10, lat2 = 59, lon2 = 18),
+];
+var hs: list[ThreadHandle[int]] = [];
+for (l in LEGS) {
+    hs.push(Thread.spawnWith(func(): int { return approxDistanceKm(l.lat1, l.lon1, l.lat2, l.lon2); }));
+}
+for (i in 0..LEGS.length()) {
+    try {
+        println(i"{$ LEGS[i].label $}: ~{$ hs[i].join() $} (scaled units)");
+    } catch (CoordinateError as e) {
+        println(i"{$ LEGS[i].label $}: failed in worker: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW 0cc9e6f6-507c-5ab0-9658-e3ae818ae0fd
+@@@LOUP_TOPIC how OS threads and async tasks relate
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, at a high level, how OS threads relate to async tasks in Loup, using an async insurance-quote validator that also needs heavy actuarial calculations. Can tasks start threads, can threads await tasks, and what is the bridge between the two?
+@@@EXPLANATION
+They are separate execution models (§2-1.8.3). Async tasks are cooperative units on an event loop, cheap to create and suited to waiting; OS threads are scheduled by the operating system and suited to CPU-bound work. A thread may not `await` a task, and an async task may not call `Thread.spawn` directly. The bridges run from async code to thread-parallel work: `ThreadPool.run` submits a closure to a pool of OS threads (§2-1.8.4), and `spawnBlocking` runs a closure on the runtime's blocking pool and returns a `Task[T]` (§2-1.9.3). In both, the closure must capture only `Sendable` values. The program validates quotes in async tasks and runs the actuarial calculation through a pool.
+@@@CODE
+@mode(host.scripted)
+
+struct QuoteRequest {
+    age: int;
+    sumInsured: int;
+}
+
+func actuarialPremium(q: QuoteRequest): int {
+    var risk = 0;
+    for (year in 0..30) {
+        risk = risk + (q.age + year) * 3 / 2;
+    }
+    return q.sumInsured / 1000 * risk / 100;
+}
+
+async func validateQuote(pool: ThreadPool, q: QuoteRequest): Task[string] {
+    if (q.age < 18 or q.age > 75) {
+        return i"age {$ q.age $}: not insurable online";
+    }
+    let premium: int = await pool.run(func(): int { return actuarialPremium(q); });
+    return i"age {$ q.age $}, sum {$ q.sumInsured $}: premium {$ premium $} per year";
+}
+
+let pool = ThreadPool.new(2);
+for (q in [
+    QuoteRequest(age = 34, sumInsured = 250000),
+    QuoteRequest(age = 80, sumInsured = 100000),
+    QuoteRequest(age = 52, sumInsured = 500000)
+]) {
+    println(await validateQuote(pool, q));
+}
+pool.shutdown();
+@@@END
+
+@@@ROW 0ff79db3-08fd-54b2-a443-3ad16bc29ca4
+@@@LOUP_TOPIC identifying threads in diagnostics with Thread.current
+@@@CHECK run
+@@@INSTRUCTION
+Explain the thread-identity features available for diagnostics in an imperative `thumbnailer` CLI: what `Thread.current()` gives me, what the `name` field holds, and how should my log lines identify which worker produced them?
+@@@EXPLANATION
+`Thread.current()` returns the `Thread` object for the thread that calls it, and its `name` field is an `Option[string]`, which may be `None` for threads that were never named (§2-1.8.3); read it with `?? "unnamed"` rather than assuming a value. Because a worker's name is not something the program controls through the spawn API, the dependable way to identify workers in logs is to pass each worker an explicit id (a plain `int`, which is `Sendable`) and include it in every line it produces. The program logs the main thread's name and has three workers produce log lines tagged with their worker ids.
+@@@CODE
+@mode(host.scripted)
+
+func describeCurrent(): string {
+    let me = Thread.current();
+    return me.name ?? "unnamed";
+}
+
+func thumbnailBatch(workerId: int, files: list[string]): list[string] {
+    return files.map(func(f: string) => i"[worker {$ workerId $}] {$ f $} -> thumbs/{$ f $}");
+}
+
+println(i"[{$ describeCurrent() $}] starting 3 workers");
+let batches = [["a.jpg", "b.jpg"], ["c.png"], ["d.webp", "e.jpg"]];
+var hs: list[ThreadHandle[list[string]]] = [];
+var id = 1;
+for (b in batches) {
+    let wid = id;
+    hs.push(Thread.spawnWith(func(): list[string] { return thumbnailBatch(wid, b); }));
+    id = id + 1;
+}
+for (h in hs) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW 1e1df442-f570-5b2e-8dcf-386ee7375346
+@@@LOUP_TOPIC per-thread memory cost and absorbing bursts with a pool
+@@@CHECK run
+@@@INSTRUCTION
+Teach me why OS threads are a memory concern on a high-concurrency web server and how a `ThreadPool` handles a burst of 500 slow-to-render requests without creating 500 threads. Use a PDF-invoice endpoint.
+@@@EXPLANATION
+Every OS thread reserves its own stack plus kernel structures, so a design that starts one thread per request consumes memory in proportion to the burst size, exactly when the server is busiest. A `ThreadPool` decouples the two: `ThreadPool.new(n)` creates `n` workers once, and each request submits its render with `run` and awaits the `Task[T]` it returns for the closure's result (§2-1.8.4). Thread memory then stays at `n` stacks however many requests arrive, and `pool.size()` documents the cap. Shut the pool down when the server stops; `run` after `shutdown()` is a `LifetimeError`. The program renders a burst of invoice requests on a pool of four and reports the memory-relevant numbers.
+@@@CODE
+@mode(host.scripted)
+
+func renderInvoice(id: int): int {
+    return 30000 + id % 7 * 1000;
+}
+
+let pool = ThreadPool.new(4);
+let BURST = 40;
+var bytes = 0;
+for (id in 0..BURST) {
+    let size: int = await pool.run(func(): int { return renderInvoice(id); });
+    bytes = bytes + size;
+}
+println(i"rendered {$ BURST $} invoices ({$ bytes $} bytes of PDF)");
+println(i"threads holding stacks: {$ pool.size() $} (not {$ BURST $})");
+pool.shutdown();
+@@@END

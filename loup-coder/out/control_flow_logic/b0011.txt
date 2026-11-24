@@ -1,0 +1,1450 @@
+@@@ROW c9d8388d-060c-55ea-a730-c0734abfc8f3
+@@@LOUP_TOPIC wrapping fallible async results in Result before combinators
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of an async geocoding batch where some lookups throw. Wrap each awaited call so it yields a `Result`, then use `filter` and `map` to split resolved coordinates from failures, with the failures listed by address at the end.
+@@@EXPLANATION
+An exception from one awaited call would abort the whole loop, so the wrapper catches it right at the `await` and turns it into an `Err` value (§1-6.9, §1-9.3). After that, the list of `(address, Result)` pairs is ordinary data: one `filter` keeps the `Ok` entries and a `map` with `match` extracts coordinates, while another `filter` collects the errors for the report. The async loop stays tiny and every address is accounted for. Each lookup is awaited before the next starts, so the results stay in address order.
+@@@CODE
+@mode(host.scripted)
+
+async func geocode(address: string): Task[(float, float)] {
+    if (address.contains("?")) {
+        throw RuntimeError(i"ambiguous address '{$ address $}'");
+    }
+    let h = address.length() as float;
+    return (40.0 + h / 10.0, -73.0 - h / 20.0);
+}
+
+async func safeGeocode(address: string): Task[Result[(float, float), string]] {
+    try {
+        return Ok(await geocode(address));
+    } catch (RuntimeError as e) {
+        return Err(e.message);
+    }
+}
+
+async func main(): Task[void] {
+    let addresses = ["12 Elm St", "Main St?", "400 Park Ave", "??", "1 Dock Rd"];
+    var results: list[(string, Result[(float, float), string])] = [];
+    for (a in addresses) {
+        results.push((a, await safeGeocode(a)));
+    }
+    let resolved = results
+        .filter(func(r: (string, Result[(float, float), string])) => match r.1 { Ok(_) => true, Err(_) => false })
+        .map(
+            func(r: (string, Result[(float, float), string])) => match r.1 {
+                Ok(p) => i"{$ r.0 $} -> {$ p $}", Err(_) => ""
+            }
+        );
+    let failed = results
+        .filter(func(r: (string, Result[(float, float), string])) => match r.1 { Ok(_) => false, Err(_) => true })
+        .map(func(r: (string, Result[(float, float), string])) => r.0);
+    for (line in resolved) {
+        println(line);
+    }
+    println(i"failed: {$ failed $}");
+}
+
+await main();
+@@@END
+
+@@@ROW ce667954-2dc9-58de-b550-4198ee78ac5d
+@@@LOUP_TOPIC fold over bytes with shifts (CRC-8)
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level example: compute the CRC-8 (polynomial 0x07) of a sensor packet with `fold`, where the per-byte step is itself a fold over the 8 bit positions. Then optimize by precomputing a 256-entry table with a comprehension and folding through the table instead.
+@@@EXPLANATION
+A CRC is a left fold over the bytes, with a state of one byte; each step XORs in the byte and runs eight shift-and-conditional-XOR rounds, which is itself a fold over the eight bit positions. The table-driven version computes those eight rounds once for every possible byte value with a comprehension, so the per-byte step becomes a single lookup: `table[crc ^ b]`. Masking with `& 0xFF` keeps the state in one byte because Loup's `int` is 64-bit. The program checks both versions agree and counts the inner rounds each one performs.
+@@@CODE
+@mode(host.scripted)
+
+let POLY = 0x07;
+
+func round(c: int): int {
+    return if ((c & 0x80) != 0) { ((c << 1) ^ POLY) & 0xFF } else { (c << 1) & 0xFF };
+}
+
+func crcByte(c: int): int {
+    return [0, 1, 2, 3, 4, 5, 6, 7].fold(c, func(acc: int, i: int) => round(acc));
+}
+
+func crcSlow(bytes: list[int]): int {
+    return bytes.fold(0, func(crc: int, b: int) => crcByte(crc ^ b));
+}
+
+let TABLE: list[int] = [crcByte(v) for v in 0..256];
+
+func crcFast(bytes: list[int]): int {
+    return bytes.fold(0, func(crc: int, b: int) => TABLE[crc ^ b]);
+}
+
+let packet = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39];
+println(i"crc slow = {$ crcSlow(packet) $}, fast = {$ crcFast(packet) $}");
+println(i"rounds per packet: slow {$ packet.length() * 8 $}, fast 0 (table of {$ TABLE.length() $} built once)");
+@@@END
+
+@@@ROW cf03e764-a164-5b55-8b78-6d6fe9cd9400
+@@@LOUP_TOPIC page-at-a-time serialization with map/join in async code
+@@@CHECK run
+@@@INSTRUCTION
+Show how an async export task can serialize a large audit log to NDJSON in pages of 100 records, awaiting a (simulated) upload per page, so it never holds the whole serialized output in memory at once.
+@@@EXPLANATION
+Scalability comes from bounding the working set: the task loops over page start offsets, slices one page (`records[start:start + PAGE]`, clamped at the end, §1-5.3), serializes it with `map` and `join("\n")`, and awaits the upload before moving on. Only one page of text exists at a time, while the per-record serialization stays a pure `map`. A final `reduce` over the per-page byte counts reports the total. The program exports 450 records in five pages.
+@@@CODE
+@mode(host.scripted)
+
+struct Audit {
+    id: int;
+    actor: string;
+    action: string;
+}
+
+let PAGE = 100;
+let records: list[Audit] = [Audit(id = i, actor = if (i % 3 == 0) {
+    "svc"
+} else {
+    "ana"
+}, action = if (i % 5 == 0) {
+    "delete"
+} else {
+    "read"
+}) for i in 0..450];
+
+let Q = "\"";
+
+func toJsonLine(a: Audit): string {
+    return i"{{$ Q $}id{$ Q $}:{$ a.id $},{$ Q $}actor{$ Q $}:{$ Q $}{$ a.actor $}{$ Q $}"
+        + i",{$ Q $}action{$ Q $}:{$ Q $}{$ a.action $}{$ Q $}}";
+}
+
+async func upload(page: int, body: string): Task[int] {
+    println(i"  uploaded page {$ page $} ({$ body.split("\n").length() $} lines)");
+    return body.length();
+}
+
+async func export(): Task[void] {
+    var sizes: list[int] = [];
+    var start = 0;
+    var page = 0;
+    while (start < records.length()) {
+        let body = records[start:start + PAGE].map(toJsonLine).join("\n");
+        sizes.push(await upload(page, body));
+        start = start + PAGE;
+        page = page + 1;
+    }
+    println(i"exported {$ records.length() $} records, {$ sizes.reduce(0, func(a: int, b: int) => a + b) $} bytes");
+}
+
+await export();
+@@@END
+
+@@@ROW ef3e3fea-bd41-5d11-96c9-5b5f22561c67
+@@@LOUP_TOPIC validating request headers with any/all and filter
+@@@CHECK run
+@@@INSTRUCTION
+On our high-traffic API edge, requests arrive with a list of `(name, value)` headers. Show a safe header validator built from combinators: names must be lowercase tokens, no header may exceed 8 KB, `host` must appear exactly once, and the response should name every offending header.
+@@@EXPLANATION
+Each rule is a predicate over a header, so `filter` collects every violator rather than stopping at the first, and `map` turns violators into messages. "Exactly once" is a count, computed with `filter(...).length()` on the name. The validator never indexes into the list by position and never mutates it, so malformed input cannot cause an out-of-range read or corrupt shared request state (§1-4.1.5). The program validates a clean and a hostile request.
+@@@CODE
+@mode(host.scripted)
+
+let MAX_VALUE = 8192;
+let TOKEN = "abcdefghijklmnopqrstuvwxyz0123456789-";
+
+func validName(n: string): bool {
+    return n.length() > 0 and n.chars().all(func(c: string) => TOKEN.contains(c));
+}
+
+func problems(headers: list[(string, string)]): list[string] {
+    let badNames = headers
+        .filter(func(h: (string, string)) => not validName(h.0))
+        .map(func(h: (string, string)) => i"bad name '{$ h.0 $}'");
+    let tooLong = headers
+        .filter(func(h: (string, string)) => h.1.length() > MAX_VALUE)
+        .map(func(h: (string, string)) => i"'{$ h.0 $}' value too long");
+    let hosts = headers.filter(func(h: (string, string)) => h.0 == "host").length();
+    let hostRule = if (hosts == 1) { [] } else { [i"expected one host header, got {$ hosts $}"] };
+    return badNames + tooLong + hostRule;
+}
+
+let clean = [("host", "api.example.com"), ("accept", "application/json"), ("x-request-id", "a1b2")];
+let hostile = [("Host", "evil"), ("host", "a"), ("host", "b"), ("cookie", "x".repeat(9000)), ("bad header", "1")];
+
+for (req in [clean, hostile]) {
+    let p = problems(req);
+    println(if (p.length() == 0) { "200 accepted" } else { i"400 rejected: {$ p.join("; ") $}" });
+}
+@@@END
+
+@@@ROW f13b3ffd-0a24-5371-b4fd-54a1c9c86262
+@@@LOUP_TOPIC parallelizing a map across threads (review example)
+@@@CHECK run
+@@@INSTRUCTION
+Code-review scenario: a PR replaces `scores.map(expensiveNormalize)` with a version that splits the list across four threads. Show what a correct version looks like in Loup, including how the reviewer can confirm the order of results is preserved and the output matches the single-threaded map.
+@@@EXPLANATION
+The parallel version is correct only if it is equivalent to the sequential `map`: same length, same order, same values. Splitting into contiguous slices, mapping each slice in its own `Thread.spawnWith` closure, and concatenating the joined results in creation order guarantees the order (§2-1.8). The reviewer's check is simply to compare against the sequential `map` element by element. The review is about correctness: the result must not depend on how the threads are scheduled.
+@@@CODE
+@mode(host.scripted)
+
+func expensiveNormalize(x: int): int {
+    var v = x;
+    for (i in 0..50) {
+        v = (v * 31 + i) % 1009;
+    }
+    return v;
+}
+
+func parallelMap(xs: list[int], f: fn(int): int, parts: int): list[int] {
+    let size = (xs.length() + parts - 1) // parts;
+    let handles = [k for k in 0..parts].map(
+        func(k: int) => Thread.spawnWith(func() => xs[k * size:(k + 1) * size].map(f))
+    );
+    return handles.reduce([], func(acc: list[int], h: ThreadHandle[list[int]]) => acc + h.join());
+}
+
+let scores = [(i * 37) % 997 for i in 0..403];
+let sequential = scores.map(expensiveNormalize);
+let parallel = parallelMap(scores, expensiveNormalize, 4);
+
+let sameLength = sequential.length() == parallel.length();
+let sameValues = sameLength and [i for i in 0..sequential.length()].all(func(i: int) => sequential[i] == parallel[i]);
+println(i"lengths {$ sequential.length() $}/{$ parallel.length() $}, identical: {$ sameValues $}");
+println(i"first five: {$ parallel[:5] $}");
+@@@END
+
+@@@ROW fcd16d2a-8b26-541e-aa4a-baa1c20b1c48
+@@@LOUP_TOPIC idiomatic validation chain reviewed against a manual loop
+@@@CHECK run
+@@@INSTRUCTION
+Here's a validation function from a pull request for a ride-sharing app. Show the idiomatic Loup version a reviewer would suggest, using `all`, `any` and `filter`, and demonstrate on sample trips that it validates the same way:
+
+```
+func tripOk(stops: list[int]): bool {
+    var ok = true;
+    for (i in 0..stops.length()) {
+        if (stops[i] < 0) { ok = false; }
+    }
+    if (stops.length() < 2) { ok = false; }
+    var dup = false;
+    for (i in 1..stops.length()) {
+        if (stops[i] == stops[i - 1]) { dup = true; }
+    }
+    return ok and not dup;
+}
+```
+@@@EXPLANATION
+The loop mixes three rules into shared flags and keeps scanning after the answer is known. Idiomatically each rule becomes one expression: `stops.length() >= 2`, `stops.all(func(s: int) => s >= 0)` for valid ids, and `not [i for i in 1..stops.length()].any(...)` for consecutive duplicates, combined with `and` so later rules are skipped once one fails (§1-5.1). Because `any` and `all` stop early, the idiomatic version also does less work. The program runs both versions over the same trips.
+@@@CODE
+@mode(host.scripted)
+
+func tripOkOld(stops: list[int]): bool {
+    var ok = true;
+    for (i in 0..stops.length()) {
+        if (stops[i] < 0) {
+            ok = false;
+        }
+    }
+    if (stops.length() < 2) {
+        ok = false;
+    }
+    var dup = false;
+    for (i in 1..stops.length()) {
+        if (stops[i] == stops[i - 1]) {
+            dup = true;
+        }
+    }
+    return ok and not dup;
+}
+
+func tripOk(stops: list[int]): bool {
+    let longEnough = stops.length() >= 2;
+    return longEnough
+        and stops.all(func(s: int) => s >= 0)
+        and not [i for i in 1..stops.length()].any(func(i: int) => stops[i] == stops[i - 1]);
+}
+
+let trips = [[4, 9, 2], [4], [4, -1, 7], [3, 3, 8], [], [1, 2, 1]];
+for (t in trips) {
+    println(i"{$ t $}: old={$ tripOkOld(t) $} new={$ tripOk(t) $}");
+}
+@@@END
+
+@@@ROW 006cdf3f-8654-5359-acc9-5ea608c10c66
+@@@LOUP_TOPIC unit-testing a fold-based CLI option parser
+@@@CHECK test
+@@@TEST_NAME cliopts
+@@@INSTRUCTION
+Write `loup test` unit tests for a CLI option parser that folds a list of arguments into an `Options` struct (`--jobs N`, `--dry-run`, positional targets). Cover the defaults, a combined invocation, and that an unknown flag raises a clear error.
+@@@EXPLANATION
+The parser is a `fold` over argument indexes with an `(Options, skipNext)` state, which is pure, so the tests can call it with literal lists and compare fields. Structs compare by value (§1-5.1), but checking individual fields gives clearer failure messages, so the tests use `expectEq` per field. The unknown-flag case uses `expectThrows` and inspects the returned exception's message. Each test is an arg-less `test_*` function, as `loup test` discovers them (testing reference §2).
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+struct Options {
+    jobs: int;
+    dryRun: bool;
+    targets: list[string];
+}
+
+func parse(argv: list[string]): Options {
+    let start = Options(jobs = 1, dryRun = false, targets = []);
+    let (opts, _) = [i for i in 0..argv.length()].fold((start, false),
+        func(st: (Options, bool), i: int): (Options, bool) {
+        let (o, skip) = st;
+        if (skip) {
+            return (o, false);
+        }
+        let a = argv[i];
+        if (a == "--dry-run") {
+            return (Options(jobs = o.jobs, dryRun = true, targets = o.targets), false);
+        }
+        if (a == "--jobs") {
+            return (Options(jobs = argv[i + 1].toInt(), dryRun = o.dryRun, targets = o.targets), true);
+        }
+        if (a.startsWith("--")) {
+            throw ValueError(i"unknown flag {$ a $}");
+        }
+        return (Options(jobs = o.jobs, dryRun = o.dryRun, targets = o.targets + [a]), false);
+    });
+    return opts;
+}
+
+func test_defaults(): void {
+    let o = parse([]);
+    expectEq(o.jobs, 1, "default jobs");
+    expectEq(o.dryRun, false, "default dry-run");
+    expectEq(o.targets.length(), 0, "no targets");
+}
+
+func test_combined(): void {
+    let o = parse(["build", "--jobs", "8", "--dry-run", "test"]);
+    expectEq(o.jobs, 8, "jobs");
+    expect(o.dryRun, "dry-run set");
+    expectEq(o.targets.join(","), "build,test", "targets in order");
+}
+
+func test_unknown_flag(): void {
+    let e = expectThrows(func(): void { parse(["--frobnicate"]); }, "unknown flag");
+    expect(e.message.contains("--frobnicate"), "message names the flag");
+}
+@@@END
+
+@@@ROW 312689da-5da0-5d21-bebf-509c44200cc8
+@@@LOUP_TOPIC testing that a parallel fold equals the sequential fold
+@@@CHECK test
+@@@TEST_NAME parsum
+@@@INSTRUCTION
+Our numeric library exposes `parallelSum(xs, parts)`, which folds chunks on threads and adds the partial sums. Write unit tests proving it matches the plain sequential fold for an empty list, a list shorter than the number of parts, and a list that doesn't divide evenly.
+@@@EXPLANATION
+The property worth testing is equivalence: whatever the chunking, the parallel fold must equal `xs.fold(0, +)`. The edge cases are where chunking code breaks: an empty list, fewer elements than parts (some chunks are empty, which slices handle by clamping, §1-5.3), and a remainder chunk. Each test spawns real threads through the function under test and compares integers with `expectEq`. The tests run with `loup test`, which discovers the arg-less `test_*` functions.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func parallelSum(xs: list[int], parts: int): int {
+    let size = (xs.length() + parts - 1) // parts;
+    if (size == 0) {
+        return 0;
+    }
+    let handles = [k for k in 0..parts].map(
+        func(k: int) => Thread.spawnWith(func() => xs[k * size:(k + 1) * size].fold(0, func(a: int, b: int) => a + b))
+    );
+    return handles.fold(0, func(a: int, h: ThreadHandle[int]) => a + h.join());
+}
+
+func sequentialSum(xs: list[int]): int {
+    return xs.fold(0, func(a: int, b: int) => a + b);
+}
+
+func test_empty(): void {
+    expectEq(parallelSum([], 4), 0, "empty list");
+}
+
+func test_fewer_elements_than_parts(): void {
+    let xs = [5, 7];
+    expectEq(parallelSum(xs, 4), sequentialSum(xs), "two elements, four parts");
+}
+
+func test_uneven_split(): void {
+    let xs = [i * 3 - 50 for i in 0..103];
+    expectEq(parallelSum(xs, 4), sequentialSum(xs), "103 elements, four parts");
+    expectEq(parallelSum(xs, 7), sequentialSum(xs), "103 elements, seven parts");
+}
+@@@END
+
+@@@ROW 45b32e97-1bcf-5b59-a08f-692bfa16b29e
+@@@LOUP_TOPIC testing an any/all-based CORS origin validator
+@@@CHECK test
+@@@TEST_NAME cors
+@@@INSTRUCTION
+Write tests for a CORS check used by our web server: `originAllowed(origin, patterns)` returns true if any pattern matches, where a pattern is either an exact origin or `*.example.com`. I also want a test asserting that a non-matching origin is rejected without evaluating patterns after a match is found.
+@@@EXPLANATION
+The function is a single `any` over the pattern list, so the tests check exact matches, wildcard matches, a lookalike domain that must be rejected, and an empty pattern list (`any` on an empty list is `false`). Short-circuiting is testable by passing a counting predicate through a second entry point that takes the matcher as a `fn` value; the test asserts the counter stops at the matching pattern (§1-4.1.5). Each test function is arg-less and named `test_*` for `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func matches(origin: string, pattern: string): bool {
+    if (pattern.startsWith("*.")) {
+        return origin.endsWith(pattern.substring(1, pattern.length()));
+    }
+    return origin == pattern;
+}
+
+func originAllowedWith(origin: string, patterns: list[string], m: fn(string, string): bool): bool {
+    return patterns.any(func(p: string) => m(origin, p));
+}
+
+func originAllowed(origin: string, patterns: list[string]): bool {
+    return originAllowedWith(origin, patterns, matches);
+}
+
+let PATTERNS = ["https://app.example.com", "*.example.com", "https://partner.io"];
+
+func test_exact_and_wildcard(): void {
+    expect(originAllowed("https://app.example.com", PATTERNS), "exact origin");
+    expect(originAllowed("https://cdn.example.com", PATTERNS), "wildcard origin");
+    expect(not originAllowed("https://example.com.evil.net", PATTERNS), "lookalike rejected");
+    expect(not originAllowed("https://partner.io", []), "empty list allows nothing");
+}
+
+var calls = 0;
+
+func test_stops_after_first_match(): void {
+    calls = 0;
+    let counting = func(o: string, p: string): bool {
+        global calls;
+        calls = calls + 1;
+        return matches(o, p);
+    };
+    expect(originAllowedWith("https://app.example.com", PATTERNS, counting), "allowed");
+    expectEq(calls, 1, "only the first pattern evaluated");
+}
+@@@END
+
+@@@ROW 76d38c05-2efb-5c01-8cf6-97227babdbcb
+@@@LOUP_TOPIC round-trip tests for map/join serialization
+@@@HOST_SIDE the encoder and decoder belong to the workstation calibration tool that prepares and reads back the export file; the board never parses text
+@@@CHECK test
+@@@TEST_NAME calib
+@@@INSTRUCTION
+Our calibration workstation tool exports a sensor board's calibration points as `"raw:value"` pairs joined with commas. Write unit tests for the `encode`/`decode` pair (both written with `map`): a round trip, an empty table, and decoding text with stray spaces.
+@@@EXPLANATION
+Round-trip tests catch the most common serializer bugs because any asymmetry between `encode` and `decode` shows up as a mismatch. The decoder uses `split`, `filter` to drop empty pieces and `map` to rebuild tuples, so the empty-table case checks that `""` decodes to an empty list rather than one bogus entry. Tuples compare by value with `==` (§1-5.1), so the test compares element pairs directly. The tests follow the `loup test` convention of arg-less `test_*` functions.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func encode(points: list[(int, int)]): string {
+    return points.map(func(p: (int, int)) => i"{$ p.0 $}:{$ p.1 $}").join(",");
+}
+
+func decode(text: string): list[(int, int)] {
+    return text.split(",")
+        .map(func(s: string) => s.trim())
+        .filter(func(s: string) => s.length() > 0)
+        .map(func(s: string): (int, int) {
+            let f = s.split(":");
+            return (f[0].trim().toInt(), f[1].trim().toInt());
+        });
+}
+
+func test_round_trip(): void {
+    let table = [(0, 0), (512, 1250), (1023, 2500)];
+    let back = decode(encode(table));
+    expectEq(back.length(), table.length(), "same length");
+    for (i in 0..table.length()) {
+        expect(back[i] == table[i], i"point {$ i $} survives");
+    }
+}
+
+func test_empty_table(): void {
+    expectEq(encode([]), "", "empty encodes to empty text");
+    expectEq(decode("").length(), 0, "empty text decodes to no points");
+}
+
+func test_stray_spaces(): void {
+    let back = decode(" 10 : 20 ,30:40, ");
+    expectEq(back.length(), 2, "two points");
+    expect(back[0] == (10, 20), "first point trimmed");
+}
+@@@END
+
+@@@ROW 8b47d41f-df89-59ff-9014-725b8e4b0155
+@@@LOUP_TOPIC testing a pure fold from several threads
+@@@CHECK test
+@@@TEST_NAME histogram
+@@@INSTRUCTION
+I want confidence that our latency `histogram(samples, bucketMs)` function is safe to call from several threads at once. Write tests that run it concurrently on the same input from three threads and check every result equals the single-threaded one, plus a basic bucket-count test.
+@@@EXPLANATION
+`histogram` is a `fold` that builds and returns a new `dict[int, int]`; it captures nothing mutable, so concurrent calls cannot interfere. The test spawns three threads with `Thread.spawnWith`, each computing the histogram of the same captured list (a value, so it is `Sendable`, §2-1.8.1), and compares each joined result against the sequential one, entry by entry. A separate test pins the bucketing arithmetic on a tiny input.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func histogram(samples: list[int], bucketMs: int): dict[int, int] {
+    return samples.fold(
+        {},
+        func(acc: dict[int, int], ms: int) => {**acc, ms // bucketMs: (acc.get(ms // bucketMs) ?? 0) + 1}
+    );
+}
+
+func sameHistogram(a: dict[int, int], b: dict[int, int]): bool {
+    return a.length() == b.length() and a.keys().all(func(k: int) => (b.get(k) ?? -1) == a[k]);
+}
+
+func test_buckets(): void {
+    let h = histogram([3, 9, 12, 19, 20, 45], 10);
+    expectEq(h[0], 2, "0-9 ms");
+    expectEq(h[1], 2, "10-19 ms");
+    expectEq(h[2], 1, "20-29 ms");
+    expectEq(h.get(3) ?? 0, 0, "30-39 ms empty");
+    expectEq(h[4], 1, "40-49 ms");
+}
+
+func test_concurrent_calls_agree(): void {
+    let samples = [(i * 7919) % 500 for i in 0..300];
+    let expected = histogram(samples, 25);
+    let handles = [0, 1, 2].map(func(n: int) => Thread.spawnWith(func() => histogram(samples, 25)));
+    for (h in handles) {
+        expect(sameHistogram(h.join(), expected), "thread result matches sequential");
+    }
+}
+@@@END
+
+@@@ROW a55da7e4-6d8b-531e-9be5-4b0bb10bfe89
+@@@LOUP_TOPIC testing a fold-based word-wrap helper
+@@@CHECK test
+@@@TEST_NAME wrap
+@@@INSTRUCTION
+Write unit tests for `wrap(text, width)`, a helper in our terminal UI that folds words into lines no longer than `width`. Test normal wrapping, a word longer than the width (it gets its own line), and that whitespace runs don't produce empty lines.
+@@@EXPLANATION
+The wrap function folds over the words with a `(lines, current)` accumulator: a word that fits is appended to the current line, otherwise the current line is flushed. That is classic imperative logic expressed as a fold, so the tests target its boundaries: exact fit, overflow, an over-long word, and repeated spaces (filtered out before folding). Comparing `join("|")` of the result gives readable failure messages. Each test is a `test_*` function run by `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func wrap(text: string, width: int): list[string] {
+    let words = text.split(" ").filter(func(w: string) => w.length() > 0);
+    let (lines, current) = words.fold(([], ""), func(st: (list[string], string), w: string): (list[string], string) {
+        let (done, cur) = st;
+        if (cur.length() == 0) {
+            return (done, w);
+        }
+        if (cur.length() + 1 + w.length() <= width) {
+            return (done, cur + " " + w);
+        }
+        return (done + [cur], w);
+    });
+    return if (current.length() > 0) { lines + [current] } else { lines };
+}
+
+func test_normal_wrapping(): void {
+    expectEq(wrap("the quick brown fox jumps", 10).join("|"), "the quick|brown fox|jumps", "wraps at 10");
+}
+
+func test_exact_fit(): void {
+    expectEq(wrap("abcd efgh", 9).join("|"), "abcd efgh", "exactly nine characters fits");
+}
+
+func test_long_word(): void {
+    expectEq(wrap("a supercalifragilistic word", 8).join("|"), "a|supercalifragilistic|word", "long word alone");
+}
+
+func test_whitespace_runs(): void {
+    expectEq(wrap("   spaced    out   ", 20).join("|"), "spaced out", "no empty lines");
+    expectEq(wrap("", 5).length(), 0, "empty text");
+}
+@@@END
+
+@@@ROW c26851d3-6d72-56e8-aa05-eaebc85ff478
+@@@LOUP_TOPIC testing a top-K selection built on filter/sort/slice
+@@@CHECK test
+@@@TEST_NAME topk
+@@@INSTRUCTION
+Our API gateway exposes "top 5 endpoints by error rate" computed with filter/sort/slice. Write tests that check the ranking on a known dataset, that endpoints with too few requests (under 100) are excluded, and that the caller's input list is not reordered by the function.
+@@@EXPLANATION
+`sort` works in place, so a top-K function must sort a copy; the third test pins that by checking the input order afterwards (a read-only parameter could not be sorted anyway, §3-2.4.9, so the function sorts the new list `filter` returns). Error rates are compared as integers per mille to avoid float equality. The tests cover ranking, the minimum-traffic filter and the slice bound when fewer than K endpoints qualify.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+struct Stat {
+    path: string;
+    requests: int;
+    errors: int;
+}
+
+func topErrorRates(stats: list[Stat], k: int): list[string] {
+    var eligible = stats.filter(func(s: Stat) => s.requests >= 100);
+    eligible.sort(func(a: Stat, b: Stat) => (b.errors * 1000 // b.requests) - (a.errors * 1000 // a.requests));
+    return eligible[:k].map(func(s: Stat) => s.path);
+}
+
+let STATS = [
+    Stat(path = "/a", requests = 1000, errors = 10),
+    Stat(path = "/b", requests = 200, errors = 40),
+    Stat(path = "/c", requests = 50, errors = 50),
+    Stat(path = "/d", requests = 500, errors = 100),
+    Stat(path = "/e", requests = 300, errors = 3),
+];
+
+func test_ranking(): void {
+    expectEq(topErrorRates(STATS, 2).join(","), "/b,/d", "highest rates first");
+}
+
+func test_low_traffic_excluded(): void {
+    let top = topErrorRates(STATS, 5);
+    expect(not top.contains("/c"), "/c has under 100 requests");
+    expectEq(top.length(), 4, "slice stops at eligible count");
+}
+
+func test_input_not_reordered(): void {
+    let before = STATS.map(func(s: Stat) => s.path).join(",");
+    topErrorRates(STATS, 3);
+    expectEq(STATS.map(func(s: Stat) => s.path).join(","), before, "input order unchanged");
+}
+@@@END
+
+@@@ROW c7a57571-2c0d-5038-97a4-0f54a2236782
+@@@LOUP_TOPIC testing a reduce-based invoice total
+@@@CHECK test
+@@@TEST_NAME invoice
+@@@INSTRUCTION
+Implement `invoiceTotal(lines)` concisely with `reduce` (quantity times unit price in cents, minus any per-line discount percent) and write the tests that should guard it in production: an ordinary invoice, an empty invoice, and rejection of a negative quantity.
+@@@EXPLANATION
+The function maps each line to its net cents and folds them with an explicit `0` start value, so an empty invoice totals zero without a special case (§1-4.1.5). Validation runs first with `any`, throwing `ValueError` for negative quantities, which the test asserts with `expectThrows`. Integer cents and integer percentage arithmetic keep the expected values exact.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+struct Line {
+    qty: int;
+    unitCents: int;
+    discountPct: int;
+}
+
+func invoiceTotal(lines: list[Line]): int {
+    if (lines.any(func(l: Line) => l.qty < 0)) {
+        throw ValueError("negative quantity");
+    }
+    return lines
+        .map(func(l: Line) => l.qty * l.unitCents * (100 - l.discountPct) // 100)
+        .reduce(0, func(sum: int, c: int) => sum + c);
+}
+
+func test_ordinary_invoice(): void {
+    let lines = [
+        Line(qty = 2, unitCents = 1500, discountPct = 0),
+        Line(qty = 1, unitCents = 9900, discountPct = 10),
+    ];
+    expectEq(invoiceTotal(lines), 3000 + 8910, "two lines with one discount");
+}
+
+func test_empty_invoice(): void {
+    expectEq(invoiceTotal([]), 0, "empty invoice");
+}
+
+func test_negative_quantity(): void {
+    let e = expectThrows(func(): void {
+        invoiceTotal([Line(qty = -1, unitCents = 100, discountPct = 0)]);
+    }, "negative qty");
+    expect(e.message.contains("negative"), "message explains");
+}
+@@@END
+
+@@@ROW d656931c-cab5-5eb1-8318-173f6843b94f
+@@@LOUP_TOPIC testing bit-packing of input states
+@@@LIB_NAME inputbank
+@@@CHECK test
+@@@INSTRUCTION
+On a tiny MCU we pack eight digital input states into one status byte and unpack them again. Implement `pack`/`inputOn` and write tests: all-off, all-on (must be 255), a mixed pattern with bit 0 as the first input, and a round trip over several bytes.
+@@@EXPLANATION
+The inputs live in a `unique class` over a fixed `buffer[bool, 8]`; `pack` loops over the eight positions OR-ing `1 << i` for each input that is on, and `inputOn(byte, i)` tests `(byte >> i) & 1`. The code is a `@mode(portable)` library compiled into the MCU firmware, and the `loup test` file imports the same source, so the tests exercise exactly what ships (§1-2.4.7). Pinning the bit order in a test (first input is bit 0) prevents an accidental reversal from slipping through, since a round trip alone would still pass if both directions were reversed; the all-on case checks the 255 boundary.
+@@@LIB
+@mode(portable)
+
+pub func inputOn(byte: int, i: int): bool {
+    return ((byte >> i) & 1) == 1;
+}
+
+pub unique class Inputs {
+    var states: buffer[bool, 8];
+
+    new() {}
+
+    pub modifier func set(i: int, on: bool): void {
+        this.states[i] = on;
+    }
+
+    pub func pack(): int {
+        var b = 0;
+        for (i in 0..8) {
+            if (this.states[i]) {
+                b = b | (1 << i);
+            }
+        }
+        return b;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from inputbank import (inputOn, Inputs);
+
+func packList(states: list[bool]): int {
+    let bank = Inputs();
+    for (i in 0..states.length()) {
+        bank.set(i, states[i]);
+    }
+    return bank.pack();
+}
+
+func test_all_off_and_on(): void {
+    expectEq(packList([false, false, false, false, false, false, false, false]), 0, "all off");
+    expectEq(packList([true, true, true, true, true, true, true, true]), 255, "all on");
+}
+
+func test_bit_order(): void {
+    expectEq(
+        packList([true, false, false, false, false, false, false, true]),
+        129,
+        "first input is bit 0, last is bit 7"
+    );
+    expectEq(packList([false, true, true]), 6, "short pattern");
+}
+
+func test_round_trip(): void {
+    for (byte in [0, 1, 37, 128, 200, 255]) {
+        let states: list[bool] = [inputOn(byte, i) for i in 0..8];
+        expectEq(packList(states), byte, i"round trip of {$ byte $}");
+    }
+    expect(inputOn(5, 0) and not inputOn(5, 1) and inputOn(5, 2), "unpack 5");
+}
+@@@END
+
+@@@ROW e0835c52-093f-5c49-ba46-c862c138c408
+@@@LOUP_TOPIC equivalence tests for a loop-to-comprehension refactor
+@@@CHECK test
+@@@TEST_NAME refactor
+@@@INSTRUCTION
+I refactored a page-table scanner from an explicit loop into a comprehension plus `reduce`. Write equivalence tests that run both the old and the new implementation on several inputs (including empty and all-invalid) and assert they agree.
+@@@EXPLANATION
+When a refactor should not change behaviour, the strongest cheap test keeps the old implementation in the test file as an oracle and compares outputs over a spread of inputs. Here both versions compute the number of present pages and the total of their frame numbers; the new one is a filtered comprehension (§1-5.2) followed by `reduce`. Empty and all-invalid inputs are the edge cases where loop and comprehension code most often diverge.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+let PRESENT = 0x1;
+
+func scanOld(entries: list[int]): (int, int) {
+    var count = 0;
+    var frames = 0;
+    for (e in entries) {
+        if ((e & PRESENT) != 0) {
+            count = count + 1;
+            frames = frames + (e >> 12);
+        }
+    }
+    return (count, frames);
+}
+
+func scanNew(entries: list[int]): (int, int) {
+    let frames = [e >> 12 for e in entries if (e & PRESENT) != 0];
+    return (frames.length(), frames.reduce(0, func(a: int, f: int) => a + f));
+}
+
+func test_agree_on_samples(): void {
+    let cases = [
+        [],
+        [0x2000, 0x4000],
+        [0x1001, 0x2001, 0x3000, 0xFF001],
+        [(i << 12) | (i % 2) for i in 0..64],
+    ];
+    for (c in cases) {
+        expectEq(scanNew(c), scanOld(c), i"entries {$ c.length() $}");
+    }
+}
+
+func test_all_invalid(): void {
+    expectEq(scanNew([0, 0x1000, 0x2000]), (0, 0), "no present pages");
+}
+@@@END
+
+@@@ROW e4cec4ba-2505-5989-909a-e8be3010bc81
+@@@LOUP_TOPIC testing a fold-based run-length encoder
+@@@HOST_SIDE the run-length encoder is part of the image packer that runs on the build machine, not on the device
+@@@CHECK test
+@@@TEST_NAME rle
+@@@INSTRUCTION
+During review of a run-length encoder for a firmware image packer, the reviewer asked for tests before approving. The encoder folds bytes into `(value, count)` runs with a maximum run of 255. Write the tests: simple runs, a run longer than 255 that must split, empty input, and decode(encode(x)) == x.
+@@@EXPLANATION
+The encoder's `fold` keeps the list of finished runs plus the current run; it starts a new run when the byte changes or the count hits 255. Those two conditions are exactly what the tests target, along with the empty input where the fold never sees a byte. The decoder is a flattening comprehension (`[v for (v, n) in runs for k in 0..n]`, §1-5.2), which makes the round-trip test easy. Comparing with `join` strings gives readable diffs.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func encode(bytes: list[int]): list[(int, int)] {
+    if (bytes.length() == 0) {
+        return [];
+    }
+    let (runs, cur) = bytes[1:].fold(([], (bytes[0], 1)),
+        func(st: (list[(int, int)], (int, int)), b: int): (list[(int, int)], (int, int)) {
+        let (done, run) = st;
+        if (b == run.0 and run.1 < 255) {
+            return (done, (run.0, run.1 + 1));
+        }
+        return (done + [run], (b, 1));
+    });
+    return runs + [cur];
+}
+
+func decode(runs: list[(int, int)]): list[int] {
+    return [v for (v, n) in runs for k in 0..n];
+}
+
+func test_simple_runs(): void {
+    let runs = encode([7, 7, 7, 0, 9, 9]);
+    expectEq(runs.length(), 3, "three runs");
+    expect(runs[0] == (7, 3) and runs[1] == (0, 1) and runs[2] == (9, 2), "run contents");
+}
+
+func test_long_run_splits(): void {
+    let runs = encode([0xFF for i in 0..300]);
+    expectEq(runs.length(), 2, "300 bytes split into two runs");
+    expect(runs[0] == (0xFF, 255) and runs[1] == (0xFF, 45), "split at 255");
+}
+
+func test_empty(): void {
+    expectEq(encode([]).length(), 0, "no runs");
+}
+
+func test_round_trip(): void {
+    let data = [(i // 7) % 3 for i in 0..120];
+    expectEq(decode(encode(data)).join(","), data.join(","), "decode(encode(x)) == x");
+}
+@@@END
+
+@@@ROW 00b8e596-82ce-5a64-9f6d-e949adf6a1d2
+@@@LOUP_TOPIC removing redundant passes from a combinator chain
+@@@CHECK run
+@@@INSTRUCTION
+Write a snippet for a review comment: given `orders.map(toCents).filter(func(c: int) => c > 0).map(func(c: int) => c * 2).reduce(0, add)`, show the leaner equivalent in Loup that does one traversal and builds no intermediate lists, and print both results so the reviewer can see they match.
+@@@EXPLANATION
+Every `map` and `filter` in Loup is eager and returns a new list (§1-4.1.5), so the original makes four traversals and three intermediate lists. All the steps are per-element, so they collapse into one `reduce` whose step converts, tests and accumulates: `if (c > 0) { acc + c * 2 } else { acc }`. This is not free in the sense of a compiler fusing the chain; it is the hand-fused version. The program prints both totals and the number of element visits each one makes.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    amount: string;
+}
+
+var visits = 0;
+
+func toCents(o: Order): int {
+    visits = visits + 1;
+    let parts = o.amount.split(".");
+    return parts[0].toInt() * 100 + parts[1].toInt();
+}
+
+func add(a: int, b: int): int {
+    return a + b;
+}
+
+let orders = [
+    Order(amount = "12.50"),
+    Order(amount = "0.00"),
+    Order(amount = "3.99"),
+    Order(amount = "-4.00"),
+    Order(amount = "20.01")
+];
+
+let chained = orders.map(toCents).filter(func(c: int) => c > 0).map(func(c: int) => c * 2).reduce(0, add);
+let chainedVisits = visits + orders.length() + 3 + 3;
+
+visits = 0;
+let fused = orders.reduce(0, func(acc: int, o: Order): int {
+    let c = toCents(o);
+    return if (c > 0) { acc + c * 2 } else { acc };
+});
+
+println(i"chained total {$ chained $}, about {$ chainedVisits $} element visits over 4 passes");
+println(i"fused total   {$ fused $}, {$ visits $} element visits over 1 pass");
+@@@END
+
+@@@ROW 0b612780-64dd-55c4-a66f-b1b8a199aa5d
+@@@LOUP_TOPIC validation rules as data checked with all/filter
+@@@CHECK run
+@@@INSTRUCTION
+Write a maintainable validator for a battery-pack configuration on a memory-limited BMS: cell count 4-16, cell voltages all within 2.8-4.25 V, and max imbalance under 50 mV. Rules should be a short list that the next engineer can extend, and the check must not copy the voltage list.
+@@@EXPLANATION
+Each rule is a `(name, fn(Pack): bool)` pair, so adding a rule is adding one line. The rule functions read the pack through read-only parameters and use `all` and `reduce` directly on `pack.cellsMv`, so no filtered copy of the voltages is created. `filter` over the rule list then names every failure. Voltages are integer millivolts to keep comparisons exact. The program validates one healthy and one unbalanced pack.
+@@@CODE
+@mode(host.scripted)
+
+struct Pack {
+    cellsMv: list[int];
+}
+
+func spread(p: Pack): int {
+    let lo = p.cellsMv.reduce(99999, func(m: int, v: int) => if (v < m) { v } else { m });
+    let hi = p.cellsMv.reduce(0, func(m: int, v: int) => if (v > m) { v } else { m });
+    return hi - lo;
+}
+
+let RULES: list[(string, fn(Pack): bool)] = [
+    ("cell count 4-16", func(p: Pack): bool { return p.cellsMv.length() >= 4 and p.cellsMv.length() <= 16; }),
+    ("cells 2800-4250 mV", func(p: Pack): bool { return p.cellsMv.all(func(v: int) => v >= 2800 and v <= 4250); }),
+    ("imbalance < 50 mV", func(p: Pack): bool { return spread(p) < 50; }),
+];
+
+func failures(p: Pack): list[string] {
+    return RULES.filter(func(r: (string, fn(Pack): bool)) => not r.1(p)).map(func(r: (string, fn(Pack): bool)) => r.0);
+}
+
+for (pack in [Pack(cellsMv = [3710, 3705, 3722, 3698]), Pack(cellsMv = [3710, 3600, 4300, 3698, 3701])]) {
+    let f = failures(pack);
+    println(if (f.length() == 0) { i"ok (spread {$ spread(pack) $} mV)" } else { i"FAIL: {$ f.join(", ") $}" });
+}
+@@@END
+
+@@@ROW 198f3b73-6ddb-503c-aeca-c2690f04b24e
+@@@LOUP_TOPIC bit-level folds: popcount and parity over a buffer
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level snippet that counts the total number of set bits in a 1 KB buffer and finds which bytes have odd parity, using `fold` with a per-byte popcount that clears the lowest set bit each step. Optimize the per-byte work with a 256-entry lookup built once.
+@@@EXPLANATION
+Kernighan's trick `v & (v - 1)` clears the lowest set bit, so a loop that applies it until zero runs once per set bit rather than eight times. Building a 256-entry table of those counts with a comprehension (§1-5.2) turns the per-byte work into one index, after which the buffer total is a single `fold` and the odd-parity positions are a filtered comprehension using `count & 1`. The program prints the total and the first few odd-parity offsets, and checks the table against the direct count.
+@@@CODE
+@mode(host.scripted)
+
+func popcount(b: int): int {
+    var v = b;
+    var n = 0;
+    while (v != 0) {
+        v = v & (v - 1);
+        n = n + 1;
+    }
+    return n;
+}
+
+let BITS: list[int] = [popcount(v) for v in 0..256];
+
+let buffer: list[int] = [((i * 73) ^ (i >> 2)) & 0xFF for i in 0..1024];
+
+let total = buffer.fold(0, func(acc: int, b: int) => acc + BITS[b]);
+let direct = buffer.fold(0, func(acc: int, b: int) => acc + popcount(b));
+let oddParity: list[int] = [i for i in 0..buffer.length() if (BITS[buffer[i]] & 1) == 1];
+
+println(i"set bits: {$ total $} (direct count agrees: {$ total == direct $})");
+println(i"odd-parity bytes: {$ oddParity.length() $}, first offsets {$ oddParity[:5] $}");
+@@@END
+
+@@@ROW 2487e617-8e0b-5160-9352-10716f9770c9
+@@@LOUP_TOPIC handling sentinel values in a one-pass summary
+@@@LIB_NAME adcscan
+@@@CHECK run
+@@@INSTRUCTION
+An ADC driver returns 0xFFF when a channel is disconnected. Write a low-level snippet that handles those sentinels: skip them, convert the remaining 12-bit counts to millivolts against a 3300 mV reference, and fold the result into min/max/average in one pass, reporting how many channels were dead.
+@@@EXPLANATION
+Sentinels are where conversion code goes wrong: averaging 0xFFF in with real readings would skew everything. The driver's scan is a `unique class` over a fixed `buffer[int, 8]`, and `summarize` makes one pass that skips sentinels, converts with `count * 3300 // 4095` in integers, and carries min, max, sum and the dead count, which is a fold written as a loop over the buffer. If every channel is dead it returns `Err(ScanError.AllDead(n))` instead of dividing by zero. The scan code is a `@mode(portable)` library, compiled into the driver and into this host harness, which only formats the result (§1-2.4.7).
+@@@LIB
+@mode(portable)
+
+pub let DEAD = 0xFFF;
+
+pub struct ScanStats {
+    pub minMv: int;
+    pub maxMv: int;
+    pub avgMv: int;
+    pub dead: int;
+}
+
+pub enum ScanError {
+    AllDead(channels: int),
+}
+
+pub func toMillivolts(count: int): int {
+    return count * 3300 // 4095;
+}
+
+pub unique class Scan {
+    var counts: buffer[int, 8];
+    pub var channels: int = 0;
+
+    new() {}
+
+    pub modifier func add(c: int): void {
+        if (this.channels < 8) {
+            this.counts[this.channels] = c;
+            this.channels = this.channels + 1;
+        }
+    }
+
+    pub func summarize(): Result[ScanStats, ScanError] {
+        var lo = 3300;
+        var hi = 0;
+        var sum = 0;
+        var live = 0;
+        for (i in 0..this.channels) {
+            let c = this.counts[i];
+            if (c == DEAD) {
+                continue;
+            }
+            let mv = toMillivolts(c);
+            lo = if (mv < lo) { mv } else { lo };
+            hi = if (mv > hi) { mv } else { hi };
+            sum = sum + mv;
+            live = live + 1;
+        }
+        if (live == 0) {
+            return Err(ScanError.AllDead(channels = this.channels));
+        }
+        return Ok(ScanStats(minMv = lo, maxMv = hi, avgMv = sum // live, dead = this.channels - live));
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from adcscan import (DEAD, ScanStats, ScanError, Scan);
+
+func report(raw: list[int]): void {
+    let scan = Scan();
+    for (c in raw) {
+        scan.add(c);
+    }
+    match scan.summarize() {
+        Ok(s) => println(
+            i"min {$ s.minMv $} mV, max {$ s.maxMv $} mV, avg {$ s.avgMv $} mV, dead channels {$ s.dead $}"
+        ),
+        Err(ScanError.AllDead(n)) => println(i"all {$ n $} channels dead"),
+    }
+}
+
+report([1024, DEAD, 2048, 4000, DEAD, 12]);
+report([DEAD, DEAD]);
+@@@END
+
+@@@ROW 2519573e-e070-5307-bd81-85661fb1cd9d
+@@@LOUP_TOPIC debug tracing of filter decisions with explain records
+@@@CHECK run
+@@@INSTRUCTION
+Write an idiomatic snippet for a `todo`-style CLI where `--debug` makes the task filter explain itself: for every task, print whether it was kept and which rule decided it, while the normal path stays a single `filter` call.
+@@@EXPLANATION
+Debug output should not change the logic, so the snippet computes a decision record per task with `map` (keep flag plus reason) only when debugging, and uses the plain predicate otherwise. Both paths share one `decide` function, which returns `(bool, string)`, so the explanation can never drift from the actual filter. The normal path is `tasks.filter(func(t: Task) => decide(t).0)`. The program runs once with debugging on and prints the kept tasks.
+@@@CODE
+@mode(host.scripted)
+
+struct Task {
+    title: string;
+    done: bool;
+    tags: list[string];
+}
+
+func decide(t: Task): (bool, string) {
+    if (t.done) {
+        return (false, "already done");
+    }
+    if (t.tags.contains("someday")) {
+        return (false, "tagged someday");
+    }
+    return (true, "open");
+}
+
+func visible(tasks: list[Task], debug: bool): list[Task] {
+    if (debug) {
+        let trace = tasks.map(func(t: Task) => (t.title, decide(t)));
+        for ((title, (keep, why)) in trace) {
+            println(i"  [debug] {$ title $}: {$ if (keep) { "keep" } else { "drop" } $} ({$ why $})");
+        }
+    }
+    return tasks.filter(func(t: Task) => decide(t).0);
+}
+
+let tasks = [
+    Task(title = "pay rent", done = false, tags = ["home"]),
+    Task(title = "learn oboe", done = false, tags = ["someday"]),
+    Task(title = "file taxes", done = true, tags = []),
+    Task(title = "fix bike", done = false, tags = []),
+];
+
+let shown = visible(tasks, true);
+println(i"showing: {$ shown.map(func(t: Task) => t.title).join(", ") $}");
+@@@END
+
+@@@ROW 254d8991-dbd7-5c0c-8b5b-cc95704ce5a4
+@@@LOUP_TOPIC imperative async loop with combinator post-processing
+@@@CHECK run
+@@@INSTRUCTION
+Write an async snippet that implements a polling loop for a home-automation hub: poll the thermostat until it reports a target reached or ten polls pass, recording every reading, then use map/filter to print the readings that were above the setpoint.
+@@@EXPLANATION
+A polling loop with a stop condition is imperative control flow, written as a `while` with `await` inside an `async func` (§2-1.1). Each reading is appended to a local list; once the loop ends the post-processing is pure: `filter` for readings above the setpoint and `map` to formatted strings. Keeping the loop free of reporting logic makes the stop condition easy to audit. Each poll is awaited before the next, so the readings are in time order.
+@@@CODE
+@mode(host.scripted)
+
+let SETPOINT = 21.0;
+var tick = 0;
+
+async func readThermostat(): Task[float] {
+    tick = tick + 1;
+    return 18.0 + tick as float * 0.7 - (if (tick % 3 == 0) { 1.0 } else { 0.0 });
+}
+
+async func pollUntilWarm(): Task[list[float]] {
+    var readings: list[float] = [];
+    var polls = 0;
+    var reached = false;
+    while (not reached and polls < 10) {
+        let t = await readThermostat();
+        readings.push(t);
+        polls = polls + 1;
+        reached = t >= SETPOINT + 1.0;
+    }
+    return readings;
+}
+
+let readings = await pollUntilWarm();
+let above = readings.filter(func(t: float) => t > SETPOINT).map(func(t: float) => i"{$ t $}C");
+println(i"{$ readings.length() $} polls: {$ readings $}");
+println(i"above setpoint: {$ above $}");
+@@@END
+
+@@@ROW 2692b0a8-6eb0-5ce5-b2dd-3f23124fc90e
+@@@LOUP_TOPIC per-thread debug summaries returned as values
+@@@LIB_NAME sensorchannel
+@@@CHECK run
+@@@INSTRUCTION
+Write a thread-safe snippet for debugging a multi-sensor embedded pipeline: two worker threads each filter and scale their sensor's samples, and instead of printing from inside the threads (which interleaves), each returns a small debug summary along with its data for the main thread to print in order.
+@@@EXPLANATION
+Printing from several threads interleaves output and makes logs hard to read; returning the debug information as part of the thread's result keeps it deterministic. The per-sensor processing is the device's code, a `unique class` over a fixed `buffer[int, 16]` in a `@mode(portable)` library (§1-2.4.7): it drops invalid (negative) samples, scales the rest and keeps a `Summary` struct of counts and the peak. In the host harness each worker returns `(list[int], Summary)`; tuples and structs of plain data are values, so they cross `join()` without any sharing (§2-1.8.1). The main thread formats the summaries in sensor order, since the device code itself never builds text, and then combines the data.
+@@@LIB
+@mode(portable)
+
+pub struct Summary {
+    pub received: int;
+    pub dropped: int;
+    pub peak: int;
+}
+
+pub unique class Channel {
+    var out: buffer[int, 16];
+    pub var count: int = 0;
+    pub let scale: int;
+    var received: int = 0;
+    var peak: int = 0;
+
+    new(scale: int) {
+        this.scale = scale;
+    }
+
+    pub modifier func feed(v: int): void {
+        this.received = this.received + 1;
+        if (v < 0 or this.count >= 16) {
+            return;
+        }
+        let s = v * this.scale;
+        this.out[this.count] = s;
+        this.count = this.count + 1;
+        if (s > this.peak) {
+            this.peak = s;
+        }
+    }
+
+    pub func at(i: int): int {
+        return this.out[i];
+    }
+
+    pub func summary(): Summary {
+        return Summary(received = this.received, dropped = this.received - this.count, peak = this.peak);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from sensorchannel import (Summary, Channel);
+
+func process(raw: list[int], scale: int): (list[int], Summary) {
+    let ch = Channel(scale);
+    for (v in raw) {
+        ch.feed(v);
+    }
+    var data: list[int] = [];
+    for (i in 0..ch.count) {
+        data.push(ch.at(i));
+    }
+    return (data, ch.summary());
+}
+
+func describe(name: string, s: Summary): string {
+    return i"{$ name $}: {$ s.received $} in, {$ s.dropped $} dropped, peak {$ s.peak $}";
+}
+
+let accelRaw = [12, -1, 15, 18, -1, 11];
+let gyroRaw = [3, 4, 4, -9, 5];
+
+let ta = Thread.spawnWith(func() => process(accelRaw, 10));
+let tg = Thread.spawnWith(func() => process(gyroRaw, 100));
+
+let (accelData, accelSummary) = ta.join();
+let (gyroData, gyroSummary) = tg.join();
+println(describe("accel", accelSummary));
+println(describe("gyro", gyroSummary));
+println(i"combined samples: {$ (accelData + gyroData).length() $}");
+@@@END
+
+@@@ROW 32526d64-5ab7-5c17-92ba-39f6f77e8f61
+@@@LOUP_TOPIC concise thread fan-out with map over handles
+@@@CHECK run
+@@@INSTRUCTION
+Write a concise snippet that manages a pool of four worker threads for a word-frequency job: spawn one thread per text with `map`, collect the per-text counts with another `map` over the handles, and merge them with `reduce`.
+@@@EXPLANATION
+Three combinator calls express the whole fan-out/fan-in: `texts.map(spawn)` creates the handles, `handles.map(join)` collects results in order, and `reduce` merges the per-text dictionaries. Each worker's closure captures only its own text, a value, so the spawn is allowed (§2-1.8.1). The merge uses the dict spread form to stay a pure fold. Joining in spawn order keeps the merge deterministic however the threads are scheduled.
+@@@CODE
+@mode(host.scripted)
+
+func countWords(text: string): dict[string, int] {
+    return text.toLowerCase().split(" ").filter(func(w: string) => w.length() > 0)
+        .reduce({}, func(acc: dict[string, int], w: string) => {**acc, w: (acc.get(w) ?? 0) + 1});
+}
+
+func merge(a: dict[string, int], b: dict[string, int]): dict[string, int] {
+    return b
+        .entries()
+        .reduce(a, func(acc: dict[string, int], e: (string, int)) => {**acc, e.0: (acc.get(e.0) ?? 0) + e.1});
+}
+
+let texts = ["the fox ran", "The dog ran far", "a fox and a dog", "far far away"];
+let handles = texts.map(func(t: string) => Thread.spawnWith(func() => countWords(t)));
+let totals = handles.map(func(h: ThreadHandle[dict[string, int]]) => h.join()).reduce({}, merge);
+
+println(totals);
+@@@END
+
+@@@ROW 3a3855cb-be64-5ae0-999a-8afd6b66f8e4
+@@@LOUP_TOPIC escaping during map-based serialization
+@@@CHECK run
+@@@INSTRUCTION
+Write a safe snippet that serializes environment variables for a container runtime into a shell `export` script: names must match `[A-Z_][A-Z0-9_]*` (others are rejected, not silently dropped), and values are single-quoted with embedded quotes escaped.
+@@@EXPLANATION
+Serializing into a shell script is an injection risk, so the snippet validates every name with `all` over its characters and quotes every value. Invalid names are collected with `filter` and reported, and the function returns a `Result` so a caller cannot ignore them (§1-9.3). The quoting rule for single-quoted shell strings replaces `'` with `'\''`. Once validated, the script itself is a `map` to `export` lines plus `join`.
+@@@CODE
+@mode(host.scripted)
+
+let FIRST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+let REST = FIRST + "0123456789";
+
+func validName(n: string): bool {
+    return n.length() > 0 and FIRST.contains(n[0]) and n.chars().all(func(c: string) => REST.contains(c));
+}
+
+func shellQuote(v: string): string {
+    return "'" + v.replace("'", "'\\''") + "'";
+}
+
+func exportScript(env: list[(string, string)]): Result[string, string] {
+    let bad = env.filter(func(kv: (string, string)) => not validName(kv.0)).map(func(kv: (string, string)) => kv.0);
+    if (bad.length() > 0) {
+        return Err(i"invalid names: {$ bad $}");
+    }
+    return Ok(env.map(func(kv: (string, string)) => i"export {$ kv.0 $}={$ shellQuote(kv.1) $}").join("\n"));
+}
+
+let good = [("APP_ENV", "prod"), ("GREETING", "it's fine; rm -rf /"), ("PORT", "8080")];
+let bad = [("PATH", "/bin"), ("1BAD", "x"), ("lower", "y")];
+
+for (env in [good, bad]) {
+    match exportScript(env) {
+        Ok(script) => println(script),
+        Err(why) => println(i"refused: {$ why $}"),
+    }
+}
+@@@END
+
+@@@ROW 4043cef1-edac-5c05-8791-4f6c0a1f3e3b
+@@@LOUP_TOPIC serialization helpers composed with map in async handlers
+@@@CHECK run
+@@@INSTRUCTION
+Write a maintainable async handler that loads a user's playlists (awaited) and serializes them to a compact text format, `name|track1;track2`, with the per-playlist and per-track formatting split into small named functions used by `map`.
+@@@EXPLANATION
+Splitting serialization into `formatTrack` and `formatPlaylist` functions keeps each format rule in one place, and passing them by name to `map` keeps the handler readable. The async part is only the load (`await`), after which serialization is synchronous and pure. Separators inside names are escaped by the track formatter so the format stays parseable. The program serializes two playlists for one user.
+@@@CODE
+@mode(host.scripted)
+
+struct Playlist {
+    name: string;
+    tracks: list[string];
+}
+
+func escape(s: string): string {
+    return s.replace("|", "/").replace(";", ",");
+}
+
+func formatTrack(t: string): string {
+    return escape(t.trim());
+}
+
+func formatPlaylist(p: Playlist): string {
+    return escape(p.name) + "|" + p.tracks.map(formatTrack).join(";");
+}
+
+async func loadPlaylists(user: string): Task[list[Playlist]] {
+    return [
+        Playlist(name = i"{$ user $} focus", tracks = ["Rain; Pt 1", " Deep Work ", "Hum"]),
+        Playlist(name = "gym|mix", tracks = ["Run", "Lift"]),
+    ];
+}
+
+async func handle(user: string): Task[string] {
+    let lists = await loadPlaylists(user);
+    return lists.map(formatPlaylist).join("\n");
+}
+
+println(await handle("kai"));
+@@@END
+
+@@@ROW 52ade1bc-4616-5597-b85a-cb6ae38df110
+@@@LOUP_TOPIC Option-returning lookups mapped safely
+@@@CHECK run
+@@@INSTRUCTION
+In review I found `ids.map(func(id: int) => users[id].email)` which throws a KeyError for unknown ids. Write the safe implementation: map ids to `Option[string]` with `get`, report unknown ids, and return only the known emails.
+@@@EXPLANATION
+`users[id]` throws `KeyError` for a missing key, whereas `users.get(id)` returns an `Option` (§1-4.1.5), so mapping through `get` turns a crash into data. `Option.map` projects the email without unwrapping (`users.get(id).map(func(u: User) => u.email)`). Then a `reduce` that `match`es each `Option` keeps the known emails, and a separate comprehension lists the unknown ids. The program shows the unsafe version throwing first.
+@@@CODE
+@mode(host.scripted)
+
+struct User {
+    name: string;
+    email: string;
+}
+
+let users: dict[int, User] = {
+    1: User(name = "Ana", email = "ana@corp.io"),
+    4: User(name = "Bo", email = "bo@corp.io"),
+};
+
+let ids = [1, 2, 4, 9];
+
+try {
+    println(ids.map(func(id: int) => users[id].email));
+} catch (KeyError as e) {
+    println(i"unsafe version: {$ e.message $}");
+}
+
+let maybeEmails = ids.map(func(id: int) => users.get(id).map(func(u: User) => u.email));
+let emails = maybeEmails.reduce([], func(acc: list[string], m: Option[string]): list[string] {
+    return match m {
+        Some(email) => acc + [email],
+        None => acc,
+    };
+});
+let unknown = [ids[i] for i in 0..ids.length() if maybeEmails[i].is_none()];
+
+println(i"emails: {$ emails $}");
+println(i"unknown ids: {$ unknown $}");
+@@@END
+
+@@@ROW 583a561c-a50b-5bb2-9532-878fc592318a
+@@@LOUP_TOPIC refactoring nested conditionals in a loop into a pipeline
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this rate-limit sweep from our web server into a robust combinator pipeline, keeping the behaviour identical (and prove it):
+
+```
+var expired: list[string] = [];
+for (k in buckets.keys()) {
+    let b = buckets[k];
+    if (b.tokens >= b.capacity) {
+        if (now - b.lastSeen > 600) {
+            expired.push(k);
+        }
+    }
+}
+```
+@@@EXPLANATION
+The loop selects keys of full, idle buckets. Iterating `entries()` instead of `keys()` plus a lookup removes the second dict access, which also removes a `KeyError` risk if the code is ever changed to iterate a different key list. A `filter` with both conditions joined by `and` and a `map` to the key replace the nesting. The program runs the original and the refactored sweep and compares their results.
+@@@CODE
+@mode(host.scripted)
+
+struct Bucket {
+    tokens: int;
+    capacity: int;
+    lastSeen: int;
+}
+
+let now = 10000;
+let buckets = {
+    "10.0.0.1": Bucket(tokens = 10, capacity = 10, lastSeen = 9000),
+    "10.0.0.2": Bucket(tokens = 3, capacity = 10, lastSeen = 1000),
+    "10.0.0.3": Bucket(tokens = 20, capacity = 20, lastSeen = 9800),
+    "10.0.0.4": Bucket(tokens = 5, capacity = 5, lastSeen = 200),
+};
+
+var expired: list[string] = [];
+for (k in buckets.keys()) {
+    let b = buckets[k];
+    if (b.tokens >= b.capacity) {
+        if (now - b.lastSeen > 600) {
+            expired.push(k);
+        }
+    }
+}
+
+let refactored = buckets.entries()
+    .filter(func(e: (string, Bucket)) => e.1.tokens >= e.1.capacity and now - e.1.lastSeen > 600)
+    .map(func(e: (string, Bucket)) => e.0);
+
+println(i"loop:     {$ expired $}");
+println(i"pipeline: {$ refactored $}");
+println(i"identical: {$ expired.join(",") == refactored.join(",") $}");
+@@@END
+
+@@@ROW 66c18af2-a7b1-5013-bfaf-3703b335a558
+@@@LOUP_TOPIC generic parallel map-reduce helper
+@@@CHECK run
+@@@INSTRUCTION
+Write an extensible `parallelMapReduce[T, R]` helper: it takes a list, a mapper `fn(T): R`, a combiner `fn(R, R): R`, an identity value and a thread count, and returns the combined result. Use it for two different jobs to show it's reusable.
+@@@EXPLANATION
+Generic type parameters make the helper independent of the element and result types (§1-12), and passing the mapper, combiner and identity as arguments makes it extensible without editing it. Each thread maps and folds its slice with the identity as the starting value, and the coordinator folds the partial results with the same combiner, which is correct whenever the combiner is associative and the identity is neutral. The program uses it for a sum of squares and for the longest word.
+@@@CODE
+@mode(host.scripted)
+
+func parallelMapReduce[T, R](xs: list[T], mapper: fn(T): R, combine: fn(R, R): R, identity: R, threads: int): R {
+    let size = (xs.length() + threads - 1) // threads;
+    if (size == 0) {
+        return identity;
+    }
+    var handles: list[ThreadHandle[R]] = [];
+    for (k in 0..threads) {
+        let slice = xs[k * size:(k + 1) * size];
+        handles.push(Thread.spawnWith(func() => slice.map(mapper).reduce(identity, combine)));
+    }
+    return handles.map(func(h: ThreadHandle[R]) => h.join()).reduce(identity, combine);
+}
+
+let nums = [i for i in 1..101];
+let sumSquares = parallelMapReduce(nums, func(n: int) => n * n, func(a: int, b: int) => a + b, 0, 4);
+println(i"sum of squares 1..100: {$ sumSquares $}");
+
+let words = "parallel helpers stay small when the combiner is associative".split(" ");
+let longest = parallelMapReduce(
+    words,
+    func(w: string) => w,
+    func(a: string, b: string) => if (b.length() > a.length()) { b } else { a },
+    "",
+    3
+);
+println(i"longest word: {$ longest $}");
+@@@END

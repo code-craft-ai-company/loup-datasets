@@ -1,0 +1,1583 @@
+@@@ROW bba8851d-598f-5455-8c5a-abbefb7f4a91
+@@@LOUP_TOPIC per-thread bool predicates combined after join
+@@@CHECK run
+@@@INSTRUCTION
+Our CDN edge logs 12 requests per shard and we want to know, per shard, whether every response was cacheable (GET, status 200, no `Cache-Control: no-store`). Teach me how Loup boolean expressions work when the evaluation is parallelized: two threads, one per shard, each returning its verdict.
+@@@EXPLANATION
+A cacheability rule is a single `and` chain over comparisons, and in Loup every operand must be a `bool` (§1-5.1), so `entry.status == 200` can never be shortened to a truthy `entry.status`. Running the rule in parallel is safe because each thread only reads its shard and returns its count of cacheable entries, an `int` value, through `Thread.spawnWith`; `join()` hands back a copy, so nothing is shared. The coordinator compares each count with the shard size and combines the shard verdicts with `and`. The verdict does not depend on how the threads are scheduled.
+@@@CODE
+@mode(host.scripted)
+
+struct LogEntry {
+    method: string;
+    status: int;
+    noStore: bool;
+}
+
+func cacheable(e: LogEntry): bool {
+    return e.method == "GET" and e.status == 200 and not e.noStore;
+}
+
+func shard(seed: int): list[LogEntry] {
+    var out: list[LogEntry] = [];
+    for (i in 0..12) {
+        let method = if ((i + seed) % 5 == 0) { "POST" } else { "GET" };
+        let status = if ((i * seed) % 7 == 3) { 404 } else { 200 };
+        out.push(LogEntry(method = method, status = status, noStore = i == 11 and seed == 2));
+    }
+    return out;
+}
+
+let shards = [shard(1), shard(2)];
+var handles: list[ThreadHandle[int]] = [];
+for (s in shards) {
+    handles.push(Thread.spawnWith(func() => s.filter(func(e: LogEntry) => cacheable(e)).length()));
+}
+
+var everyShardClean = true;
+for (i in 0..handles.length()) {
+    let good = handles[i].join();
+    let clean = good == shards[i].length();
+    println(i"shard {$ i $}: {$ good $}/{$ shards[i].length() $} cacheable, clean={$ clean $}");
+    everyShardClean = everyShardClean and clean;
+}
+println(i"all shards fully cacheable: {$ everyShardClean $}");
+@@@END
+
+@@@ROW d4e5f4ba-8925-5b0f-bafd-c0d70b85259c
+@@@LOUP_TOPIC if expressions over boolean conditions
+@@@CHECK run
+@@@INSTRUCTION
+This conditional-GET handler in our web framework assigns a `var status` in five different branches. Explain how Loup's `if` works as an expression and refactor the handler so the 200-vs-304 decision is a single high-level boolean expression feeding one `let`.
+
+```
+var status = 200;
+if (etagMatches) { if (not forceRefresh) { status = 304; } }
+if (modifiedSinceOk) { if (not forceRefresh) { if (not etagPresent) { status = 304; } } }
+```
+@@@EXPLANATION
+An `if`/`else` chain in Loup is also an expression: each branch yields its last expression and the `else` is mandatory in value position (§1-5.4). That lets you compute the boolean once, `notModified = not forceRefresh and (etagMatches or (not etagPresent and modifiedSinceOk))`, and then bind `status` with `let`. The state is now immutable, there is no branch that forgets to assign, and the rule reads like the HTTP spec. The program runs the original nested version and the refactor side by side over every combination of inputs and confirms they agree.
+@@@CODE
+@mode(host.scripted)
+
+func nestedStatus(etagPresent: bool, etagMatches: bool, modifiedSinceOk: bool, forceRefresh: bool): int {
+    var status = 200;
+    if (etagMatches) {
+        if (not forceRefresh) {
+            status = 304;
+        }
+    }
+    if (modifiedSinceOk) {
+        if (not forceRefresh) {
+            if (not etagPresent) {
+                status = 304;
+            }
+        }
+    }
+    return status;
+}
+
+func refactoredStatus(etagPresent: bool, etagMatches: bool, modifiedSinceOk: bool, forceRefresh: bool): int {
+    let notModified = not forceRefresh and (etagMatches or (not etagPresent and modifiedSinceOk));
+    let status = if (notModified) { 304 } else { 200 };
+    return status;
+}
+
+var mismatches = 0;
+var cases = 0;
+for (bits in 0..16) {
+    let present = (bits & 8) != 0;
+    let matches = present and (bits & 4) != 0;
+    let since = (bits & 2) != 0;
+    let force = (bits & 1) != 0;
+    let a = nestedStatus(present, matches, since, force);
+    let b = refactoredStatus(present, matches, since, force);
+    cases = cases + 1;
+    if (a != b) {
+        mismatches = mismatches + 1;
+    }
+}
+println(i"compared {$ cases $} cases, mismatches: {$ mismatches $}");
+println(i"etag hit: {$ refactoredStatus(true, true, false, false) $}");
+println(i"forced refresh: {$ refactoredStatus(true, true, true, true) $}");
+println(i"date only: {$ refactoredStatus(false, false, true, false) $}");
+@@@END
+
+@@@ROW df2198c8-4429-51f3-89f8-5aac7f1e05e8
+@@@LOUP_TOPIC boolean gates orchestrating a pipeline
+@@@CHECK run
+@@@INSTRUCTION
+I run the release pipeline at a payments company. A canary is promoted when error rate is under 0.5%, p99 latency under 300 ms and at least 1,000 requests were observed, unless someone sets a manual hold; a manual "force" overrides everything except a failing smoke test. Explain how to express gates like this concisely with Loup's boolean operators and walk three canaries through it.
+@@@EXPLANATION
+Each gate is a named `bool`, and the orchestration rule is a short expression over the names: `smokeOk and (force or (healthy and not hold))`. Loup evaluates `and`/`or` left to right with short-circuiting (§1-5.1), and `and` binds tighter than `or`, so the parentheses here document intent rather than change it. Floats and ints are never mixed implicitly (`E_NUMERIC_TYPE_MISMATCH`), which is why the error rate is computed with `as float`. The program prints each gate and the final decision so an on-call engineer can see why a canary stalled.
+@@@CODE
+@mode(host.scripted)
+
+struct Canary {
+    name: string;
+    requests: int;
+    errors: int;
+    p99Ms: int;
+    smokeOk: bool;
+    hold: bool;
+    force: bool;
+}
+
+func decide(c: Canary): string {
+    let errorRate = (c.errors as float) / (c.requests as float);
+    let enoughTraffic = c.requests >= 1000;
+    let healthy = enoughTraffic and errorRate < 0.005 and c.p99Ms < 300;
+    let promote = c.smokeOk and (c.force or (healthy and not c.hold));
+    println(i"  traffic={$ enoughTraffic $} healthy={$ healthy $}"
+        + i" hold={$ c.hold $} force={$ c.force $} smoke={$ c.smokeOk $}");
+    return if (promote) { "PROMOTE" } else { "WAIT" };
+}
+
+let canaries = [
+    Canary(
+        name = "checkout-v42",
+        requests = 5200,
+        errors = 11,
+        p99Ms = 240,
+        smokeOk = true,
+        hold = false,
+        force = false
+    ),
+    Canary(name = "refunds-v7", requests = 800, errors = 0, p99Ms = 120, smokeOk = true, hold = false, force = true),
+    Canary(name = "ledger-v3", requests = 9000, errors = 2, p99Ms = 180, smokeOk = false, hold = false, force = true),
+];
+
+for (c in canaries) {
+    println(c.name);
+    println(i"  -> {$ decide(c) $}");
+}
+@@@END
+
+@@@ROW 14a439d2-92f6-5c98-8df5-5366082327d8
+@@@LOUP_TOPIC bool-only conditions catching refactor mistakes
+@@@CHECK run
+@@@INSTRUCTION
+We refactored a thread worker that scans log archives: it used to return `bool` (found an error or not) and now returns the number of errors found. In C the call sites `if (scan(part))` would keep compiling. How does Loup's refusal to treat integers as booleans make this kind of refactor robust, especially when results come back from several threads?
+@@@EXPLANATION
+Loup requires the condition of `if` and `while`, and every operand of `and`/`or`/`not`, to be a `bool` (§1-6.3, §1-5.1). When a function's return type changes from `bool` to `int`, every `if (scan(part))` becomes the compile error "if condition must be 'bool', found 'int'", so the compiler lists each call site you must revisit instead of letting them silently mean "non-zero". The fixed call sites state the intent, `scan(part) > 0`, and threshold variants such as `> 2` become possible. The program shows the refactored worker returning counts from threads and the explicit comparisons that replaced the old truthy checks.
+@@@CODE
+@mode(host.scripted)
+
+# Before the refactor:  func scan(lines: list[string]): bool
+# After the refactor the old call site no longer compiles:
+#   if (h.join()) { ... }   -> error: if condition must be 'bool', found 'int'
+
+func scan(lines: list[string]): int {
+    var errors = 0;
+    for (line in lines) {
+        if (line.startsWith("ERROR")) {
+            errors = errors + 1;
+        }
+    }
+    return errors;
+}
+
+let archives = [
+    ["INFO boot", "INFO ready"],
+    ["ERROR disk", "INFO retry", "ERROR disk"],
+    ["WARN slow", "ERROR auth", "ERROR auth", "ERROR auth"],
+];
+
+var handles: list[ThreadHandle[int]] = [];
+for (a in archives) {
+    handles.push(Thread.spawnWith(func() => scan(a)));
+}
+
+for (i in 0..handles.length()) {
+    let count = handles[i].join();
+    let anyErrors = count > 0;
+    let page = count > 2;
+    println(i"archive {$ i $}: errors={$ count $} anyErrors={$ anyErrors $} pageOnCall={$ page $}");
+}
+@@@END
+
+@@@ROW 1a2f3398-129d-50a6-b078-5f1bddf5134e
+@@@LOUP_TOPIC serializing bool values across threads
+@@@CHECK run
+@@@INSTRUCTION
+Several worker threads in our telemetry agent each decide whether a host is "degraded" and the main thread writes the verdicts into a compact status line like `web1:1 web2:0 db1:1`. How does Loup keep this safe, both in moving the booleans between threads and in turning them into text and back without ambiguity?
+@@@EXPLANATION
+A `bool` is a value, so returning it from a `Thread.spawnWith` closure copies it into the handle, and Loup's `Sendable` rules (§2-1.8.1) reject the unsafe alternative of letting threads mutate a shared, unlocked object. Serializing is explicit because there is no implicit conversion between `bool` and `int` or `string`: an `if` expression maps `true` to `"1"` and a `match` on the text maps back, with a `_` arm that throws on anything else. The program round-trips the status line and shows that a corrupted field is rejected loudly instead of being read as `false`.
+@@@CODE
+@mode(host.scripted)
+
+struct HostStats {
+    name: string;
+    cpuPercent: int;
+    diskFreeMb: int;
+}
+
+func degraded(h: HostStats): bool {
+    return h.cpuPercent > 90 or h.diskFreeMb < 500;
+}
+
+func encode(flag: bool): string {
+    return if (flag) { "1" } else { "0" };
+}
+
+func decode(text: string): bool {
+    return match text {
+        "1" => true,
+        "0" => false,
+        _ => throw ValueError(i"bad flag '{$ text $}'"),
+    };
+}
+
+let hosts = [
+    HostStats(name = "web1", cpuPercent = 95, diskFreeMb = 8000),
+    HostStats(name = "web2", cpuPercent = 40, diskFreeMb = 9000),
+    HostStats(name = "db1", cpuPercent = 30, diskFreeMb = 120),
+];
+
+var handles: list[ThreadHandle[bool]] = [];
+for (h in hosts) {
+    handles.push(Thread.spawnWith(func() => degraded(h)));
+}
+var fields: list[string] = [];
+for (i in 0..hosts.length()) {
+    fields.push(i"{$ hosts[i].name $}:{$ encode(handles[i].join()) $}");
+}
+let line = fields.join(" ");
+println(line);
+
+for (field in (line + " cache1:y").split(" ")) {
+    let parts = field.split(":");
+    try {
+        println(i"{$ parts[0] $} degraded={$ decode(parts[1]) $}");
+    } catch (ValueError as e) {
+        println(i"{$ parts[0] $}: rejected ({$ e.message $})");
+    }
+}
+@@@END
+
+@@@ROW 1e340d5b-60eb-5a56-bba7-5d0363035b2c
+@@@LOUP_TOPIC fixed-width integer flags (uint16) with bitwise operators
+@@@CHECK run
+@@@INSTRUCTION
+On a wearable with a few kilobytes of RAM, each of 500 stored heartbeat samples carries 10 status flags. How do Loup's fixed-width integer types and bitwise operators help optimize the memory spent on those flags, and what has to be written explicitly because Loup won't mix integer widths for you?
+@@@EXPLANATION
+Ten flags fit in one `uint16`, so a sample's status costs two bytes instead of ten separate `bool` fields. Loup's bitwise operators work on every integer type, but both operands of `&`, `|` and `^` must have the same integer type with no implicit promotion (§1-5.1), so the flags live in `uint16` bindings; an unsuffixed literal such as `1` or `0` adapts to its partner's width, and an `int` value would need an explicit, checked `as uint16` (§1-4.1.2). A shift keeps the left operand's type. The program defines the flags, sets a few on a sample, tests them as `bool`s and reports the flag storage for 500 samples.
+@@@CODE
+@mode(host.scripted)
+
+let NAMES = [
+    "lowBattery",
+    "motion",
+    "noContact",
+    "irregular",
+    "tachy",
+    "brady",
+    "synced",
+    "charging",
+    "doNotDisturb",
+    "sos"
+];
+
+func bit(index: int): uint16 {
+    let one: uint16 = 1;
+    return one << index;
+}
+
+func setFlag(status: uint16, index: int): uint16 {
+    return status | bit(index);
+}
+
+func isSet(status: uint16, index: int): bool {
+    return (status & bit(index)) != 0;
+}
+
+var status: uint16 = 0;
+status = setFlag(status, 1);
+status = setFlag(status, 4);
+status = setFlag(status, 6);
+println(i"packed status = {$ status $}");
+
+for (i in 0..NAMES.length()) {
+    if (isSet(status, i)) {
+        println(i"  set: {$ NAMES[i] $}");
+    }
+}
+
+let alarming = isSet(status, 4) and not isSet(status, 8);
+println(i"raise alarm: {$ alarming $}");
+
+let samples = 500;
+println(i"flag storage: {$ samples * 2 $} bytes packed vs {$ samples * NAMES.length() $} bytes as one byte per flag");
+@@@END
+
+@@@ROW 1e58bf17-db06-52b6-9e94-337f6076ef69
+@@@LOUP_TOPIC composable predicate combinators (allOf/anyOf)
+@@@CHECK run
+@@@INSTRUCTION
+Our fraud screen runs on several worker threads and the risk team keeps asking for new rules. How do Loup's function values plus `and`/`or` make the rule set extensible, so a new rule is one more entry in a list rather than an edit to a long condition, while each thread still just handles its own transactions?
+@@@EXPLANATION
+A rule is a value of type `fn(Txn): bool`, so `allOf` and `anyOf` can take a list of rules and return a new rule that folds them with `and` or `or` (stopping at the first decisive result, like the operators themselves, §1-5.1). The final policy is built once from these combinators, and adding a rule means appending to a list. Each thread captures only the immutable policy function and its slice of transactions and returns a count, so no state is shared. Block lambdas with explicit return types are used for the combinators because they make the `fn(Txn): bool` type unambiguous.
+@@@CODE
+@mode(host.scripted)
+
+struct Txn {
+    amountCents: int;
+    country: string;
+    cardAgeDays: int;
+}
+
+func allOf(rules: list[fn(Txn): bool]): fn(Txn): bool {
+    return func(t: Txn): bool {
+        for (r in rules) {
+            if (not r(t)) {
+                return false;
+            }
+        }
+        return true;
+    };
+}
+
+func anyOf(rules: list[fn(Txn): bool]): fn(Txn): bool {
+    return func(t: Txn): bool {
+        for (r in rules) {
+            if (r(t)) {
+                return true;
+            }
+        }
+        return false;
+    };
+}
+
+let bigAmount = func(t: Txn): bool { return t.amountCents > 500000; };
+let newCard = func(t: Txn): bool { return t.cardAgeDays < 3; };
+let riskyCountry = func(t: Txn): bool { return t.country == "ZZ"; };
+
+let suspicious = anyOf([allOf([bigAmount, newCard]), riskyCountry]);
+
+let batches = [
+    [
+        Txn(amountCents = 900000, country = "DE", cardAgeDays = 1),
+        Txn(amountCents = 1200, country = "DE", cardAgeDays = 400)
+    ],
+    [
+        Txn(amountCents = 300, country = "ZZ", cardAgeDays = 90),
+        Txn(amountCents = 700000, country = "FR", cardAgeDays = 50)
+    ],
+];
+
+var handles: list[ThreadHandle[int]] = [];
+for (b in batches) {
+    handles.push(Thread.spawnWith(func() => b.filter(suspicious).length()));
+}
+for (i in 0..handles.length()) {
+    println(i"worker {$ i $} flagged {$ handles[i].join() $} of {$ batches[i].length() $}");
+}
+@@@END
+
+@@@ROW 22a7f680-07ac-5d57-b16f-a7bb91be95e7
+@@@LOUP_TOPIC compact scheduling conditions with and/or and if expressions
+@@@CHECK run
+@@@INSTRUCTION
+A nightly data-warehouse job should run when it's between 01:00 and 04:59, the upstream export finished, and the warehouse isn't in maintenance, but on the last day of the month it must run even during maintenance. Explain how Loup's boolean operators keep that orchestration rule concise in production code, and check it against a handful of timestamps.
+@@@EXPLANATION
+The rule fits on one line once each fact is a named `bool`: `inWindow and exportDone and (not maintenance or monthEnd)`. Loup has no ternary operator, so the "why" message is chosen with an `if` expression (§1-5.4), keeping the whole decision in two bindings. Because `and` short-circuits, the cheap clock check guards the rest, and because conditions must be `bool`, an hour value cannot be tested by accident without a comparison. The program evaluates the rule for several scheduler ticks and prints the decision with its reason.
+@@@CODE
+@mode(host.scripted)
+
+struct Tick {
+    day: int;
+    daysInMonth: int;
+    hour: int;
+    exportDone: bool;
+    maintenance: bool;
+}
+
+func shouldRun(t: Tick): (bool, string) {
+    let inWindow = t.hour >= 1 and t.hour < 5;
+    let monthEnd = t.day == t.daysInMonth;
+    let run = inWindow and t.exportDone and (not t.maintenance or monthEnd);
+    let why = if (run) {
+        "all gates open"
+    } else if (not inWindow) {
+        "outside window"
+    } else if (not t.exportDone) {
+        "export pending"
+    } else {
+        "maintenance"
+    };
+    return (run, why);
+}
+
+let ticks = [
+    Tick(day = 12, daysInMonth = 30, hour = 2, exportDone = true, maintenance = false),
+    Tick(day = 12, daysInMonth = 30, hour = 7, exportDone = true, maintenance = false),
+    Tick(day = 13, daysInMonth = 30, hour = 3, exportDone = false, maintenance = false),
+    Tick(day = 14, daysInMonth = 30, hour = 1, exportDone = true, maintenance = true),
+    Tick(day = 30, daysInMonth = 30, hour = 1, exportDone = true, maintenance = true),
+];
+
+for (t in ticks) {
+    let (run, why) = shouldRun(t);
+    println(i"day {$ t.day $} {$ t.hour $}:00 -> run={$ run $} ({$ why $})");
+}
+@@@END
+
+@@@ROW 240dc92b-42ab-51ca-a172-e431683c2935
+@@@LOUP_TOPIC debugging bit masks with binary rendering
+@@@CHECK run
+@@@INSTRUCTION
+Production incident: our access-control service started letting read-only tokens delete resources. The scope check was `if ((token | DELETE) != 0)`. Explain how Loup's bitwise operators behave at this low level, why that line is always true, and write a small debugging aid that prints masks in binary so the mistake is obvious.
+@@@EXPLANATION
+`|` sets bits, so `token | DELETE` always has the DELETE bit set and is never zero; the test needed `&`, which keeps only the bits both operands share (§1-5.1). Loup turns the result into a decision only through an explicit comparison, `(token & DELETE) != 0`, because an `int` can't be a condition. When bit logic misbehaves, rendering each operand and the result in binary is the fastest way to see it; the helper below builds the string with `>>` and `& 1`. The program replays the incident for a read-only and an admin token.
+@@@CODE
+@mode(host.scripted)
+
+let READ = 1;
+let WRITE = 2;
+let DELETE = 4;
+let ADMIN = 8;
+
+func binary(value: int, width: int): string {
+    var text = "";
+    for (i in 0..width) {
+        let shift = width - 1 - i;
+        let digit = (value >> shift) & 1;
+        text = text + str(digit);
+    }
+    return text;
+}
+
+func buggyCanDelete(token: int): bool {
+    return (token | DELETE) != 0;
+}
+
+func canDelete(token: int): bool {
+    return (token & DELETE) != 0;
+}
+
+for (token in [READ, READ | WRITE | DELETE | ADMIN]) {
+    println(i"token        {$ binary(token, 4) $}");
+    println(i"token | DEL  {$ binary(token | DELETE, 4) $} -> buggy says {$ buggyCanDelete(token) $}");
+    println(i"token & DEL  {$ binary(token & DELETE, 4) $} -> fixed says {$ canDelete(token) $}");
+    println("");
+}
+@@@END
+
+@@@ROW 2af5e8a1-fd7e-5b74-b963-f70f9b7574ec
+@@@LOUP_TOPIC bool rendering as JSON-compatible text
+@@@CHECK run
+@@@INSTRUCTION
+My CLI tool `pkgaudit` prints a machine-readable report with fields like `"vulnerable": true`. Can I rely on Loup rendering booleans as exactly `true`/`false` when I serialize by interpolation, and how does that high-level behaviour compare with formatting the flags by hand? Produce the JSON lines for three packages.
+@@@EXPLANATION
+Loup renders a `bool` as the lowercase words `true` and `false`, both through `str(flag)` and inside an interpolated string, and those are exactly JSON's boolean literals. So a report line can interpolate the flag directly, while strings still need quoting. The flags themselves are computed with ordinary comparisons and `and`/`or`, which always produce real `bool`s (§1-5.1). The program prints one JSON object per package and then checks that `str()` gives the same spelling, which is the property the serialization relies on.
+@@@CODE
+@mode(host.scripted)
+
+struct Package {
+    name: string;
+    version: string;
+    knownCves: int;
+    pinned: bool;
+    license: string;
+}
+
+let Q = "\"";
+
+func field(name: string, rendered: string): string {
+    return Q + name + Q + ": " + rendered;
+}
+
+func toJson(p: Package): string {
+    let vulnerable = p.knownCves > 0;
+    let licenseOk = p.license == "MIT" or p.license == "Apache-2.0";
+    let actionable = vulnerable and not p.pinned;
+    let parts = [
+        field("name", Q + p.name + Q),
+        field("vulnerable", i"{$ vulnerable $}"),
+        field("licenseOk", i"{$ licenseOk $}"),
+        field("actionable", i"{$ actionable $}"),
+    ];
+    return "{" + parts.join(", ") + "}";
+}
+
+let packages = [
+    Package(name = "left-pad", version = "1.3.0", knownCves = 0, pinned = false, license = "MIT"),
+    Package(name = "yaml-lite", version = "0.9.1", knownCves = 2, pinned = false, license = "Apache-2.0"),
+    Package(name = "oldcrypt", version = "2.0.0", knownCves = 1, pinned = true, license = "GPL-3.0"),
+];
+
+for (p in packages) {
+    println(toJson(p));
+}
+println(str(true) == "true" and str(false) == "false");
+@@@END
+
+@@@ROW 3b7bd6ce-8b57-5f62-a214-8d693d55cad8
+@@@LOUP_TOPIC short-circuiting any/all as early exit
+@@@CHECK run
+@@@INSTRUCTION
+A scaling question from our search team: when checking whether any of 200,000 indexed documents contains a banned term, does Loup's `list.any` stop at the first hit the way `or` does, and how does that help when we also split the index into partitions on separate threads? Prove the early exit with a call counter.
+@@@EXPLANATION
+`xs.any(p)` returns as soon as one element satisfies `p`, and `xs.all(p)` as soon as one fails it, mirroring the short-circuit rules of `or` and `and` (§1-5.1, §1-4.1.5). That keeps the cost proportional to the position of the first hit rather than to the size of the list, which matters most for large partitions. With partitions on threads, each worker returns its own `bool` and the caller combines them with `or`. The program counts predicate calls on one partition to show the early exit, then runs four partitions in threads.
+@@@CODE
+@mode(host.scripted)
+
+var predicateCalls = 0;
+
+func hasBanned(doc: int): bool {
+    predicateCalls = predicateCalls + 1;
+    return doc % 49999 == 777;
+}
+
+let docs: list[int] = [i for i in 0..200000];
+let found = docs.any(func(d: int) => hasBanned(d));
+println(i"single scan: found={$ found $} after {$ predicateCalls $} checks of {$ docs.length() $}");
+
+func partitionHit(part: list[int]): bool {
+    return part.any(func(d: int) => d % 49999 == 777);
+}
+
+let size = 50000;
+var handles: list[ThreadHandle[bool]] = [];
+for (k in 0..4) {
+    let part = docs[k * size:(k + 1) * size];
+    handles.push(Thread.spawnWith(func() => partitionHit(part)));
+}
+var anyHit = false;
+for (k in 0..4) {
+    let hit = handles[k].join();
+    println(i"partition {$ k $}: {$ hit $}");
+    anyHit = anyHit or hit;
+}
+println(i"banned term anywhere: {$ anyHit $}");
+@@@END
+
+@@@ROW 4ab2e6ad-ca4e-590c-97d6-864f2991b6d8
+@@@LOUP_TOPIC building header attributes from bool flags
+@@@CHECK run
+@@@INSTRUCTION
+Our login service emits `Set-Cookie` headers whose attributes (`Secure`, `HttpOnly`, `SameSite=Strict`, `Partitioned`) depend on deployment settings and the request. How does working with real booleans in Loup make serializing those attributes high-level and hard to get wrong? Build the header for an HTTPS and a plain-HTTP request.
+@@@EXPLANATION
+Each attribute is decided by a `bool` derived from the environment, for example `secure = cfg.httpsOnly or req.isHttps`, and the header is assembled by appending only the attributes whose flag is `true`. Because conditions must be `bool` (§1-6.3), a setting read as a string cannot be used as a flag by accident; it has to be compared first. A small list of `(attribute, enabled)` pairs keeps the serialization declarative and makes the order of attributes stable. The program prints both headers and a warning when `SameSite=None` would be sent without `Secure`, which browsers reject.
+@@@CODE
+@mode(host.scripted)
+
+struct CookieConfig {
+    httpsOnly: bool;
+    crossSite: bool;
+    partitioned: bool;
+}
+
+func setCookie(name: string, value: string, cfg: CookieConfig, requestIsHttps: bool): string {
+    let secure = cfg.httpsOnly or requestIsHttps;
+    let attributes: list[(string, bool)] = [
+        ("Path=/", true),
+        ("Secure", secure),
+        ("HttpOnly", true),
+        ("SameSite=Strict", not cfg.crossSite),
+        ("SameSite=None", cfg.crossSite),
+        ("Partitioned", cfg.partitioned and secure),
+    ];
+    var parts = [i"{$ name $}={$ value $}"];
+    for ((text, enabled) in attributes) {
+        if (enabled) {
+            parts.push(text);
+        }
+    }
+    if (cfg.crossSite and not secure) {
+        println("  warning: SameSite=None without Secure will be rejected by browsers");
+    }
+    return "Set-Cookie: " + parts.join("; ");
+}
+
+let internalApp = CookieConfig(httpsOnly = false, crossSite = false, partitioned = false);
+let embeddedWidget = CookieConfig(httpsOnly = false, crossSite = true, partitioned = true);
+
+println(setCookie("sid", "a81f", internalApp, true));
+println(setCookie("sid", "a81f", internalApp, false));
+println(setCookie("wid", "77c0", embeddedWidget, true));
+println(setCookie("wid", "77c0", embeddedWidget, false));
+@@@END
+
+@@@ROW 55062f15-a551-5f2b-bc95-c0660a236ed1
+@@@LOUP_TOPIC operand ordering for short-circuit performance
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing a password-policy module that other services import. One check calls a slow breached-password lookup. How does short-circuit evaluation in Loup let me keep the policy fast without contorting the code, and how much work does operand order actually save on a typical batch of candidate passwords?
+@@@EXPLANATION
+`and` stops at the first `false` operand (§1-5.1), so placing cheap local checks (length, character classes) before the expensive lookup means the lookup only runs for passwords that already passed everything else. The policy remains one readable expression, and the order is a documented design decision rather than an optimization hidden in nested `if`s. The program evaluates the same candidates with two orderings and counts lookups; the results are identical, the work is not. Short-circuiting is part of the operators' semantics in every mode (§1-5.1), so the saving does not depend on how the module is run.
+@@@CODE
+@mode(host.scripted)
+
+var lookups = 0;
+let BREACHED = ["Password123!", "Summer2024!!"];
+
+func breached(pw: string): bool {
+    lookups = lookups + 1;
+    return BREACHED.contains(pw);
+}
+
+func hasDigit(pw: string): bool {
+    for (ch in pw.chars()) {
+        if ("0123456789".contains(ch)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func slowFirst(pw: string): bool {
+    return not breached(pw) and pw.length() >= 12 and hasDigit(pw);
+}
+
+func cheapFirst(pw: string): bool {
+    return pw.length() >= 12 and hasDigit(pw) and not breached(pw);
+}
+
+let candidates = [
+    "hunter2",
+    "correcthorse",
+    "Password123!",
+    "blue-river-42-moon",
+    "abc",
+    "tiny1",
+    "Summer2024!!",
+    "longbutnodigits"
+];
+
+var a: list[bool] = [];
+for (pw in candidates) {
+    a.push(slowFirst(pw));
+}
+let slowLookups = lookups;
+lookups = 0;
+var b: list[bool] = [];
+for (pw in candidates) {
+    b.push(cheapFirst(pw));
+}
+println(i"slow-first verdicts:  {$ a $} lookups={$ slowLookups $}");
+println(i"cheap-first verdicts: {$ b $} lookups={$ lookups $}");
+@@@END
+
+@@@ROW 5cd0866b-9ecb-5285-b27c-d2d04b5c4f60
+@@@LOUP_TOPIC refactoring bool fields into a typed int32 status register
+@@@CHECK run
+@@@INSTRUCTION
+In a disk controller emulator, the drive status is modelled as six separate `bool` fields, but the real hardware exposes a 32-bit status register. How do Loup's sized integer types and bitwise operators let me refactor the emulator so it mirrors the register exactly, while the rest of the code still asks simple yes/no questions?
+@@@EXPLANATION
+Loup has explicitly sized integers such as `int32` and `uint32`, and bitwise operators require both operands to share one type (§1-5.1), so register constants are declared at the register's width and nothing is silently widened. The refactor keeps the yes/no API: `has(reg, READY)` is `(reg & READY) != 0`, a real `bool`; the literal `0` adapts to the `uint32` width. Encoding the old struct into a register and decoding it back proves the two representations match bit for bit. The program prints the register value the emulator would expose for two drive states.
+@@@CODE
+@mode(host.scripted)
+
+struct DriveFlags {
+    busy: bool;
+    ready: bool;
+    fault: bool;
+    seekDone: bool;
+    dataRequest: bool;
+    index: bool;
+}
+
+func bitAt(n: int): uint32 {
+    let one: uint32 = 1;
+    return one << n;
+}
+
+let BUSY = bitAt(7);
+let READY = bitAt(6);
+let FAULT = bitAt(5);
+let SEEK_DONE = bitAt(4);
+let DRQ = bitAt(3);
+let INDEX = bitAt(1);
+
+func put(reg: uint32, mask: uint32, on: bool): uint32 {
+    return if (on) { reg | mask } else { reg };
+}
+
+func encode(f: DriveFlags): uint32 {
+    var reg: uint32 = 0;
+    reg = put(reg, BUSY, f.busy);
+    reg = put(reg, READY, f.ready);
+    reg = put(reg, FAULT, f.fault);
+    reg = put(reg, SEEK_DONE, f.seekDone);
+    reg = put(reg, DRQ, f.dataRequest);
+    reg = put(reg, INDEX, f.index);
+    return reg;
+}
+
+func has(reg: uint32, mask: uint32): bool {
+    return (reg & mask) != 0;
+}
+
+let idle = DriveFlags(busy = false, ready = true, fault = false, seekDone = true, dataRequest = false, index = false);
+let transferring = DriveFlags(
+    busy = false,
+    ready = true,
+    fault = false,
+    seekDone = true,
+    dataRequest = true,
+    index = true
+);
+
+for (f in [idle, transferring]) {
+    let reg = encode(f);
+    let canIssue = has(reg, READY) and not has(reg, BUSY) and not has(reg, FAULT);
+    let roundTrip = has(reg, DRQ) == f.dataRequest and has(reg, INDEX) == f.index;
+    println(i"status register = {$ reg $} canIssueCommand={$ canIssue $} roundTrip={$ roundTrip $}");
+}
+@@@END
+
+@@@ROW 602419f9-ca3a-5a94-b680-b46a221e531a
+@@@LOUP_TOPIC alarm rules as data: stored predicates
+@@@LIB_NAME greenhouse
+@@@CHECK run
+@@@INSTRUCTION
+The greenhouse controller I maintain has alarm logic spread across a dozen `if` statements, and every new crop means editing them. Could you explain how Loup lets me manage alarm conditions as an extensible table of boolean rules, and demonstrate it on readings from two greenhouse zones?
+@@@EXPLANATION
+Because functions are values in Loup, an alarm rule can be a `fn(Zone): bool`, and the rule set becomes a small table the controller iterates. On the controller the table is a `unique class` over a fixed `buffer[fn(Zone): bool, 8]`, so adding a crop-specific rule is one `add` call and the evaluation loop never changes; the result is a bitmask with one bit per rule, so the operator sees every alarm that fired at once. Each rule body is still ordinary boolean logic with `and`/`or`/`not` over comparisons (§1-5.1). The table and evaluator are a `@mode(portable)` library compiled into the controller and into this host harness (§1-2.4.7); the harness registers the rules, names the bits for display, and evaluates the base rules plus one extra rule added for a tomato zone.
+@@@LIB
+@mode(portable)
+
+pub struct Zone {
+    pub tempC: int;
+    pub humidity: int;
+    pub soilMoisture: int;
+}
+
+pub unique class AlarmTable {
+    var rules: buffer[fn(Zone): bool, 8];
+    pub var count: int = 0;
+
+    new() {}
+
+    pub modifier func add(rule: fn(Zone): bool): bool {
+        if (this.count >= 8) {
+            return false;
+        }
+        this.rules[this.count] = rule;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    pub func fired(z: Zone): int {
+        var mask = 0;
+        for (i in 0..this.count) {
+            let rule = this.rules[i];
+            if (rule(z)) {
+                mask = mask | (1 << i);
+            }
+        }
+        return mask;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from greenhouse import (Zone, AlarmTable);
+
+let table = AlarmTable();
+var names: list[string] = [];
+table.add(func(z: Zone) => z.tempC > 35);
+names.push("overheat");
+table.add(func(z: Zone) => z.tempC < 5);
+names.push("frost");
+table.add(func(z: Zone) => z.humidity < 30 and z.soilMoisture < 20);
+names.push("drought");
+
+func report(label: string, z: Zone): void {
+    let mask = table.fired(z);
+    var hits: list[string] = [];
+    for (i in 0..names.length()) {
+        if ((mask & (1 << i)) != 0) {
+            hits.push(names[i]);
+        }
+    }
+    let text = if (hits.length() == 0) { "no alarms" } else { hits.join(", ") };
+    println(i"{$ label $}: {$ text $}");
+}
+
+let lettuce = Zone(tempC = 38, humidity = 25, soilMoisture = 15);
+let tomato = Zone(tempC = 30, humidity = 92, soilMoisture = 60);
+report("lettuce", lettuce);
+report("tomato", tomato);
+
+# A new crop rule is one more entry; the evaluation code is unchanged.
+table.add(func(z: Zone) => z.humidity > 85);
+names.push("tomato mildew risk");
+report("tomato", tomato);
+@@@END
+
+@@@ROW 7072ea9d-11c2-5c66-8d04-624086ebae27
+@@@LOUP_TOPIC imperative search with a bool flag and break
+@@@CHECK run
+@@@INSTRUCTION
+For a parking-garage sensor hub with almost no spare memory, implement "is there a free bay on any level?" in plain imperative Loup: a `found` flag, nested loops and an early exit, no closures and no temporary lists. Explain how this style serves the memory goal compared with a functional version.
+@@@EXPLANATION
+An imperative search keeps exactly one `bool` and two loop counters alive; it allocates nothing and stops as soon as a free bay is seen. In Loup the outer loop can be left directly with a labeled `break` (§1-6.4), so the `found` flag only records the answer and is not re-tested in every loop condition. A functional version such as `levels.any(func(l) => l.any(...))` is equally correct and also short-circuits, but it creates closures; a comprehension that filters into a new list would also allocate. The program performs the search, prints where the first free bay is, and shows how many bays were examined.
+@@@CODE
+@mode(host.scripted)
+
+# 1 = occupied, 0 = free; one list per level
+let levels = [
+    [1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 0, 1, 0],
+    [0, 0, 0, 0, 0, 0],
+];
+
+var found = false;
+var foundLevel = -1;
+var foundBay = -1;
+var examined = 0;
+
+search: for (lvl in 0..levels.length()) {
+    for (bay in 0..levels[lvl].length()) {
+        examined = examined + 1;
+        if (levels[lvl][bay] == 0) {
+            found = true;
+            foundLevel = lvl;
+            foundBay = bay;
+            break search;
+        }
+    }
+}
+
+if (found) {
+    println(i"free bay at level {$ foundLevel $}, bay {$ foundBay $}");
+} else {
+    println("garage full");
+}
+println(i"bays examined: {$ examined $} of {$ levels.length() * 6 $}");
+@@@END
+
+@@@ROW 71e45369-debe-5cf0-89c3-7dcc1673b125
+@@@LOUP_TOPIC ordering cheap checks before costly ones
+@@@CHECK run
+@@@INSTRUCTION
+`photosync`, a CLI that uploads new photos, decides per file whether to upload with: not hidden, extension is jpg/png/heic, size under 50 MB, and the content hash isn't already on the server. Hashing is the expensive part. Explain how to optimize this decision in high-level Loup code just by arranging the boolean expression, and show the saved hash computations.
+@@@EXPLANATION
+The decision is a pure conjunction, and `and` evaluates operands left to right, skipping the rest after the first `false` (§1-5.1). Arranging the operands from cheapest to most expensive (name checks, then size, then hash) therefore avoids hashing any file that a cheap check already rejected, without changing the result. Keeping each check as a named function preserves readability, so the optimization is just the order in one line. The program counts hash computations for a directory listing and compares it with the hash-first order.
+@@@CODE
+@mode(host.scripted)
+
+struct Photo {
+    name: string;
+    sizeMb: int;
+}
+
+var hashes = 0;
+let onServer = ["IMG_0002.jpg"];
+
+func notHidden(p: Photo): bool {
+    return not p.name.startsWith(".");
+}
+
+func supported(p: Photo): bool {
+    let lower = p.name.toLowerCase();
+    return lower.endsWith(".jpg") or lower.endsWith(".png") or lower.endsWith(".heic");
+}
+
+func smallEnough(p: Photo): bool {
+    return p.sizeMb < 50;
+}
+
+func notUploaded(p: Photo): bool {
+    hashes = hashes + 1;
+    return not onServer.contains(p.name);
+}
+
+let files = [
+    Photo(name = ".DS_Store", sizeMb = 0),
+    Photo(name = "IMG_0001.jpg", sizeMb = 4),
+    Photo(name = "IMG_0002.jpg", sizeMb = 5),
+    Photo(name = "clip.mov", sizeMb = 300),
+    Photo(name = "pano.HEIC", sizeMb = 72),
+    Photo(name = "notes.txt", sizeMb = 1),
+    Photo(name = "IMG_0003.png", sizeMb = 3),
+];
+
+var cheapUploads: list[string] = [];
+for (p in files) {
+    if (notHidden(p) and supported(p) and smallEnough(p) and notUploaded(p)) {
+        cheapUploads.push(p.name);
+    }
+}
+let cheapHashes = hashes;
+hashes = 0;
+var hashFirstCount = 0;
+for (p in files) {
+    if (notUploaded(p) and notHidden(p) and supported(p) and smallEnough(p)) {
+        hashFirstCount = hashFirstCount + 1;
+    }
+}
+println(i"upload: {$ cheapUploads.join(", ") $}");
+println(i"hashes cheap-first: {$ cheapHashes $}, hash-first: {$ hashes $} (same {$ hashFirstCount $} uploads)");
+@@@END
+
+@@@ROW 758472e1-58fd-501e-8a69-128b9f610c5f
+@@@LOUP_TOPIC tracing which interlock condition blocked an action
+@@@LIB_NAME spindle
+@@@CHECK run
+@@@INSTRUCTION
+On a CNC milling controller, the spindle-start interlock refuses to start and the operator only sees "interlock active". Explain how structuring the interlock in Loup as a set of named boolean conditions makes it both extensible and debuggable, then print a diagnostic that names every condition currently blocking the spindle.
+@@@EXPLANATION
+A single `a and b and c and d` gives one bit of information, and its short-circuit (§1-5.1) means later conditions are never evaluated once one fails. Naming each condition as an enum variant and evaluating all of them into a bitmask keeps every answer: the go/no-go result is "mask is zero", and the diagnostic decodes the set bits. A new interlock (a coolant sensor, a second door) is one more variant, and the exhaustive `match` in `blocks` (§1-9.4) refuses to compile until it is handled. The interlock is a `@mode(portable)` library compiled into the controller and into this host harness (§1-2.4.7); the harness turns the mask into operator text, which the controller itself never formats.
+@@@LIB
+@mode(portable)
+
+pub struct Machine {
+    pub doorClosed: bool;
+    pub toolClamped: bool;
+    pub coolantPressure: int;
+    pub estopReleased: bool;
+}
+
+pub enum Interlock {
+    DoorOpen;
+    ToolUnclamped;
+    CoolantLow;
+    EStop;
+}
+
+pub func bitOf(i: Interlock): int {
+    return match i {
+        DoorOpen => 1,
+        ToolUnclamped => 2,
+        CoolantLow => 4,
+        EStop => 8,
+    };
+}
+
+pub func blocks(i: Interlock, m: Machine): bool {
+    return match i {
+        DoorOpen => not m.doorClosed,
+        ToolUnclamped => not m.toolClamped,
+        CoolantLow => m.coolantPressure < 3,
+        EStop => not m.estopReleased,
+    };
+}
+
+pub func blockers(m: Machine): int {
+    var mask = 0;
+    if (blocks(Interlock.DoorOpen, m)) {
+        mask = mask | bitOf(Interlock.DoorOpen);
+    }
+    if (blocks(Interlock.ToolUnclamped, m)) {
+        mask = mask | bitOf(Interlock.ToolUnclamped);
+    }
+    if (blocks(Interlock.CoolantLow, m)) {
+        mask = mask | bitOf(Interlock.CoolantLow);
+    }
+    if (blocks(Interlock.EStop, m)) {
+        mask = mask | bitOf(Interlock.EStop);
+    }
+    return mask;
+}
+@@@CODE
+@mode(host.scripted)
+
+from spindle import (Machine, Interlock, bitOf, blockers);
+
+let all = [Interlock.DoorOpen, Interlock.ToolUnclamped, Interlock.CoolantLow, Interlock.EStop];
+
+func diagnose(label: string, m: Machine): void {
+    let mask = blockers(m);
+    if (mask == 0) {
+        println(i"{$ label $}: spindle may start");
+        return;
+    }
+    var names: list[string] = [];
+    for (i in all) {
+        if ((mask & bitOf(i)) != 0) {
+            names.push(i"{$ i $}");
+        }
+    }
+    println(i"{$ label $}: blocked by {$ names.join(", ") $}");
+}
+
+diagnose("shift start", Machine(doorClosed = false, toolClamped = true, coolantPressure = 1, estopReleased = true));
+diagnose("after fixes", Machine(doorClosed = true, toolClamped = true, coolantPressure = 5, estopReleased = true));
+@@@END
+
+@@@ROW 7b434799-a52b-51ec-b8ca-c868c11d3f07
+@@@LOUP_TOPIC short-circuit guarding of Option unwraps
+@@@CHECK run
+@@@INSTRUCTION
+In our API server's request parser, optional query parameters come back as `Option[int]`. Teammates write `page.is_some() and page.unwrap() > 0` and others write `(page ?? 0) > 0`. Explain how short-circuiting makes the first form safe, why the second is the more concise wrapper, and show both on a few query strings.
+@@@EXPLANATION
+`unwrap()` throws on `None`, but in `page.is_some() and page.unwrap() > 0` the right operand only runs when the left is `true`, so the unwrap can never see `None` (§1-5.1). The `??` operator expresses the same intent in one step by supplying a default for `None`, and it removes the chance of someone later reordering the operands. An `Option` cannot be compared with `>` directly; Loup rejects ordering on an `Option` at compile time, so one of these unwrapping forms is required. The program parses `page` from several query strings and evaluates both forms, plus the reversed order that would crash.
+@@@CODE
+@mode(host.scripted)
+
+func param(query: string, key: string): Option[int] {
+    for (pair in query.split("&")) {
+        let kv = pair.split("=");
+        if (kv.length() == 2 and kv[0] == key) {
+            return Some(kv[1].toInt());
+        }
+    }
+    return None;
+}
+
+func viaGuard(page: Option[int]): bool {
+    return page.is_some() and page.unwrap() > 0;
+}
+
+func viaDefault(page: Option[int]): bool {
+    return (page ?? 0) > 0;
+}
+
+func reversed(page: Option[int]): bool {
+    return page.unwrap() > 0 and page.is_some();
+}
+
+for (q in ["page=3&sort=asc", "sort=desc", "page=0"]) {
+    let page = param(q, "page");
+    println(i"{$ q $}: guard={$ viaGuard(page) $} default={$ viaDefault(page) $}");
+}
+
+try {
+    println(reversed(param("sort=desc", "page")));
+} catch (UnwrapError as e) {
+    println(i"reversed operands crash on a missing page: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 7c36b24b-a3f2-5e48-a1ac-fc1708659dc1
+@@@LOUP_TOPIC immutable bool configuration captured by threads
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing an image-resize service where each worker thread reads global switches like `stripMetadata` and `preferWebp`. How does Loup's design keep reading such boolean settings from many threads thread-safe, and what would the compiler stop me from doing if the settings lived in a mutable object?
+@@@EXPLANATION
+Top-level `let` bindings of type `bool` are immutable values, so a thread closure that captures them copies a value that can never change underneath it; there is nothing to synchronize. If the settings were a class with `var` fields, capturing it in `Thread.spawn` would be rejected with `E_NON_SENDABLE_CAPTURE` unless the class were `Sendable` with locked fields (§2-1.8.1). A good design snapshots configuration into immutable values or a struct before spawning, which is what the program does. Each worker combines the captured flags with per-image facts using `and`/`or` and returns its plan.
+@@@CODE
+@mode(host.scripted)
+
+struct Settings {
+    stripMetadata: bool;
+    preferWebp: bool;
+    maxWidth: int;
+}
+
+struct Job {
+    file: string;
+    width: int;
+    hasAlpha: bool;
+    browserSupportsWebp: bool;
+}
+
+# A struct is a value: each thread gets its own copy of this snapshot.
+let settings = Settings(stripMetadata = true, preferWebp = true, maxWidth = 1600);
+
+func plan(s: Settings, j: Job): string {
+    let resize = j.width > s.maxWidth;
+    let webp = s.preferWebp and j.browserSupportsWebp;
+    let format = if (webp) { "webp" } else if (j.hasAlpha) { "png" } else { "jpeg" };
+    return i"{$ j.file $}: resize={$ resize $} format={$ format $} strip={$ s.stripMetadata $}";
+}
+
+let jobs = [
+    Job(file = "hero.jpg", width = 4000, hasAlpha = false, browserSupportsWebp = true),
+    Job(file = "logo.png", width = 600, hasAlpha = true, browserSupportsWebp = false),
+    Job(file = "thumb.jpg", width = 300, hasAlpha = false, browserSupportsWebp = false),
+];
+
+var handles: list[ThreadHandle[string]] = [];
+for (j in jobs) {
+    handles.push(Thread.spawnWith(func() => plan(settings, j)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 7df36852-6481-5723-bb9c-98e1de68e8d6
+@@@LOUP_TOPIC comprehension filter clauses as declarative conditions
+@@@CHECK run
+@@@INSTRUCTION
+I'd like the shelf-scanning service for our warehouse robots written declaratively: from 64 shelf readings, list the slot numbers that are both under-stocked (fewer than 3 items) and not reserved, and report whether any slot is completely empty. Explain how Loup's comprehension `if` clauses and `any` serve a tight memory budget here.
+@@@EXPLANATION
+A comprehension `[i for i in 0..n if cond]` evaluates the boolean filter per index and keeps only the matching indexes, so the result is a small list of slot numbers rather than a copy of the shelf data (§1-5.2). The condition is ordinary Loup boolean logic, `stock[i] < 3 and not reserved[i]`, with the usual short-circuit. `any` answers the empty-slot question without building anything at all and stops at the first empty slot. Together they state what is wanted rather than how to loop, while allocating only the answer.
+@@@CODE
+@mode(host.scripted)
+
+let stock: list[int] = [(i * 7) % 11 for i in 0..64];
+let reserved: list[bool] = [i % 5 == 0 for i in 0..64];
+
+let restock: list[int] = [i for i in 0..64 if stock[i] < 3 and not reserved[i]];
+let anyEmpty = stock.any(func(n: int) => n == 0);
+let reservedEmpty = [i for i in 0..64 if stock[i] == 0 and reserved[i]];
+
+println(i"slots to restock ({$ restock.length() $}): {$ restock $}");
+println(i"any empty slot: {$ anyEmpty $}");
+println(i"empty but reserved: {$ reservedEmpty $}");
+@@@END
+
+@@@ROW 87c40ac3-9ff6-59fd-97d2-9a73aad7884b
+@@@LOUP_TOPIC canonical keyword logical operators vs symbol aliases
+@@@LIB_NAME rfidgate
+@@@CHECK run
+@@@INSTRUCTION
+A contributor ported our RFID gate firmware from C and kept writing `&&`, `||` and `!`. The code compiles. Is that idiomatic Loup, what does the language say about those spellings, and does choosing `and`/`or`/`not` cost anything on a memory-constrained build? Implement the gate check both ways to compare.
+@@@EXPLANATION
+Loup accepts `&&`, `||` and `!` as aliases with exactly the same semantics, including short-circuiting, but the canonical style is the keyword forms `and`, `or` and `not` (§1-3.7). The reference formatter rewrites symbol forms to keywords and the compiler emits a `symbol-logical-ops` lint advisory for them. The choice is purely lexical, so it changes nothing in the generated code or its memory use. Both versions of the gate decision sit in a `@mode(portable)` library, the code the gate firmware compiles (§1-2.4.7); the host harness checks that they agree on every badge.
+@@@LIB
+@mode(portable)
+
+pub struct Badge {
+    pub active: bool;
+    pub expired: bool;
+    pub zone: int;
+    pub escort: bool;
+}
+
+pub func gateOpen(b: Badge, gateZone: int): bool {
+    return b.active and not b.expired and (b.zone >= gateZone or b.escort);
+}
+
+pub func gateOpenSymbols(b: Badge, gateZone: int): bool {
+    return b.active && !b.expired && (b.zone >= gateZone || b.escort);
+}
+@@@CODE
+@mode(host.scripted)
+
+from rfidgate import (Badge, gateOpen, gateOpenSymbols);
+
+let badges = [
+    Badge(active = true, expired = false, zone = 3, escort = false),
+    Badge(active = true, expired = false, zone = 1, escort = true),
+    Badge(active = true, expired = true, zone = 3, escort = false),
+    Badge(active = false, expired = false, zone = 3, escort = true),
+    Badge(active = true, expired = false, zone = 1, escort = false),
+];
+
+var agree = 0;
+for (b in badges) {
+    let k = gateOpen(b, 2);
+    let s = gateOpenSymbols(b, 2);
+    if (k == s) {
+        agree = agree + 1;
+    }
+    println(i"zone {$ b.zone $} escort={$ b.escort $} expired={$ b.expired $}: open={$ k $}");
+}
+println(i"keyword and symbol forms agree on {$ agree $}/{$ badges.length() $} badges");
+@@@END
+
+@@@ROW 8bb0cd50-c942-5b6b-aabc-8c42c45e9170
+@@@LOUP_TOPIC enum-based authorization decisions returning bool
+@@@CHECK run
+@@@INSTRUCTION
+Authorization checks in our ticketing web app are scattered: `role == "agent" or role == "admin"` in one handler, `role != "customer"` in another, and they've drifted apart. How would you design this maintainably in Loup so each permission is answered in one place, the role list is closed, and adding a role forces every permission to be reconsidered?
+@@@EXPLANATION
+Model roles as a unit-only enum and write each permission as a function that `match`es on the role and returns a `bool`. Loup checks that a `match` on an enum covers every variant (§1-9.4), so adding a `Supervisor` role makes each permission function fail to compile until someone decides its answer, which is the opposite of string comparisons drifting silently. Handlers then combine permissions with plain `and`/`or`, for example `canViewTicket(role) and (isOwner or canSeeAll(role))`. The program prints a permission matrix for every role.
+@@@CODE
+@mode(host.scripted)
+
+enum Role {
+    Customer;
+    Agent;
+    Admin;
+}
+
+func canSeeAll(r: Role): bool {
+    return match r {
+        Customer => false,
+        Agent => true,
+        Admin => true,
+    };
+}
+
+func canCloseTicket(r: Role): bool {
+    return match r {
+        Customer => false,
+        Agent => true,
+        Admin => true,
+    };
+}
+
+func canDeleteTicket(r: Role): bool {
+    return match r {
+        Customer => false,
+        Agent => false,
+        Admin => true,
+    };
+}
+
+func canView(r: Role, isOwner: bool): bool {
+    return isOwner or canSeeAll(r);
+}
+
+for (r in [Role.Customer, Role.Agent, Role.Admin]) {
+    println(i"{$ r $}: viewOwn={$ canView(r, true) $} viewOther={$ canView(r, false) $}"
+        + i" close={$ canCloseTicket(r) $} delete={$ canDeleteTicket(r) $}");
+}
+@@@END
+
+@@@ROW 905a9562-78b4-5fbc-9390-31b3951c8d0b
+@@@LOUP_TOPIC parallel popcount over bitmap words
+@@@CHECK run
+@@@INSTRUCTION
+A filesystem's free-block bitmap is 4,096 words; counting allocated blocks means counting set bits. How do Loup's bitwise operators make this fast, and how would you split the count over four threads? Implement it with the clear-lowest-bit trick and compare against a naive bit-by-bit count.
+@@@EXPLANATION
+`w & (w - 1)` clears the lowest set bit of `w`, so a popcount loop runs once per set bit instead of once per bit position; the naive loop shifts with `>>` and tests `& 1` for all 64 positions. Both use only integer operators (§1-5.1). The work is embarrassingly parallel: each thread counts its quarter of the words and returns an `int`, and the totals are summed after `join()`. The program uses non-negative 62-bit words so the shifts stay simple, and checks that the parallel fast count equals the naive one.
+@@@CODE
+@mode(host.scripted)
+
+func popFast(w: int): int {
+    var x = w;
+    var n = 0;
+    while (x != 0) {
+        x = x & (x - 1);
+        n = n + 1;
+    }
+    return n;
+}
+
+func popNaive(w: int): int {
+    var n = 0;
+    for (i in 0..62) {
+        n = n + ((w >> i) & 1);
+    }
+    return n;
+}
+
+func countRange(words: list[int]): int {
+    var total = 0;
+    for (w in words) {
+        total = total + popFast(w);
+    }
+    return total;
+}
+
+let bitmap: list[int] = [(i * 2654435761) % 4611686018427387904 for i in 0..4096];
+
+let quarter = bitmap.length() // 4;
+var handles: list[ThreadHandle[int]] = [];
+for (k in 0..4) {
+    let part = bitmap[k * quarter:(k + 1) * quarter];
+    handles.push(Thread.spawnWith(func() => countRange(part)));
+}
+var parallelTotal = 0;
+for (h in handles) {
+    parallelTotal = parallelTotal + h.join();
+}
+
+var naiveTotal = 0;
+for (w in bitmap) {
+    naiveTotal = naiveTotal + popNaive(w);
+}
+println(i"allocated blocks (parallel fast): {$ parallelTotal $}");
+println(i"allocated blocks (naive):         {$ naiveTotal $}");
+println(i"match: {$ parallelTotal == naiveTotal $}");
+@@@END
+
+@@@ROW 90e816db-490b-5435-a3a5-a9e708a7bf9a
+@@@LOUP_TOPIC declarative validation rules as (message, bool) pairs
+@@@CHECK run
+@@@INSTRUCTION
+Design question for `dbmigrate`, a CLI that applies schema migrations: its argument checks (target version positive, `--dry-run` and `--force` not both set, `--env prod` requires `--backup`) are a wall of if/else. How can a declarative design in Loup make those rules readable and print every violation at once?
+@@@EXPLANATION
+Each rule is a `(message, bool)` pair where the `bool` is the condition that must hold, written with ordinary `and`/`or`/`not` (§1-5.1); for an implication such as "prod requires backup" the idiom is `not isProd or backup`. Putting the rules in a list makes the CLI's contract read like documentation, and a single loop prints every violated message. Because conditions must be `bool`, each rule is forced to state a real comparison. The program validates three invocations.
+@@@CODE
+@mode(host.scripted)
+
+struct Args {
+    target: int;
+    dryRun: bool;
+    force: bool;
+    env: string;
+    backup: bool;
+}
+
+func rules(a: Args): list[(string, bool)] {
+    let isProd = a.env == "prod";
+    return [
+        ("target version must be positive", a.target > 0),
+        ("--dry-run and --force are mutually exclusive", not (a.dryRun and a.force)),
+        ("--env prod requires --backup", not isProd or a.backup),
+        ("--env must be dev, staging or prod", a.env == "dev" or a.env == "staging" or isProd),
+    ];
+}
+
+func check(label: string, a: Args): void {
+    var problems: list[string] = [];
+    for ((message, holds) in rules(a)) {
+        if (not holds) {
+            problems.push(message);
+        }
+    }
+    if (problems.length() == 0) {
+        println(i"{$ label $}: ok");
+    } else {
+        println(i"{$ label $}: {$ problems.length() $} problem(s)");
+        for (p in problems) {
+            println(i"  - {$ p $}");
+        }
+    }
+}
+
+check("dev apply", Args(target = 42, dryRun = false, force = false, env = "dev", backup = false));
+check("prod forced", Args(target = 42, dryRun = true, force = true, env = "prod", backup = false));
+check("typo env", Args(target = 0, dryRun = false, force = false, env = "prd", backup = true));
+@@@END
+
+@@@ROW ab0cc711-c9a6-5b8a-855a-9a6b688f03cc
+@@@LOUP_TOPIC bitset class with modifier methods
+@@@CHECK run
+@@@INSTRUCTION
+For a reusable Loup module, implement a `BitSet` class that tracks which of up to 256 sensor IDs have reported this minute, packing the flags into a few integer words instead of a list of 256 bools. Explain how this manages memory better and how Loup's `modifier`/`safe` rules apply to the methods that flip bits.
+@@@EXPLANATION
+A handful of 64-bit words hold 256 flags in a few dozen bytes, while a `list[bool]` stores one element per flag. Each bit is reached with `index // 64` and `index % 64`; `|` sets it, `& bnot` clears it and `(word >> bit) & 1` reads it back as a `bool` (§1-5.1). Methods that assign the `var` words field must be declared `modifier`, and calls to them happen inside `safe { }`, which makes every mutation point visible to readers of the library's callers. To stay clear of the sign bit of Loup's signed `int`, this version uses 63 bits per word, so 256 flags take five words, still a tiny fixed footprint.
+@@@CODE
+@mode(host.scripted)
+
+let BITS = 63;
+
+class BitSet {
+    var words: list[int];
+
+    new(capacity: int) {
+        let count = (capacity + BITS - 1) // BITS;
+        this.words = [0 for k in 0..count];
+    }
+
+    pub modifier func add(index: int): void {
+        let w = index // BITS;
+        this.words[w] = this.words[w] | (1 << (index % BITS));
+    }
+
+    pub modifier func discard(index: int): void {
+        let w = index // BITS;
+        this.words[w] = this.words[w] & (bnot (1 << (index % BITS)));
+    }
+
+    pub func has(index: int): bool {
+        let w = index // BITS;
+        return ((this.words[w] >> (index % BITS)) & 1) == 1;
+    }
+
+    pub func wordCount(): int {
+        return this.words.length();
+    }
+}
+
+let reported = BitSet(256);
+safe {
+    for (id in [3, 64, 128, 200, 255]) {
+        reported.add(id);
+    }
+    reported.discard(128);
+}
+
+let missingFromWatchlist = [id for id in [3, 4, 128, 200, 255] if not reported.has(id)];
+println(i"words used: {$ reported.wordCount() $}");
+println(i"sensor 64 reported: {$ reported.has(64) $}");
+println(i"watchlist sensors still silent: {$ missingFromWatchlist $}");
+@@@END
+
+@@@ROW ad3dbbc9-a29e-537d-b6ea-bdebe6c53f64
+@@@LOUP_TOPIC explicit status-code comparisons instead of truthiness
+@@@CHECK run
+@@@INSTRUCTION
+We wrap a vendor's flash-storage routines that return C-style status codes (0 means success, anything else is an error). In C we wrote `if (!flash_write(...))`. How does Loup make handling those codes safer, given that an `int` can't be used as a condition, and what does the safe version of the write-then-verify sequence look like?
+@@@EXPLANATION
+In Loup `not` requires a `bool` operand, so `not flashWrite(...)` on an `int` is a compile error ("unary '!' requires a bool operand") and the inverted-meaning bug of `!status` cannot be written. The status must be compared explicitly, `status == OK`, and wrapping that comparison in a function that returns `bool` puts the convention in exactly one place. The sequence then uses short-circuit `and` so verification only runs after a successful write. The program simulates the vendor routines and handles a failing sector.
+@@@CODE
+@mode(host.scripted)
+
+let OK = 0;
+let ERR_WRITE_PROTECT = 3;
+let ERR_VERIFY = 7;
+
+# Simulated vendor routines returning C-style status codes.
+func flashWrite(sector: int, data: int): int {
+    return if (sector == 13) { ERR_WRITE_PROTECT } else { OK };
+}
+
+func flashVerify(sector: int, data: int): int {
+    return if (sector == 21) { ERR_VERIFY } else { OK };
+}
+
+# if (not flashWrite(4, 99)) { }   -> compile error: unary '!' requires a bool operand
+
+func succeeded(status: int): bool {
+    return status == OK;
+}
+
+func store(sector: int, data: int): string {
+    let written = succeeded(flashWrite(sector, data));
+    let verified = written and succeeded(flashVerify(sector, data));
+    if (verified) {
+        return "stored";
+    }
+    return if (not written) { "write failed" } else { "verify failed" };
+}
+
+for (sector in [4, 13, 21]) {
+    println(i"sector {$ sector $}: {$ store(sector, 99) $}");
+}
+@@@END
+
+@@@ROW afbfbb71-0d60-5066-8ac9-cc7a44d92d0b
+@@@LOUP_TOPIC percentage rollout gate with kill switch
+@@@CHECK run
+@@@INSTRUCTION
+We roll out a new recommendation model to a percentage of users, with a kill switch, an allowlist of internal testers that always get it, and a rule that users in the EU stay on the old model until legal signs off. Explain how to manage this rollout gate robustly in Loup so the precedence between those rules is unambiguous, and evaluate it for a sample of users.
+@@@EXPLANATION
+Rollout rules have precedence, and the most robust way to encode it is an ordered chain of early returns where each line is one decision, followed by the bucket check: kill switch first, then the legal block, then the allowlist, then the percentage. Bucketing uses a deterministic hash of the user ID modulo 100 so the same user always gets the same answer, and the comparison `bucket < percent` is the only arithmetic-to-boolean step. Loup's insistence on `bool` conditions (§1-6.3) means the flags cannot be confused with the percentage value. The program prints the decision and the deciding rule for each user, then the share that got the new model.
+@@@CODE
+@mode(host.scripted)
+
+struct Rollout {
+    killSwitch: bool;
+    percent: int;
+    euApproved: bool;
+}
+
+func bucket(userId: string): int {
+    var h = 7;
+    for (i in 0..userId.length()) {
+        h = (h * 31 + userId.byteAt(i)) % 1000003;
+    }
+    return h % 100;
+}
+
+func useNewModel(r: Rollout, userId: string, region: string, testers: list[string]): (bool, string) {
+    if (r.killSwitch) {
+        return (false, "kill switch");
+    }
+    if (region == "EU" and not r.euApproved) {
+        return (false, "EU pending legal");
+    }
+    if (testers.contains(userId)) {
+        return (true, "tester");
+    }
+    let b = bucket(userId);
+    return (b < r.percent, i"bucket {$ b $}");
+}
+
+let rollout = Rollout(killSwitch = false, percent = 30, euApproved = false);
+let testers = ["qa-1"];
+let users = [
+    ("u-1001", "US"),
+    ("u-1002", "EU"),
+    ("qa-1", "US"),
+    ("u-2040", "APAC"),
+    ("u-3301", "US"),
+    ("u-0077", "US")
+];
+
+var enabled = 0;
+for ((id, region) in users) {
+    let (on, why) = useNewModel(rollout, id, region, testers);
+    if (on) {
+        enabled = enabled + 1;
+    }
+    println(i"{$ id $} ({$ region $}): new={$ on $} [{$ why $}]");
+}
+println(i"enabled for {$ enabled $}/{$ users.length() $}");
+@@@END
+
+@@@ROW b8f31fa6-8a6b-5987-80bc-3e66cc793622
+@@@LOUP_TOPIC compile-time rejection of non-bool logical operands
+@@@LIB_NAME pressure
+@@@CHECK run
+@@@INSTRUCTION
+While bringing up a pressure-sensor board, a teammate wrote `if (sample and ready)` where `sample` is the raw ADC count. In C that compiles and quietly means "non-zero". What happens in Loup, how does that help us debug this class of bug before it reaches the hardware, and what should the corrected condition be?
+@@@EXPLANATION
+Loup reports `binary 'and' requires bool operands` at compile time, because `and`, `or` and `not` accept only `bool` (§1-5.1, `E_LOGICAL_NOT_BOOL` in the reference). The mistake surfaces at the desk instead of as a sensor that "works" except when the reading happens to be zero. The fix is to say what was meant, "a valid reading": `ready and sample >= ADC_FLOOR and sample < ADC_CEIL`. The predicate and the conversion to tenths of a kPa are a `@mode(portable)` library, integer-only like the board's firmware, and this host harness runs the same source over a sequence of raw samples, including a zero reading the C version would have treated as "no data" (§1-2.4.7).
+@@@LIB
+@mode(portable)
+
+pub let ADC_FLOOR = 0;
+pub let ADC_CEIL = 4095;
+
+# Rejected by the compiler:
+#   if (sample and ready) { ... }
+#   error: binary 'and' requires bool operands
+
+pub func validReading(sample: int, ready: bool): bool {
+    return ready and sample >= ADC_FLOOR and sample < ADC_CEIL;
+}
+
+## Pressure in tenths of a kPa (0.05 kPa per count).
+pub func toDeciKpa(sample: int): int {
+    return sample // 2;
+}
+@@@CODE
+@mode(host.scripted)
+
+from pressure import (validReading, toDeciKpa);
+
+let samples = [(812, true), (0, true), (4095, true), (1500, false), (2048, true)];
+
+for ((sample, ready) in samples) {
+    if (validReading(sample, ready)) {
+        let d = toDeciKpa(sample);
+        println(i"raw {$ sample $} -> {$ d // 10 $}.{$ d % 10 $} kPa");
+    } else {
+        let reason = if (not ready) { "conversion not ready" } else { "saturated" };
+        println(i"raw {$ sample $} skipped: {$ reason $}");
+    }
+}
+@@@END
+
+@@@ROW bc2fae14-4246-5ebf-9274-9e05e64af243
+@@@LOUP_TOPIC per-thread result masks merged with bitwise OR
+@@@CHECK run
+@@@INSTRUCTION
+Our genome-QC pipeline runs 6 checks over each of 40,000 reads, split across threads. Instead of returning a `list[bool]` of six entries per read, I want each worker to return one integer per read where bit k means "check k failed", and the coordinator to summarize which checks failed anywhere. Implement it and explain why this is the memory-efficient choice in Loup.
+@@@EXPLANATION
+A `list[bool]` per read is a separate collection object with one element per check, while an `int` mask holds all six results in one value; a worker returning `list[int]` therefore sends back a single flat list. Setting a failure is `mask | (1 << k)`, and merging across reads and threads is just `|`, so the summary needs no per-check counters. Because the masks are values copied out through `join()`, no shared state or locking is involved. The program reports, for each check, whether it failed anywhere and how many reads failed at least one check.
+@@@CODE
+@mode(host.scripted)
+
+let CHECKS = ["length", "gc-content", "n-bases", "quality", "adapter", "duplicate"];
+
+func qc(read: int): int {
+    var mask = 0;
+    if (read % 97 == 0) {
+        mask = mask | (1 << 0);
+    }
+    if (read % 89 == 5) {
+        mask = mask | (1 << 1);
+    }
+    if (read % 1000 == 999) {
+        mask = mask | (1 << 2);
+    }
+    if (read % 53 == 17) {
+        mask = mask | (1 << 3);
+    }
+    return mask;
+}
+
+func worker(batch: list[int]): list[int] {
+    return batch.map(func(r: int) => qc(r));
+}
+
+let readIds: list[int] = [i for i in 0..40000];
+let size = 10000;
+var handles: list[ThreadHandle[list[int]]] = [];
+for (k in 0..4) {
+    let part = readIds[k * size:(k + 1) * size];
+    handles.push(Thread.spawnWith(func() => worker(part)));
+}
+
+var merged = 0;
+var failingReads = 0;
+for (h in handles) {
+    for (m in h.join()) {
+        merged = merged | m;
+        if (m != 0) {
+            failingReads = failingReads + 1;
+        }
+    }
+}
+
+for (k in 0..CHECKS.length()) {
+    let failed = ((merged >> k) & 1) == 1;
+    println(i"{$ CHECKS[k] $}: failed somewhere = {$ failed $}");
+}
+
+println(i"reads failing at least one check: {$ failingReads $}");
+@@@END

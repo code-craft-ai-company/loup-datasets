@@ -1,0 +1,1500 @@
+@@@ROW b491b891-c4a0-559a-a5a0-d3e4cbedb0ea
+@@@LOUP_TOPIC Result with value semantics in concurrent request handling
+@@@CHECK run
+@@@INSTRUCTION
+Implement a session-validation step for a busy web server in plain imperative Loup, returning `Result[Session, AuthError]`, and explain how this Result-based design relates to memory safety when many requests are being handled at once.
+@@@EXPLANATION
+The validator never hands out a reference into shared state: `Session` is a struct, so `Ok(session)` gives each request its own copy, and a concurrent handler mutating its copy cannot affect another request's view (§1-10.3). Lookups go through `dict.get`, which returns an `Option`, so a missing token can't be read as garbage; the checked subscript would raise `KeyError` instead. `Err(AuthError...)` values hold only strings and ints, so they are `Sendable` and can cross threads or tasks as plain data. The imperative body is just early returns, one per rule.
+@@@CODE
+@mode(host.scripted)
+
+struct Session {
+    user: string;
+    expiresAt: int;
+    roles: list[string];
+}
+
+enum AuthError {
+    MissingToken,
+    UnknownToken(token: string),
+    Expired(user: string),
+    Forbidden(user: string, role: string),
+}
+
+let sessions = {
+    "t-1": Session(user = "ada", expiresAt = 2000, roles = ["admin"]),
+    "t-2": Session(user = "bob", expiresAt = 900, roles = ["viewer"]),
+};
+
+func authorize(token: string, now: int, needRole: string): Result[Session, AuthError] {
+    if (token.length() == 0) {
+        return Err(AuthError.MissingToken);
+    }
+    let s = match sessions.get(token) {
+        Some(found) => found,
+        None => { return Err(AuthError.UnknownToken(token = token)); },
+    };
+    if (s.expiresAt < now) {
+        return Err(AuthError.Expired(user = s.user));
+    }
+    if (not s.roles.contains(needRole)) {
+        return Err(AuthError.Forbidden(user = s.user, role = needRole));
+    }
+    return Ok(s);
+}
+
+for (req in [("t-1", "admin"), ("t-2", "viewer"), ("t-9", "viewer"), ("", "viewer")]) {
+    let (token, role) = req;
+    match authorize(token, 1000, role) {
+        Ok(s) => println(i"200 hello {$ s.user $}"),
+        Err(e) => println(i"401 {$ e $}"),
+    }
+}
+@@@END
+@@@ROW c3dbfe47-98e1-50ac-9b7d-fb0544851bab
+@@@LOUP_TOPIC Err payloads as value snapshots for debugging
+@@@CHECK run
+@@@INSTRUCTION
+While debugging an async cart-checkout task I noticed the cart in my error report had different contents from the cart at the moment of failure. How do Result errors and Loup's value vs reference semantics relate here, and how should the Err payload be built so the report is trustworthy?
+@@@EXPLANATION
+Class instances are references (ARC), so an error that stores a reference to a `Cart` object shows whatever the object holds when the report is printed, not when the failure happened. Structs and lists are values and are copied when stored, so an `Err` carrying a struct snapshot is frozen at the moment of failure (§1-10.3). Loup even rejects a struct field of class type (`E_STRUCT_CLASS_FIELD`), so the by-reference error has to be a class. That makes value payloads the maintainable choice for debugging data: the `Err` cannot be changed by later code and holds no reference that keeps the live object alive. The program fails a checkout, mutates the cart afterwards, and compares the two kinds of report.
+@@@CODE
+@mode(host.scripted)
+
+class Cart {
+    pub var items: list[string] = [];
+
+    pub modifier func add(item: string): void {
+        this.items.push(item);
+    }
+}
+
+struct CartSnapshot {
+    items: list[string];
+}
+
+class CheckoutByRef {
+    pub let cart: Cart;
+
+    new(cart: Cart) {
+        this.cart = cart;
+    }
+}
+
+struct CheckoutByValue {
+    snapshot: CartSnapshot;
+}
+
+async func checkout(cart: Cart): Task[(Result[int, CheckoutByRef], Result[int, CheckoutByValue])] {
+    let byRef: Result[int, CheckoutByRef] = Err(CheckoutByRef(cart));
+    let byValue: Result[int, CheckoutByValue] = Err(CheckoutByValue(snapshot = CartSnapshot(items = cart.items)));
+    return (byRef, byValue);
+}
+
+let cart = Cart();
+safe { cart.add("kettle"); }
+let (r1, r2) = await checkout(cart);
+safe { cart.add("toaster"); }
+println(i"report via reference: {$ r1.unwrap_err().cart.items $}");
+println(i"report via snapshot:  {$ r2.unwrap_err().snapshot.items $}");
+@@@END
+@@@ROW 10328ed5-4235-5a61-87be-9519aa156c3b
+@@@LOUP_TOPIC parallel checks combined with Result combinators
+@@@CHECK run
+@@@INSTRUCTION
+Show me a review bot that lints each file of a pull request on its own thread (max line length 100, no tabs) and then combines the per-file `Result`s declaratively with `filter` and `map` into a single verdict.
+@@@EXPLANATION
+Each thread returns `Result[string, string]` for its file, so the work is embarrassingly parallel with no shared state. After joining, the combination is declarative: `filter` keeps the failures (`is_err()`), `map` extracts their messages with `unwrap_err()`, and the verdict is a single expression over that list. No manual flags or nested loops are needed, and adding a new lint rule changes only the per-file function. Only `Sendable` values (strings and lists of strings) are captured by the thread closures (§2-1.8.1).
+@@@CODE
+@mode(host.scripted)
+
+func lintFile(path: string, lines: list[string]): Result[string, string] {
+    for (k in 0..lines.length()) {
+        let l = lines[k];
+        let n = k + 1;
+        if (l.length() > 100) {
+            return Err(i"{$ path $}:{$ n $}: line is {$ l.length() $} chars");
+        }
+        if (l.contains("\t")) {
+            return Err(i"{$ path $}:{$ n $}: tab character");
+        }
+    }
+    return Ok(path);
+}
+
+var long = "";
+for (i in 0..120) {
+    long = long + "x";
+}
+
+let pr = [("src/a.lpscr", ["let a = 1;"]), ("src/b.lpscr", ["ok", long]), ("src/c.lpscr", ["\tindented"])];
+var handles: list[ThreadHandle[Result[string, string]]] = [];
+for (f in pr) {
+    let (path, lines) = f;
+    handles.push(Thread.spawnWith(func() => lintFile(path, lines)));
+}
+let results = handles.map(func(h: ThreadHandle[Result[string, string]]): Result[string, string] { return h.join(); });
+
+let problems = results
+    .filter(func(r: Result[string, string]): bool { return r.is_err(); })
+    .map(func(r: Result[string, string]): string { return r.unwrap_err(); });
+let verdict = if (problems.length() == 0) { "APPROVE" } else { "REQUEST CHANGES" };
+println(verdict);
+for (p in problems) {
+    println(i"  {$ p $}");
+}
+@@@END
+@@@ROW 1087028b-26a4-563f-ab5d-175d3cf5bb62
+@@@LOUP_TOPIC orchestrating fallible steps with rollback
+@@@CHECK run
+@@@INSTRUCTION
+Write a deployment orchestrator for a production release: steps are a list of named closures returning `Result[string, string]`, they run in order, and if any step fails, every step that already succeeded is rolled back in reverse order. New steps should be addable without touching the orchestrator.
+@@@EXPLANATION
+Representing each step as data, a name plus `fn(): Result[string, string]` plus a rollback closure, makes the orchestrator extensible: it only knows "run, and on `Err` undo what was done". The `Result` of each step decides control flow; nothing throws, so the orchestrator can always reach the rollback loop. The returned `Result` summarises the release for the caller. The program deploys a release whose migration step fails, showing the reverse-order rollback.
+@@@CODE
+@mode(host.scripted)
+
+struct Step {
+    name: string;
+    run: fn(): Result[string, string];
+    undo: fn(): void;
+}
+
+func orchestrate(steps: list[Step]): Result[int, string] {
+    var done: list[Step] = [];
+    for (s in steps) {
+        let run = s.run;
+        match run() {
+            Ok(note) => {
+                println(i"[ok]   {$ s.name $}: {$ note $}");
+                done.push(s);
+            },
+            Err(e) => {
+                println(i"[fail] {$ s.name $}: {$ e $}");
+                for (k in 0..done.length()) {
+                    let undo = done[done.length() - 1 - k].undo;
+                    undo();
+                }
+                return Err(i"release aborted at '{$ s.name $}'");
+            },
+        }
+    }
+    return Ok(done.length());
+}
+
+let steps = [
+    Step(name = "upload", run = func(): Result[string, string] {
+        return Ok("artifact v42 stored");
+    }, undo = func(): void {
+        println("[undo] delete artifact v42");
+    }),
+    Step(name = "drain", run = func(): Result[string, string] {
+        return Ok("2 nodes drained");
+    }, undo = func(): void {
+        println("[undo] re-enable nodes");
+    }),
+    Step(name = "migrate", run = func(): Result[string, string] {
+        return Err("migration 0193 locks table 'orders'");
+    }, undo = func(): void {
+        println("[undo] nothing to revert");
+    }),
+    Step(name = "switch", run = func(): Result[string, string] {
+        return Ok("traffic on v42");
+    }, undo = func(): void {
+        println("[undo] traffic back to v41");
+    }),
+];
+println(repr(orchestrate(steps)));
+@@@END
+@@@ROW 1c3544c4-59b3-5396-a0f1-486922e60114
+@@@LOUP_TOPIC async functions returning Task[Result[T, E]]
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing the async API for a chat app's attachment uploader. Each attachment type (image, video, document) has its own async check that can reject it. Show a design where the checks are registered in a table and each returns `Task[Result[...]]`, so adding a new type later is one new entry.
+@@@EXPLANATION
+An `async func` that returns `Task[Result[int, Reject]]` makes the failure part of the awaited value: callers `await` and then `match`, with no hidden exception path. Storing the checks in a dict keyed by kind keeps the design extensible: the dispatcher looks up the check and awaits it, and an unknown kind is itself a `Result` error rather than a crash. The `Reject` enum is shared by every check so the UI can render all rejections the same way. The program uploads four attachments, including one of an unregistered type.
+@@@CODE
+@mode(host.scripted)
+
+enum Reject {
+    TooLarge(limitKb: int),
+    BadFormat(ext: string),
+    Unsupported(kind: string),
+}
+
+async func checkImage(name: string, kb: int): Task[Result[int, Reject]] {
+    if (kb > 5000) {
+        return Err(Reject.TooLarge(limitKb = 5000));
+    }
+    return Ok(kb);
+}
+
+async func checkVideo(name: string, kb: int): Task[Result[int, Reject]] {
+    if (not name.endsWith(".mp4")) {
+        return Err(Reject.BadFormat(ext = name));
+    }
+    return Ok(kb);
+}
+
+async func checkDocument(name: string, kb: int): Task[Result[int, Reject]] {
+    if (kb > 20000) {
+        return Err(Reject.TooLarge(limitKb = 20000));
+    }
+    return Ok(kb);
+}
+
+let checks = {"image": checkImage, "video": checkVideo, "document": checkDocument};
+
+async func upload(kind: string, name: string, kb: int): Task[Result[int, Reject]] {
+    return match checks.get(kind) {
+        Some(check) => await check(name, kb),
+        None => Err(Reject.Unsupported(kind = kind)),
+    };
+}
+
+let batch = [
+    ("image", "cat.png", 800),
+    ("video", "clip.avi", 9000),
+    ("image", "huge.png", 7000),
+    ("audio", "song.mp3", 300)
+];
+for (a in batch) {
+    let (kind, name, kb) = a;
+    match await upload(kind, name, kb) {
+        Ok(size) => println(i"{$ name $}: uploaded {$ size $} KB"),
+        Err(r) => println(i"{$ name $}: rejected {$ r $}"),
+    }
+}
+@@@END
+@@@ROW 29a76777-4a45-547a-83a1-1cc8f0e414c2
+@@@LOUP_TOPIC allocation-free Result decoding in libraries
+@@@CHECK run
+@@@INSTRUCTION
+Give me a worked example of a LEB128 varint decoder for a serialization library that returns `Result[(int, int), VarintError]` (value and bytes consumed) and keeps the error path free of string formatting.
+@@@EXPLANATION
+Low-level decoders run on every field of every message, so the `Result` should be as small as possible: the success value is a tuple of the decoded integer and the number of bytes consumed, and the error is a payload enum carrying only an offset. Nothing is formatted until a caller decides to print. Returning the consumed count in `Ok` lets the caller advance through a buffer without decoding twice. The program decodes three buffers: a one-byte value, the classic two-byte 300, and a truncated buffer.
+@@@CODE
+@mode(host.scripted)
+
+enum VarintError {
+    Truncated(at: int),
+    TooLong(at: int),
+}
+
+func decodeVarint(buf: list[int], start: int): Result[(int, int), VarintError] {
+    var value = 0;
+    var shift = 1;
+    var pos = start;
+    while (true) {
+        if (pos >= buf.length()) {
+            return Err(VarintError.Truncated(at = pos));
+        }
+        if (pos - start >= 9) {
+            return Err(VarintError.TooLong(at = pos));
+        }
+        let b = buf[pos];
+        value = value + (b % 128) * shift;
+        pos = pos + 1;
+        if (b < 128) {
+            return Ok((value, pos - start));
+        }
+        shift = shift * 128;
+    }
+    unreachable;
+}
+
+for (buf in [[5], [172, 2], [255, 255]]) {
+    match decodeVarint(buf, 0) {
+        Ok(pair) => {
+            let (v, used) = pair;
+            println(i"{$ buf $} -> {$ v $} ({$ used $} bytes)");
+        },
+        Err(Truncated(at)) => println(i"{$ buf $} -> truncated at byte {$ at $}"),
+        Err(TooLong(at)) => println(i"{$ buf $} -> varint too long at {$ at $}"),
+    }
+}
+@@@END
+@@@ROW 30fcaaf5-e8ac-59a8-bfd3-0d61d30d2911
+@@@LOUP_TOPIC interface-based validators returning Result
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked me to make our form-validation rules pluggable. Show a design where each rule is a class implementing a `Rule` interface whose `check` returns `Result[string, string]`, and a runner applies all rules and reports every failure, not just the first.
+@@@EXPLANATION
+An interface gives every rule the same shape, `check(value): Result[string, string]`, so the runner depends only on that contract and new rules are new classes. Because each rule reports through a `Result`, the runner can choose its policy; here it collects every `Err` so the user sees all problems at once instead of fixing them one round-trip at a time. A rule never throws for bad input; input problems are expected outcomes. The program validates two usernames against three rules.
+@@@CODE
+@mode(host.scripted)
+
+interface Rule {
+    func check(value: string): Result[string, string];
+}
+
+class MinLength implements Rule {
+    pub let n: int;
+
+    new(n: int) {
+        this.n = n;
+    }
+
+    pub func check(value: string): Result[string, string] {
+        if (value.length() < this.n) {
+            return Err(i"must be at least {$ this.n $} characters");
+        }
+        return Ok(value);
+    }
+}
+
+class NoSpaces implements Rule {
+    pub func check(value: string): Result[string, string] {
+        if (value.contains(" ")) {
+            return Err("must not contain spaces");
+        }
+        return Ok(value);
+    }
+}
+
+class NotReserved implements Rule {
+    pub let words: list[string];
+
+    new(words: list[string]) {
+        this.words = words;
+    }
+
+    pub func check(value: string): Result[string, string] {
+        if (this.words.contains(value)) {
+            return Err(i"'{$ value $}' is reserved");
+        }
+        return Ok(value);
+    }
+}
+
+func validate(value: string, rules: list[Rule]): Result[string, list[string]] {
+    var errors: list[string] = [];
+    for (r in rules) {
+        match r.check(value) {
+            Ok(_) => {},
+            Err(e) => errors.push(e),
+        }
+    }
+    if (errors.length() > 0) {
+        return Err(errors);
+    }
+    return Ok(value);
+}
+
+let rules: list[Rule] = [MinLength(4), NoSpaces(), NotReserved(["root", "admin"])];
+for (name in ["grace_h", "ad m"]) {
+    println(i"{$ name $}: {$ repr(validate(name, rules)) $}");
+}
+@@@END
+@@@ROW 376a6fe4-3bb8-5384-a2de-9ddf008d3f59
+@@@LOUP_TOPIC imperative header validation with Result
+@@@CHECK run
+@@@INSTRUCTION
+Show a worked example of validating a 16-byte disk-image header (magic bytes, version, block size power of two, checksum) step by step, returning `Result[Header, string]` from the validator.
+@@@EXPLANATION
+Imperative validation reads best as a sequence of guards, each returning `Err` with a precise message the moment a rule fails, and a single `Ok(Header(...))` at the end built from fields that have all been checked. Because the struct is only constructed after every guard passes, no caller can ever hold a `Header` with an invalid block size. Index reads are bounds-checked anyway, but the length guard comes first so a short buffer becomes a clean `Err` rather than an `IndexError`. The program validates a good header and three corrupted ones.
+@@@CODE
+@mode(host.scripted)
+
+struct Header {
+    version: int;
+    blockSize: int;
+}
+
+func checksum(bytes: list[int]): int {
+    var sum = 0;
+    for (i in 0..15) {
+        sum = (sum + bytes[i]) % 256;
+    }
+    return sum;
+}
+
+func validateHeader(b: list[int]): Result[Header, string] {
+    if (b.length() != 16) {
+        return Err(i"header must be 16 bytes, got {$ b.length() $}");
+    }
+    if (b[0] != 76 or b[1] != 73 or b[2] != 77 or b[3] != 71) {
+        return Err("bad magic, expected 'LIMG'");
+    }
+    let version = b[4];
+    if (version < 1 or version > 3) {
+        return Err(i"unsupported version {$ version $}");
+    }
+    let blockSize = b[5] * 256 + b[6];
+    if (blockSize == 0 or blockSize % 512 != 0) {
+        return Err(i"block size {$ blockSize $} is not a multiple of 512");
+    }
+    if (checksum(b) != b[15]) {
+        return Err(i"checksum mismatch: stored {$ b[15] $}, computed {$ checksum(b) $}");
+    }
+    return Ok(Header(version = version, blockSize = blockSize));
+}
+
+func withSum(b: list[int]): list[int] {
+    var out = b;
+    out[15] = checksum(b);
+    return out;
+}
+
+let good = withSum([76, 73, 77, 71, 2, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+var badSum = good;
+badSum[15] = 1;
+println(repr(validateHeader(good)));
+println(repr(validateHeader([76, 73, 77])));
+println(repr(validateHeader(withSum([76, 73, 77, 71, 2, 1, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0]))));
+println(repr(validateHeader(badSum)));
+@@@END
+@@@ROW 4d3d2dc8-776d-57a2-9c79-e70cf7b2316a
+@@@LOUP_TOPIC consuming async generator items as Results
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate an async generator that streams parsed telemetry records one at a time as `Result[int, string]` values, with the consumer handling each one as it arrives so the whole stream is never held in memory.
+@@@EXPLANATION
+An `async gen func` yields values lazily; each `for await` iteration asks for the next one (§2-1.4). Yielding a `Result` per record lets the producer report a bad line without stopping the stream: the consumer handles `Ok` and `Err` as they come, keeping only counters. This is memory-efficient because neither side builds a list of records or errors. The generator here parses `name=value` lines, and the consumer keeps a running maximum and an error count.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+async gen func readings(lines: list[string]): AsyncIterable[Result[int, string]] {
+    for (line in lines) {
+        let kv = line.split("=");
+        if (kv.length() != 2) {
+            yield Err(i"malformed line '{$ line $}'");
+        } else {
+            yield parseInt(kv[1]);
+        }
+    }
+}
+
+async func main(): Task[void] {
+    let feed = ["rpm=1200", "rpm=1350", "rpm", "rpm=fast", "rpm=1290"];
+    var maxRpm = 0;
+    var errors = 0;
+    for await (r in readings(feed)) {
+        match r {
+            Ok(v) => {
+                if (v > maxRpm) {
+                    maxRpm = v;
+                }
+            },
+            Err(e) => {
+                errors = errors + 1;
+                println(i"skip: {$ e $}");
+            },
+        }
+    }
+    println(i"max rpm {$ maxRpm $}, {$ errors $} bad records");
+}
+
+await main();
+@@@END
+@@@ROW 565a6604-2b85-58b4-9d2b-e15b98ea6984
+@@@LOUP_TOPIC wrapping pool exhaustion in Result
+@@@CHECK run
+@@@INSTRUCTION
+On a device with a fixed pool of 4 DMA buffers, show how to wrap buffer acquisition in a `Result` so that running out of buffers is a safe, handled outcome, and how a higher layer adds its own context to that error.
+@@@EXPLANATION
+The pool returns `Result[int, PoolError]`: either the index of a free buffer or `Exhausted` with the pool size. Nothing is allocated beyond the fixed list, and a caller can only get a buffer index through `Ok`. The transfer layer (`withTransfer`) wraps the pool error with `map_err` to add which transfer was starved, so the log is useful without the pool knowing about transfers. The pool is a class with `modifier` methods called from a `safe` context (§3-2.4.11), so mutation of the shared pool is explicit at every call.
+@@@CODE
+@mode(host.scripted)
+
+enum PoolError {
+    Exhausted(size: int),
+}
+
+struct TransferError {
+    transfer: string;
+    cause: PoolError;
+}
+
+class BufferPool {
+    var inUse: list[bool] = [false, false, false, false];
+
+    pub modifier func acquire(): Result[int, PoolError] {
+        for (i in 0..this.inUse.length()) {
+            if (not this.inUse[i]) {
+                this.inUse[i] = true;
+                return Ok(i);
+            }
+        }
+        return Err(PoolError.Exhausted(size = this.inUse.length()));
+    }
+
+    pub modifier func release(i: int): void {
+        this.inUse[i] = false;
+    }
+}
+
+func withTransfer(r: Result[int, PoolError], name: string): Result[int, TransferError] {
+    return r.map_err(func(e: PoolError): TransferError { return TransferError(transfer = name, cause = e); });
+}
+
+let pool = BufferPool();
+safe {
+    for (name in ["adc0", "adc1", "uart", "spi", "i2s"]) {
+        match withTransfer(pool.acquire(), name) {
+            Ok(buf) => println(i"{$ name $} -> buffer {$ buf $}"),
+            Err(e) => println(i"{$ e.transfer $} deferred: {$ e.cause $}"),
+        }
+    }
+    pool.release(2);
+    println(repr(withTransfer(pool.acquire(), "i2s")));
+}
+@@@END
+@@@ROW 5f486dd2-6350-5176-b1c9-451c516d299b
+@@@LOUP_TOPIC budget-enforcing inserts returning Result
+@@@CHECK run
+@@@INSTRUCTION
+Implement a byte-budgeted cache for rendered map tiles: `insert(key, bytes)` returns `Result[int, string]` and evicts oldest tiles to make room, but refuses (with an Err) any single tile larger than the whole budget. It should behave the same whether the cache holds 10 tiles or 10,000.
+@@@EXPLANATION
+The insert either succeeds, possibly after evictions, and returns the bytes now in use, or returns `Err` for an impossible request. The oldest-first eviction keeps a list of keys in insertion order, so each eviction is a constant amount of work and the cache scales with its size. The `Err` is reserved for the one case the cache cannot fix by itself; ordinary pressure is handled internally rather than pushed to callers. The program inserts tiles into a 1000-byte budget and shows the evictions and the refusal.
+@@@CODE
+@mode(host.scripted)
+
+class TileCache {
+    pub let budget: int;
+    var used: int = 0;
+    var order: list[string] = [];
+    var sizes: dict[string, int] = {};
+
+    new(budget: int) {
+        this.budget = budget;
+    }
+
+    pub modifier func insert(key: string, bytes: int): Result[int, string] {
+        if (bytes > this.budget) {
+            return Err(i"tile {$ key $} ({$ bytes $} B) exceeds the whole budget of {$ this.budget $} B");
+        }
+        while (this.used + bytes > this.budget) {
+            let oldest = this.order[0];
+            this.order = this.order.slice(1, this.order.length());
+            this.used = this.used - this.sizes[oldest];
+            this.sizes.remove(oldest);
+            println(i"  evicted {$ oldest $}");
+        }
+        this.order.push(key);
+        this.sizes[key] = bytes;
+        this.used = this.used + bytes;
+        return Ok(this.used);
+    }
+}
+
+let cache = TileCache(1000);
+safe {
+    for (t in [("z3/1/1", 400), ("z3/1/2", 350), ("z3/2/1", 300), ("z1/0/0", 2500), ("z3/2/2", 200)]) {
+        let (key, bytes) = t;
+        println(i"insert {$ key $}: {$ repr(cache.insert(key, bytes)) $}");
+    }
+}
+@@@END
+@@@ROW 678dcabc-5402-50d4-b0f0-76c8f570501f
+@@@LOUP_TOPIC tracing Result outcomes through a request pipeline
+@@@CHECK run
+@@@INSTRUCTION
+Our API server occasionally returns 500 and we can't tell which pipeline stage produced the Err. Show a way to debug it: run each request through parse, authorize and load stages, tag every log line with a request id, and record which stage first failed.
+@@@EXPLANATION
+Give the pipeline a small `trace` helper that runs one stage, logs the request id, stage name and `repr` of the outcome, and passes the `Result` on unchanged. Stages are chained with `?`, so the first `Err` ends the request and the last log line names the failing stage. Wrapping the stage error into a `StageError` struct with the stage name makes the final 500 response self-explanatory too. This is robust because the logging cannot change the outcome: it only observes the `Result` value.
+@@@CODE
+@mode(host.scripted)
+
+struct StageError {
+    stage: string;
+    detail: string;
+}
+
+func trace(rid: string, stage: string, r: Result[string, string]): Result[string, StageError] {
+    println(i"  [{$ rid $}] {$ stage $}: {$ repr(r) $}");
+    return r.map_err(func(e: string): StageError {
+        return StageError(stage = stage, detail = e);
+    });
+}
+
+func parseBody(body: string): Result[string, string] {
+    if (not body.startsWith("{")) {
+        return Err("body is not JSON");
+    }
+    return Ok(body);
+}
+
+func authorize(user: string): Result[string, string] {
+    if (user == "mallory") {
+        return Err("token revoked");
+    }
+    return Ok(user);
+}
+
+func loadOrder(id: string): Result[string, string] {
+    if (id == "o-404") {
+        return Err("order not found");
+    }
+    return Ok(i"order {$ id $}");
+}
+
+func handle(rid: string, body: string, user: string, id: string): Result[string, StageError] {
+    trace(rid, "parse", parseBody(body))?;
+    trace(rid, "authorize", authorize(user))?;
+    let order = trace(rid, "load", loadOrder(id))?;
+    return Ok(order);
+}
+
+for (req in [("r1", "{}", "ada", "o-1"), ("r2", "{}", "mallory", "o-1"), ("r3", "{}", "ada", "o-404")]) {
+    let (rid, body, user, id) = req;
+    match handle(rid, body, user, id) {
+        Ok(o) => println(i"{$ rid $} 200 {$ o $}"),
+        Err(e) => println(i"{$ rid $} 500 failed in '{$ e.stage $}': {$ e.detail $}"),
+    }
+}
+@@@END
+@@@ROW 6b4addae-e163-5614-b271-0324eb3d00ca
+@@@LOUP_TOPIC Result-returning path canonicalization
+@@@CHECK run
+@@@INSTRUCTION
+Design a path canonicalizer for a sandboxed file server: given a root-relative path like "docs/../img/./logo.png", return `Result[string, string]` with the normalized path, or an Err if the path would escape the root. Keep it lean: one pass over the segments, one output list.
+@@@EXPLANATION
+The function walks the segments once, pushing names onto a stack and popping on `..`; the only allocation is that stack. Escaping the root is detected the moment a `..` arrives with an empty stack, and the function returns `Err` right there instead of building a partial path. Returning the canonical form in `Ok` means downstream code never re-normalizes, and a path can only reach the file layer by passing this check. The program canonicalizes four paths, two of which try to escape.
+@@@CODE
+@mode(host.scripted)
+
+func canonicalize(path: string): Result[string, string] {
+    if (path.startsWith("/")) {
+        return Err(i"absolute path '{$ path $}' not allowed");
+    }
+    var stack: list[string] = [];
+    for (seg in path.split("/")) {
+        if (seg == "" or seg == ".") {
+            continue;
+        }
+        if (seg == "..") {
+            if (stack.length() == 0) {
+                return Err(i"'{$ path $}' escapes the root");
+            }
+            stack = stack.slice(0, stack.length() - 1);
+            continue;
+        }
+        stack.push(seg);
+    }
+    return Ok(stack.join("/"));
+}
+
+for (p in ["docs/../img/./logo.png", "a//b/c/..", "../etc/passwd", "img/../../secret"]) {
+    println(i"{$ p $} -> {$ repr(canonicalize(p)) $}");
+}
+@@@END
+@@@ROW 6db42922-14a1-52c9-b795-7a140b2679aa
+@@@LOUP_TOPIC converting IoError exceptions into Result at a boundary
+@@@CHECK run
+@@@INSTRUCTION
+The file functions in my systems tool throw IoError, but the rest of the code base is built around Result. Show how to handle that boundary with a small wrapper that converts the exception into `Result[string, int]` carrying the OS error number, and how callers then branch on "missing" versus other failures.
+@@@EXPLANATION
+`readText` raises `IoError` whose `code` is the platform error number (2 for a missing file, §1-18.1). A wrapper that catches only `IoError` and returns `Err(e.code)` turns the exception into a compact value, an int, which callers can branch on without string matching. Anything that is not an `IoError` is not caught, so real bugs still surface. The program writes a scratch file, then reads it and a missing file through the wrapper; the scratch file is removed with `io.fs`'s `remove` in a `finally` block so it never leaks.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func tryRead(path: string): Result[string, int] {
+    try {
+        return Ok(readText(path));
+    } catch (IoError as e) {
+        return Err(e.code);
+    }
+}
+
+func describe(path: string): string {
+    return match tryRead(path) {
+        Ok(text) => i"{$ path $}: {$ text.length() $} bytes",
+        Err(2) => i"{$ path $}: not found, using defaults",
+        Err(code) => i"{$ path $}: unreadable (os error {$ code $})",
+    };
+}
+
+let scratch = "eh_tryread_demo.txt";
+writeText(scratch, "threads=4\n");
+try {
+    println(describe(scratch));
+    println(describe("no_such_dir/settings.conf"));
+} finally {
+    remove(scratch);
+}
+@@@END
+@@@ROW 7c1e48d4-1e98-59be-aeac-942ad3f7d8f6
+@@@LOUP_TOPIC per-token Result in a tokenizer hot loop
+@@@CHECK run
+@@@INSTRUCTION
+Code review question: in our expression tokenizer, should `nextToken` throw on an unexpected character or return a Result? Show the Result-based design and how the driver loop reports the exact column of the bad character.
+@@@EXPLANATION
+A tokenizer sees bad characters as part of normal input, so `nextToken` returning `Result[(Token, int), LexError]` (the token plus the next position) keeps the failure on the ordinary return path: no exception object, no stack trace, and the driver loop stays a simple `while` with a `match`. The error carries the column and the character, which is all an editor needs to underline the problem. Throwing would be justified only for internal bugs. The program tokenizes a valid expression and one with a stray `$`.
+@@@CODE
+@mode(host.scripted)
+
+enum Token {
+    Num(value: int),
+    Op(sym: string),
+}
+
+struct LexError {
+    column: int;
+    found: string;
+}
+
+func nextToken(src: string, pos: int): Result[(Token, int), LexError] {
+    let c = src.substring(pos, pos + 1);
+    if ("+-*/()".contains(c)) {
+        return Ok((Token.Op(sym = c), pos + 1));
+    }
+    if ("0123456789".contains(c)) {
+        var end = pos;
+        var value = 0;
+        while (end < src.length() and "0123456789".contains(src.substring(end, end + 1))) {
+            value = value * 10 + src.substring(end, end + 1).toInt();
+            end = end + 1;
+        }
+        return Ok((Token.Num(value = value), end));
+    }
+    return Err(LexError(column = pos + 1, found = c));
+}
+
+func tokenize(src: string): Result[list[Token], LexError] {
+    var tokens: list[Token] = [];
+    var pos = 0;
+    while (pos < src.length()) {
+        if (src.substring(pos, pos + 1) == " ") {
+            pos = pos + 1;
+            continue;
+        }
+        let (tok, next) = nextToken(src, pos)?;
+        tokens.push(tok);
+        pos = next;
+    }
+    return Ok(tokens);
+}
+
+for (src in ["12 * (3 + 40)", "7 + $x"]) {
+    match tokenize(src) {
+        Ok(ts) => println(i"{$ ts.length() $} tokens: {$ ts $}"),
+        Err(e) => println(i"{$ src $} -> column {$ e.column $}: unexpected '{$ e.found $}'"),
+    }
+}
+@@@END
+@@@ROW 81cfaa65-9c89-5d22-9d37-ae30c8435e74
+@@@LOUP_TOPIC layered Result errors with map_err in portable firmware
+@@@LIB_NAME abswheel
+@@@CHECK run
+@@@INSTRUCTION
+Show how a CAN-bus firmware module can wrap frame-level errors (bad DLC, unknown ID) into a vehicle-level `BrakeFault` using `map_err`, so the brake controller code only ever sees its own error type.
+@@@EXPLANATION
+Each layer owns its error type: the frame decoder returns `Result[int, FrameError]`, and the brake controller converts at its boundary with `map_err` into `BrakeFault`, adding which wheel sensor it was reading. This keeps the controller maintainable: its `match` covers only brake-level faults, and changing the frame decoder's internals does not ripple upward. Both layers are the module's firmware, a `@mode(portable)` library (§1-2.4.7), so the wheel is an enum and a frame arrives as its id, length and two data bytes. The host harness decodes three frames for the left and right wheel-speed sensors.
+@@@LIB
+@mode(portable)
+
+pub enum Wheel {
+    Left;
+    Right;
+}
+
+pub enum FrameError {
+    BadLength(dlc: int),
+    UnknownId(id: int),
+}
+
+pub enum BrakeFault {
+    SensorLost(wheel: Wheel, reason: FrameError),
+}
+
+pub func decodeSpeed(id: int, dlc: int, hi: int, lo: int): Result[int, FrameError] {
+    if (id != 416 and id != 417) {
+        return Err(FrameError.UnknownId(id = id));
+    }
+    if (dlc != 2) {
+        return Err(FrameError.BadLength(dlc = dlc));
+    }
+    return Ok(hi * 256 + lo);
+}
+
+pub func wheelSpeed(wheel: Wheel, id: int, dlc: int, hi: int, lo: int): Result[int, BrakeFault] {
+    return decodeSpeed(id, dlc, hi, lo).map_err(func(e: FrameError): BrakeFault {
+        return BrakeFault.SensorLost(wheel = wheel, reason = e);
+    });
+}
+@@@CODE
+@mode(host.scripted)
+
+from abswheel import (Wheel, FrameError, BrakeFault, wheelSpeed);
+
+for (f in [(Wheel.Left, 416, 2, 1, 44), (Wheel.Right, 417, 1, 1, 0), (Wheel.Right, 999, 2, 1, 40)]) {
+    let (wheel, id, dlc, hi, lo) = f;
+    match wheelSpeed(wheel, id, dlc, hi, lo) {
+        Ok(v) => println(i"{$ wheel $} wheel {$ v $} rpm"),
+        Err(BrakeFault.SensorLost(w, r)) => println(i"ABS degraded: {$ w $} sensor lost ({$ r $})"),
+    }
+}
+@@@END
+@@@ROW 893f831f-a4da-5d89-ae54-2f58aaf629bd
+@@@LOUP_TOPIC JSON serialization steps returning Result
+@@@CHECK run
+@@@INSTRUCTION
+Give an example of an async export task that reads order records, validates them, and serializes each valid one to JSON with `system.json`, returning `Task[Result[string, string]]` per order so the exporter can report which orders were skipped.
+@@@EXPLANATION
+`system.json` itself speaks `Result`: `parse` returns `Result[Any, string]` and helpers like `getInt` return `Result[int, string]`, so they compose with `?` inside a `Result`-returning async function. Each order is exported by one awaited call, and the exporter matches the outcome to either write the JSON line or record why the order was skipped. `stringify` turns a `dict[string, Any]` into compact JSON. The program exports three orders, one with a missing quantity.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (parse, stringify, getString, getInt);
+
+async func exportOrder(raw: string): Task[Result[string, string]] {
+    let doc = parse(raw)?;
+    let id = getString(doc, "id")?;
+    let qty = getInt(doc, "qty")?;
+    if (qty <= 0) {
+        return Err(i"{$ id $}: quantity must be positive");
+    }
+    let out: dict[string, Any] = {"order": id, "units": qty, "status": "exported"};
+    return Ok(stringify(out));
+}
+
+let records = [
+    "{\"id\": \"A-100\", \"qty\": 3}",
+    "{\"id\": \"A-101\"}",
+    "{\"id\": \"A-102\", \"qty\": 0}",
+];
+var skipped: list[string] = [];
+for (r in records) {
+    match await exportOrder(r) {
+        Ok(line) => println(line),
+        Err(e) => skipped.push(e),
+    }
+}
+println(i"skipped: {$ skipped $}");
+@@@END
+@@@ROW 90c0a20f-e93d-5753-8b70-23976c098b6a
+@@@LOUP_TOPIC serializing Result values to text and back
+@@@CHECK run
+@@@INSTRUCTION
+For a memoizing cache library that persists results to text, write explicit encode/decode functions for `Result[int, string]` values (e.g. "ok:42" and "err:timeout"), with decode itself returning a Result for corrupted entries.
+@@@EXPLANATION
+A `Result` is an ordinary enum, so serializing it is a `match` with one arm per variant, and deserializing is a parse that can itself fail. The decoder therefore returns `Result[Result[int, string], string]`: the outer layer reports a corrupt cache entry, the inner layer is the original cached outcome. Keeping both levels explicit avoids the classic bug of treating a corrupt entry as a cached failure. The program round-trips two values and decodes two corrupt entries.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func encode(r: Result[int, string]): string {
+    return match r {
+        Ok(v) => i"ok:{$ v $}",
+        Err(e) => i"err:{$ e $}",
+    };
+}
+
+func decode(line: string): Result[Result[int, string], string] {
+    if (line.startsWith("ok:")) {
+        let v = parseInt(line.substring(3, line.length()))?;
+        return Ok(Ok(v));
+    }
+    if (line.startsWith("err:")) {
+        return Ok(Err(line.substring(4, line.length())));
+    }
+    return Err(i"corrupt cache entry '{$ line $}'");
+}
+
+let cached: list[Result[int, string]] = [Ok(42), Err("upstream timeout")];
+for (r in cached) {
+    let text = encode(r);
+    let back = decode(text);
+    println(i"{$ repr(r) $} -> '{$ text $}' -> {$ repr(back) $}");
+}
+println(repr(decode("ok:4x")));
+println(repr(decode("maybe:1")));
+@@@END
+@@@ROW 974959db-2adc-5a9a-bce1-07443405880d
+@@@LOUP_TOPIC adding context on the Err path only
+@@@CHECK run
+@@@INSTRUCTION
+Show an async DNS-resolver wrapper that adds the hostname and attempt number to a resolver error, but only when the lookup actually fails, so successful lookups don't pay for building any context.
+@@@EXPLANATION
+`map_err` takes a closure that runs only when the `Result` is an `Err`; on `Ok` the value passes through untouched and the closure is never called. Putting the context-building there (formatting the hostname and attempt) means the common successful path costs nothing extra. The wrapper is an `async func` returning `Task[Result[string, string]]`, so callers simply `await` and `match`. The program counts how many times the context closure ran across four lookups.
+@@@CODE
+@mode(host.scripted)
+
+class Calls {
+    var n: int = 0;
+
+    pub modifier func tick(): void {
+        this.n = this.n + 1;
+    }
+
+    pub func count(): int {
+        return this.n;
+    }
+}
+
+let contextBuilt = Calls();
+let zone = {"api.example.org": "203.0.113.7", "cdn.example.org": "198.51.100.2"};
+
+async func rawResolve(host: string): Task[Result[string, string]] {
+    return match zone.get(host) {
+        Some(ip) => Ok(ip),
+        None => Err("NXDOMAIN"),
+    };
+}
+
+async func resolve(host: string, tries: int): Task[Result[string, string]] {
+    let r = await rawResolve(host);
+    return r.map_err(func(e: string): string {
+        safe {
+            contextBuilt.tick();
+        }
+        return i"resolve {$ host $} (attempt {$ tries $}): {$ e $}";
+    });
+}
+
+let hosts = ["api.example.org", "cdn.example.org", "old.example.org", "api.example.org"];
+for (k in 0..hosts.length()) {
+    println(repr(await resolve(hosts[k], k + 1)));
+}
+
+println(i"context built {$ contextBuilt.count() $} time(s) for 4 lookups");
+@@@END
+@@@ROW a319a7b0-3fb0-5af1-a151-a71059ecea2b
+@@@LOUP_TOPIC orchestrating async steps with ? in Task[Result]
+@@@CHECK run
+@@@INSTRUCTION
+Orchestrate a ride-hailing booking as three async steps (locate rider, find driver, price trip) where each returns `Task[Result[...]]`, using `?` after each `await` so the booking function reads straight through and returns the first failure.
+@@@EXPLANATION
+`?` works inside an `async func` whose declared result is a `Result`: `(await step())?` unwraps an `Ok` or returns the `Err` from the booking function immediately (§1-5.7). The orchestration is therefore three lines with no nested matches and no extra objects; the error is just the value that came back. Every step shares the `BookingError` enum so no conversion is needed. The program books three rides: one succeeds, one finds no driver, one is outside the service area.
+@@@CODE
+@mode(host.scripted)
+
+enum BookingError {
+    OutsideArea(zone: string),
+    NoDriver,
+}
+
+async func locate(rider: string): Task[Result[string, BookingError]] {
+    if (rider == "remote-rita") {
+        return Err(BookingError.OutsideArea(zone = "Z9"));
+    }
+    return Ok("Z1");
+}
+
+async func findDriver(zone: string, hour: int): Task[Result[string, BookingError]] {
+    if (hour == 4) {
+        return Err(BookingError.NoDriver);
+    }
+    return Ok(i"driver in {$ zone $}");
+}
+
+async func price(zone: string, km: int): Task[Result[int, BookingError]] {
+    return Ok(300 + km * 120);
+}
+
+async func book(rider: string, hour: int, km: int): Task[Result[string, BookingError]] {
+    let zone = (await locate(rider))?;
+    let driver = (await findDriver(zone, hour))?;
+    let cents = (await price(zone, km))?;
+    return Ok(i"{$ driver $}, fare {$ cents $} cents");
+}
+
+println(repr(await book("ada", 18, 7)));
+println(repr(await book("ada", 4, 7)));
+println(repr(await book("remote-rita", 18, 7)));
+@@@END
+@@@ROW a32d4edf-0a12-5117-a45f-8cebd56652a9
+@@@LOUP_TOPIC partitioning lists of Result values
+@@@CHECK run
+@@@INSTRUCTION
+During review of a database migration script I want to replace the ad-hoc success/failure bookkeeping with a helper: `partition(results)` that splits a `list[Result[string, string]]` into the applied migrations and the errors. Write it imperatively and use it on a sample run.
+@@@EXPLANATION
+A plain loop with a `match` per element is the clearest way to manage a list of `Result` values: `Ok` values go into one list and `Err` values into another, and the helper returns both as a tuple. Callers destructure the tuple (`let (applied, failed) = ...`) and decide what a partial run means; here any failure marks the migration batch as needing attention. The helper is written for strings, and nothing in it depends on what a migration does; a generic `partition[T, E]` would have the same body.
+@@@CODE
+@mode(host.scripted)
+
+func partition(results: list[Result[string, string]]): (list[string], list[string]) {
+    var oks: list[string] = [];
+    var errs: list[string] = [];
+    for (r in results) {
+        match r {
+            Ok(v) => oks.push(v),
+            Err(e) => errs.push(e),
+        }
+    }
+    return (oks, errs);
+}
+
+func applyMigration(name: string): Result[string, string] {
+    if (name.contains("drop")) {
+        return Err(i"{$ name $}: destructive migration needs --allow-drop");
+    }
+    return Ok(name);
+}
+
+let plan = ["0041_add_index", "0042_drop_legacy_users", "0043_add_column"];
+var results: list[Result[string, string]] = [];
+for (m in plan) {
+    results.push(applyMigration(m));
+}
+
+let (applied, failed) = partition(results);
+println(i"applied: {$ applied $}");
+println(i"failed:  {$ failed $}");
+if (failed.length() > 0) {
+    println("status: NEEDS ATTENTION");
+}
+@@@END
+@@@ROW a789fa6f-0bdc-5c70-aac1-b9ce26bea420
+@@@LOUP_TOPIC refactoring bool validators into Result
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this password-policy check from our auth library so callers learn *why* a password was rejected, and so new rules can be added without changing the return type again:
+
+```
+func isAcceptable(pw: string): bool {
+    return pw.length() >= 12 and not pw.contains(" ");
+}
+```
+@@@EXPLANATION
+A `bool` answers "is it ok?" but throws away the reason, so every caller that wants to tell the user what to fix has to re-run the checks. Returning `Result[string, PolicyViolation]` keeps the yes/no (`is_ok()`) while carrying the specific violation, and the enum is the extension point: a new rule is a new variant plus one guard, and the signature never changes again. Existing boolean call sites can migrate gradually with `isAcceptable(pw).is_ok()`. The program checks four passwords.
+@@@CODE
+@mode(host.scripted)
+
+enum PolicyViolation {
+    TooShort(min: int, actual: int),
+    ContainsSpace,
+    NoDigit,
+}
+
+func isAcceptable(pw: string): Result[string, PolicyViolation] {
+    if (pw.length() < 12) {
+        return Err(PolicyViolation.TooShort(min = 12, actual = pw.length()));
+    }
+    if (pw.contains(" ")) {
+        return Err(PolicyViolation.ContainsSpace);
+    }
+    var hasDigit = false;
+    for (c in pw.chars()) {
+        if ("0123456789".contains(c)) {
+            hasDigit = true;
+        }
+    }
+    if (not hasDigit) {
+        return Err(PolicyViolation.NoDigit);
+    }
+    return Ok(pw);
+}
+
+for (pw in ["hunter2", "correct horse 9", "longpasswordnodigits", "glacier-otter-77"]) {
+    let r = isAcceptable(pw);
+    let verdict = match r {
+        Ok(_) => "accepted",
+        Err(TooShort(min, actual)) => i"needs {$ min - actual $} more characters",
+        Err(ContainsSpace) => "remove spaces",
+        Err(NoDigit) => "add a digit",
+    };
+    println(i"{$ pw $}: {$ verdict $} (old bool API: {$ r.is_ok() $})");
+}
+@@@END
+@@@ROW a8b36ff0-3417-5fe5-ab6a-a95e12308a2f
+@@@LOUP_TOPIC wrapping errors with the original kept as a field
+@@@LIB_NAME fwimage
+@@@CHECK run
+@@@INSTRUCTION
+In review I flagged a firmware-update parser that replaces the decoder's error with a generic "bad image". Show the low-level fix: wrap the decoder's typed error inside the updater's error so the original reason survives, and print the full chain.
+@@@EXPLANATION
+Replacing an error with a vaguer one loses information that only the lower layer had. Instead, make the outer error a struct with a field holding the inner error, and convert with `map_err` at the boundary; both are values, so nothing is boxed or shared. The parser runs on the device during an update, so it is a `@mode(portable)` library (§1-2.4.7): the image is a struct over a fixed `buffer[int, 8]` and the outer error records the update slot rather than a file name. The host harness renders the chain, outer context followed by the inner cause, much like the cause chain the default report prints for chained exceptions (§1-6.10, §1-18.4), for one good and two bad images.
+@@@LIB
+@mode(portable)
+
+pub enum DecodeError {
+    BadMagic(found: int),
+    LengthMismatch(declared: int, actual: int),
+}
+
+pub struct UpdateError {
+    pub let slot: int;
+    pub let inner: DecodeError;
+}
+
+pub struct Image {
+    pub var bytes: buffer[int, 8];
+    pub var len: int = 0;
+}
+
+pub func emptyImage(): Image {
+    var b: buffer[int, 8];
+    return Image(bytes = b);
+}
+
+pub func push(edits img: Image, b: int): void {
+    img.bytes[img.len] = b;
+    img.len = img.len + 1;
+}
+
+pub func decode(img: Image): Result[int, DecodeError] {
+    if (img.bytes[0] != 170) {
+        return Err(DecodeError.BadMagic(found = img.bytes[0]));
+    }
+    let declared = img.bytes[1];
+    if (declared != img.len - 2) {
+        return Err(DecodeError.LengthMismatch(declared = declared, actual = img.len - 2));
+    }
+    return Ok(declared);
+}
+
+pub func loadImage(slot: int, img: Image): Result[int, UpdateError] {
+    return decode(img).map_err(func(e: DecodeError): UpdateError { return UpdateError(slot = slot, inner = e); });
+}
+@@@CODE
+@mode(host.scripted)
+
+from fwimage import (DecodeError, UpdateError, Image, emptyImage, push, loadImage);
+
+func chain(e: UpdateError): string {
+    return i"cannot apply update in slot {$ e.slot $} (caused by: {$ e.inner $})";
+}
+
+let images = [[170, 3, 1, 2, 3], [85, 1, 0], [170, 9, 1]];
+for (k in 0..images.length()) {
+    let slot = k + 1;
+    var img = emptyImage();
+    for (b in images[k]) {
+        push(edits: img, b);
+    }
+    match loadImage(slot, img) {
+        Ok(n) => println(i"slot {$ slot $}: {$ n $} payload bytes"),
+        Err(e) => println(chain(e)),
+    }
+}
+@@@END
+@@@ROW a93625b4-1567-5675-af6a-79986f5f9441
+@@@LOUP_TOPIC concise Result-returning validators
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise hex color validator for a theming library: `parseColor("#ff8800")` returns `Result[(int, int, int), string]`.
+@@@EXPLANATION
+A short validator can still be precise: one guard for the shape, then a helper that converts a two-character channel and reports the first bad digit, combined with `?` so each channel is one line (§1-5.7). The `Ok` payload is a tuple of the three channel values, ready to use. Callers get either usable numbers or a message that names the problem.
+@@@CODE
+@mode(host.scripted)
+
+func channel(s: string): Result[int, string] {
+    var v = 0;
+    for (c in s.toLowerCase().chars()) {
+        let d = "0123456789abcdef".indexOf(c);
+        if (d < 0) {
+            return Err(i"'{$ c $}' is not a hex digit");
+        }
+        v = v * 16 + d;
+    }
+    return Ok(v);
+}
+
+func parseColor(text: string): Result[(int, int, int), string] {
+    if (not text.startsWith("#") or text.length() != 7) {
+        return Err(i"expected #rrggbb, got '{$ text $}'");
+    }
+    return Ok((channel(text.substring(1, 3))?, channel(text.substring(3, 5))?, channel(text.substring(5, 7))?));
+}
+
+for (c in ["#ff8800", "#FFF", "#12g456"]) {
+    println(i"{$ c $}: {$ repr(parseColor(c)) $}");
+}
+@@@END
+@@@ROW aa9cb0d0-8cf0-538b-a91c-6092e20e0d94
+@@@LOUP_TOPIC refactoring throwing async functions to Result
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this async helper so it returns a Result instead of throwing, and update the caller:
+
+```
+async func fetchQuota(team: string): Task[int] {
+    if (team == "") { throw ValueError("empty team"); }
+    return 100;
+}
+```
+@@@EXPLANATION
+Change the return type to `Task[Result[int, string]]` and turn each `throw` for an expected condition into `return Err(...)`. The caller swaps its `try`/`catch` for a `match` on the awaited value, which the type checker now insists on. The behaviour is the same for valid input, and the refactor makes the failure visible in the signature, which is what callers of an async API most often miss.
+@@@CODE
+@mode(host.scripted)
+
+let quotas = {"infra": 400, "data": 250};
+
+async func fetchQuota(team: string): Task[Result[int, string]] {
+    if (team == "") {
+        return Err("empty team");
+    }
+    return match quotas.get(team) {
+        Some(q) => Ok(q),
+        None => Err(i"no quota configured for '{$ team $}'"),
+    };
+}
+
+for (t in ["infra", "", "web"]) {
+    match await fetchQuota(t) {
+        Ok(q) => println(i"{$ t $}: {$ q $} GB"),
+        Err(e) => println(i"quota unavailable: {$ e $}"),
+    }
+}
+@@@END
+@@@ROW ad52c418-2262-588e-8696-f3685ddff052
+@@@LOUP_TOPIC attempt and catch Err inside async functions
+@@@CHECK run
+@@@INSTRUCTION
+Write a weather dashboard tile that awaits three async lookups (current temperature, forecast, air quality). If any lookup returns Err, the tile should fall back to a "data unavailable" card that names the source that failed, without a match after every await.
+@@@EXPLANATION
+`attempt` unwraps an `Ok` and, on `Err`, jumps to the `catch Err(e)` arm of the enclosing `try` (§1-5.10), which keeps the three awaits in a straight line and puts the fallback in one place. To name the failing source, each lookup's error is wrapped in a `SourceError` with `map_err` before `attempt` sees it. Unlike `?`, `attempt` handles the error inside the function, so the tile always renders something. The program renders two tiles, one with a failing air-quality service.
+@@@CODE
+@mode(host.scripted)
+
+struct SourceError {
+    source: string;
+    detail: string;
+}
+
+func tag(source: string, r: Result[string, string]): Result[string, SourceError] {
+    return r.map_err(func(e: string): SourceError {
+        return SourceError(source = source, detail = e);
+    });
+}
+
+async func temperature(city: string): Task[Result[string, string]] {
+    return Ok("14C");
+}
+
+async func forecast(city: string): Task[Result[string, string]] {
+    return Ok("rain later");
+}
+
+async func airQuality(city: string): Task[Result[string, string]] {
+    if (city == "Oslo") {
+        return Err("sensor network offline");
+    }
+    return Ok("AQI 31");
+}
+
+async func tile(city: string): Task[string] {
+    try {
+        let t = attempt tag("temperature", await temperature(city));
+        let f = attempt tag("forecast", await forecast(city));
+        let a = attempt tag("air quality", await airQuality(city));
+        return i"{$ city $}: {$ t $}, {$ f $}, {$ a $}";
+    } catch Err(e) {
+        return i"{$ city $}: data unavailable ({$ e.source $}: {$ e.detail $})";
+    }
+}
+
+println(await tile("Lisbon"));
+println(await tile("Oslo"));
+@@@END
+@@@ROW af6cecd4-bad7-5518-b4d9-8a9285cb88bf
+@@@LOUP_TOPIC handling Results in a packet-processing loop
+@@@CHECK run
+@@@INSTRUCTION
+Show how a packet filter processes a stream of IPv4 headers: each header is parsed into a `Result`, valid packets are counted by protocol, and invalid ones are tallied by error kind, all in a single pass with no exceptions on the fast path.
+@@@EXPLANATION
+The parser returns `Result[(int, int), HeaderError]` (protocol and total length) and the loop handles each outcome immediately with `match`, updating counters only. There is no `try` on the fast path: invalid headers are routine on a network, so they are values, and an `IndexError` could only come from a bug because the length guard runs first. Counting by error variant uses the enum directly, which stays exhaustive if new checks are added. The program filters five headers.
+@@@CODE
+@mode(host.scripted)
+
+enum HeaderError {
+    TooShort;
+    NotIpv4;
+    BadIhl;
+}
+
+func parseHeader(h: list[int]): Result[(int, int), HeaderError] {
+    if (h.length() < 20) {
+        return Err(HeaderError.TooShort);
+    }
+    let version = h[0] / 16;
+    let ihl = h[0] % 16;
+    if (version != 4) {
+        return Err(HeaderError.NotIpv4);
+    }
+    if (ihl < 5) {
+        return Err(HeaderError.BadIhl);
+    }
+    return Ok((h[9], h[2] * 256 + h[3]));
+}
+
+func header(first: int, proto: int): list[int] {
+    var h = [first, 0, 0, 60, 0, 0, 0, 0, 64, proto];
+    while (h.length() < 20) {
+        h.push(0);
+    }
+    return h;
+}
+
+let packets = [header(69, 6), header(69, 17), header(96, 6), [69, 0, 0], header(66, 6)];
+var tcp = 0;
+var udp = 0;
+var short = 0;
+var notV4 = 0;
+var badIhl = 0;
+for (p in packets) {
+    match parseHeader(p) {
+        Ok(pair) => {
+            let (proto, _) = pair;
+            if (proto == 6) {
+                tcp = tcp + 1;
+            } else {
+                udp = udp + 1;
+            }
+        },
+        Err(TooShort) => {
+            short = short + 1;
+        },
+        Err(NotIpv4) => {
+            notV4 = notV4 + 1;
+        },
+        Err(BadIhl) => {
+            badIhl = badIhl + 1;
+        },
+    }
+}
+
+println(i"tcp={$ tcp $} udp={$ udp $} | tooShort={$ short $} notIpv4={$ notV4 $} badIhl={$ badIhl $}");
+@@@END
+@@@ROW b0fd96e2-72b6-5e28-8447-c095d2a75bc0
+@@@LOUP_TOPIC generic helpers over Result[T, E]
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a utility package. Design a generic `collectAll[T, E]` that turns a `list[Result[T, E]]` into `Result[list[T], E]` (first error wins), and show it working with two different payload and error types.
+@@@EXPLANATION
+Generic functions take type parameters in brackets (`func collectAll[T, E](...)`), so one helper serves every `Result` shape. It walks the list, returns the first `Err` unchanged, and otherwise returns `Ok` with all the values in order, the "all or nothing" combinator many callers write by hand. Because the error type is a parameter, it preserves whatever the caller used: a string in one call, an enum in another. The program applies it to parsed integers and to a list of typed sensor results.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func collectAll[T, E](results: list[Result[T, E]]): Result[list[T], E] {
+    var values: list[T] = [];
+    for (r in results) {
+        match r {
+            Ok(v) => values.push(v),
+            Err(e) => { return Err(e); },
+        }
+    }
+    return Ok(values);
+}
+
+enum SensorError {
+    Offline(id: int),
+}
+
+let parsed = ["3", "14", "15"].map(func(s: string): Result[int, string] { return parseInt(s); });
+println(repr(collectAll(parsed)));
+
+let broken = ["3", "x", "15"].map(func(s: string): Result[int, string] { return parseInt(s); });
+println(repr(collectAll(broken)));
+
+let sensors: list[Result[float, SensorError]] = [Ok(21.5), Err(SensorError.Offline(id = 7)), Ok(22.0)];
+println(repr(collectAll(sensors)));
+@@@END
+@@@ROW b3510234-14e4-568d-a122-4b1db1c67721
+@@@LOUP_TOPIC chaining threaded Results with and_then
+@@@CHECK run
+@@@INSTRUCTION
+Implement a two-stage image pipeline where stage one (decode) runs on worker threads and returns a Result, and stage two (resize, then watermark) is chained declaratively with `and_then` on the joined results.
+@@@EXPLANATION
+Threads do the expensive decode and return `Result[int, string]` (the decoded width); the joining side then expresses the rest of the pipeline as a chain: `h.join().and_then(resize).and_then(watermark)`. Each `and_then` runs only if everything before it succeeded, so an image that failed to decode never reaches resize, and the chain reads as a declaration of the pipeline rather than a nest of matches. The closures capture only `Sendable` values (§2-1.8.1). The program processes three images.
+@@@CODE
+@mode(host.scripted)
+
+func decode(name: string, bytes: int): Result[int, string] {
+    if (bytes < 100) {
+        return Err(i"{$ name $}: file too small to be an image");
+    }
+    return Ok(bytes / 10);
+}
+
+func resize(width: int): Result[int, string] {
+    if (width > 4000) {
+        return Err(i"width {$ width $} beyond resize limit");
+    }
+    return Ok(width / 2);
+}
+
+func watermark(width: int): Result[int, string] {
+    return Ok(width);
+}
+
+let files = [("beach.jpg", 3000), ("icon.png", 40), ("poster.tif", 90000)];
+var handles: list[ThreadHandle[Result[int, string]]] = [];
+for (f in files) {
+    let (name, bytes) = f;
+    handles.push(Thread.spawnWith(func() => decode(name, bytes)));
+}
+
+for (i in 0..handles.length()) {
+    let (name, _) = files[i];
+    let out = handles[i].join()
+        .and_then(func(w: int): Result[int, string] { return resize(w); })
+        .and_then(func(w: int): Result[int, string] { return watermark(w); });
+    println(i"{$ name $}: {$ repr(out) $}");
+}
+@@@END
+@@@ROW b84a8104-5609-597a-985b-bf1b9a701da4
+@@@LOUP_TOPIC parse-once Result values that carry validated data
+@@@CHECK run
+@@@INSTRUCTION
+Our production order service validates a quantity string in the controller and then parses it again in the service layer "to be safe". Show how returning the parsed value inside `Ok` removes the double work without losing safety.
+@@@EXPLANATION
+When validation returns `Result[Quantity, string]` with the parsed, range-checked value inside `Ok`, the service layer can accept a `Quantity` directly: the only way to obtain one is through a successful validation, so re-parsing adds cost and no safety. This "parse, don't validate" shape turns the `Result` into evidence that a check happened. The program counts how many times the expensive parse runs in the old and new designs for the same three orders.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct Quantity {
+    units: int;
+}
+
+class ParseCounter {
+    var n: int = 0;
+
+    pub modifier func tick(): void {
+        this.n = this.n + 1;
+    }
+
+    pub func value(): int {
+        return this.n;
+    }
+}
+
+let counter = ParseCounter();
+
+safe func validate(text: string): Result[Quantity, string] {
+    counter.tick();
+    let n = parseInt(text)?;
+    if (n < 1 or n > 500) {
+        return Err(i"quantity {$ n $} outside 1..500");
+    }
+    return Ok(Quantity(units = n));
+}
+
+## Old design: the service re-validates the raw string.
+safe func placeOld(raw: string): Result[int, string] {
+    validate(raw)?;
+    let q = validate(raw)?;
+    return Ok(q.units * 199);
+}
+
+## New design: the service takes the proof of validation.
+func placeNew(q: Quantity): int {
+    return q.units * 199;
+}
+
+safe {
+    for (raw in ["3", "900", "12"]) {
+        println(i"old {$ raw $}: {$ repr(placeOld(raw)) $}");
+    }
+    println(i"old design parses: {$ counter.value() $}");
+    let before = counter.value();
+    for (raw in ["3", "900", "12"]) {
+        let total = validate(raw).map(func(q: Quantity): int {
+            return placeNew(q);
+        });
+        println(i"new {$ raw $}: {$ repr(total) $}");
+    }
+    println(i"new design parses: {$ counter.value() - before $}");
+}
+@@@END

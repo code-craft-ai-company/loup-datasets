@@ -1,0 +1,1689 @@
+@@@ROW 140e2280-11d6-564a-bbc8-6be055e1a555
+@@@LOUP_TOPIC immutable string values shared safely across threads
+@@@CHECK test
+@@@TEST_NAME header
+@@@INSTRUCTION
+Our production API gateway copies a client-supplied X-Request-Note value into an outgoing HTTP header, and a pentest showed that "\r\n" inside it lets an attacker inject extra headers. Write `sanitizeHeaderValue(raw: string): string` in Loup that removes CR and LF, collapses the result's surrounding whitespace and caps it at 64 characters, plus `loup test` tests, including one that sanitizes the same value from four threads at once and checks every thread got the identical answer.
+@@@EXPLANATION
+A Loup `string` is immutable, so "removing" characters always produces a new string with `replace` (here each CR and LF becomes a space, so the words on either side stay apart), and the input passed to each thread can never be modified under another thread's feet. That is what makes the function trivially thread-safe: it has no shared mutable state, and the value a `Thread.spawnWith` closure captures crosses the thread boundary as a copy (Vol 2 §2-1.8.1). The tests cover the injection case, the length cap (counted in characters with `length()`, not bytes), the empty input, and the four-thread agreement check. Comparing the joined thread results against the single-threaded answer is enough, because strings compare by content with `==`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func sanitizeHeaderValue(raw: string): string {
+    let noBreaks = raw.replace("\r", " ").replace("\n", " ");
+    let trimmed = noBreaks.trim();
+    if (trimmed.length() > 64) {
+        return trimmed.substring(0, 64);
+    }
+    return trimmed;
+}
+
+func test_strips_crlf_injection(): void {
+    let attack = "hello\r\nSet-Cookie: admin=1";
+    let clean = sanitizeHeaderValue(attack);
+    expect(not clean.contains("\n"), "no LF left");
+    expect(not clean.contains("\r"), "no CR left");
+    expectEq(clean, "hello  Set-Cookie: admin=1", "content kept on one line");
+}
+
+func test_caps_length_in_characters(): void {
+    let long = "é".repeat(100);
+    let clean = sanitizeHeaderValue(long);
+    expectEq(clean.length(), 64, "64 characters");
+    expectEq(clean.byteLength(), 128, "each é is two UTF-8 bytes");
+}
+
+func test_empty_and_blank(): void {
+    expectEq(sanitizeHeaderValue(""), "", "empty stays empty");
+    expectEq(sanitizeHeaderValue(" \r\n "), "", "only breaks becomes empty");
+}
+
+func test_same_answer_from_four_threads(): void {
+    let input = "  trace=abc\ninjected: yes  ";
+    let expected = sanitizeHeaderValue(input);
+    var handles: list[ThreadHandle[string]] = [];
+    for (i in 0..4) {
+        handles.push(Thread.spawnWith(func() => sanitizeHeaderValue(input)));
+    }
+    for (h in handles) {
+        expectEq(h.join(), expected, "thread result");
+    }
+    expectEq(input.length(), 27, "the caller's string is untouched");
+}
+@@@END
+
+@@@ROW 588fef6f-3630-5a8e-9689-5c25a1b0c225
+@@@LOUP_TOPIC UTF-8 byte budget vs character length of a string
+@@@CHECK test
+@@@TEST_NAME budget
+@@@INSTRUCTION
+Our SMS gateway rejects any message body over 140 bytes, and our previous truncation cut "naïve café ☕" in the middle of a multi-byte character. Write a concise Loup `fitBytes(text: string, maxBytes: int): string` that keeps as many whole characters as fit in the byte budget and appends nothing, then unit-test it with ASCII, accented and emoji input.
+@@@EXPLANATION
+Loup strings are UTF-8 internally but indexed by Unicode scalar value: `length()` counts characters while `byteLength()` counts bytes, and `chars()` yields each scalar as a one-character string. Truncating by bytes therefore means walking the characters and adding up each one's `byteLength()` until the next one would exceed the budget; you can never produce a broken code point because you only ever keep whole one-character strings. The pieces are collected in a list and joined once. The tests check the byte budget, that the result is a prefix of the input, and the edge case where even the first character does not fit.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func fitBytes(text: string, maxBytes: int): string {
+    var kept: list[string] = [];
+    var used = 0;
+    for (ch in text) {
+        let size = ch.byteLength();
+        if (used + size > maxBytes) {
+            break;
+        }
+        kept.push(ch);
+        used = used + size;
+    }
+    return kept.join("");
+}
+
+func test_ascii_cut_exactly(): void {
+    expectEq(fitBytes("hello world", 5), "hello", "ascii is one byte per char");
+}
+
+func test_never_splits_accented_char(): void {
+    let out = fitBytes("naïve", 3);       # n=1, a=1, ï=2 bytes
+    expectEq(out, "na", "ï does not fit in the last byte");
+    expect(out.byteLength() <= 3, "within budget");
+}
+
+func test_multibyte_symbol_not_split(): void {
+    let text = "café ☕ ok";
+    let out = fitBytes(text, 8);
+    expectEq(out, "café ", "the 3-byte cup would exceed 8 bytes");
+    expect(text.startsWith(out), "result is a prefix");
+}
+
+func test_budget_too_small(): void {
+    expectEq(fitBytes("☕", 2), "", "nothing fits");
+    expectEq(fitBytes("", 10), "", "empty input");
+}
+@@@END
+
+@@@ROW 5f5a4b6e-c570-5b2c-96ba-e06eef8368fd
+@@@LOUP_TOPIC character iteration and char codes for checksum parsing
+@@@CHECK test
+@@@TEST_NAME nmea
+@@@LIB_NAME nmeaverdict
+@@@INSTRUCTION
+A marine GPS unit streams NMEA sentences like "$GPGLL,4916.45,N,12311.12,W,225444,A*31", where the two hex digits after `*` are the XOR of every character between `$` and `*`. Write the Loup checksum validator and a test file that verifies known-good and corrupted sentences, and that validating a batch on several threads gives the same verdicts as validating it sequentially.
+@@@EXPLANATION
+The validator runs on the marine GPS unit's processor, so it is a `@mode(portable)` library (§1-2.4.7), and the test file imports the same source the firmware compiles. It works on the bytes of an immutable string: `byteAt` reads each code (no substring and no per-character string is created), the XOR runs over the bytes between `$` and `*`, and the declared value is decoded from the two hex digits that follow. `verdict` returns an enum (`Valid`, `Malformed`, `Mismatch`), so tests compare values, not messages. The thread test validates the same batch sequentially and on one worker thread per sentence and checks that the verdicts agree position by position; this holds because the validator touches nothing but its argument, and strings are immutable values.
+@@@LIB
+@mode(portable)
+
+pub enum Verdict {
+    Valid,
+    Malformed,
+    Mismatch
+}
+
+func hexValue(b: int): int {
+    if (b >= 48 and b <= 57) {
+        return b - 48;
+    }
+    if (b >= 65 and b <= 70) {
+        return b - 55;
+    }
+    return -1;
+}
+
+pub func verdict(s: string): Verdict {
+    let n = s.byteLength();
+    if (n < 4 or s.byteAt(0) != 36) {
+        return Verdict.Malformed;
+    }
+    var sum = 0;
+    var i = 1;
+    while (i < n and s.byteAt(i) != 42) {
+        sum = sum ^ s.byteAt(i);
+        i = i + 1;
+    }
+    if (i + 3 != n) {
+        return Verdict.Malformed;
+    }
+    let hi = hexValue(s.byteAt(i + 1));
+    let lo = hexValue(s.byteAt(i + 2));
+    if (hi < 0 or lo < 0) {
+        return Verdict.Malformed;
+    }
+    return if (hi * 16 + lo == sum) {
+        Verdict.Valid
+    } else {
+        Verdict.Mismatch
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from nmeaverdict import (Verdict, verdict);
+
+let BATCH = [
+    "$GPGLL,4916.45,N,12311.12,W,225444,A*31",
+    "$GPGLL,4916.45,N,12311.12,W,225444,A*30",
+    "GPGLL,4916.45,N*31",
+    "$GPGGA,1*7",
+    "$GPRMC,A*12",
+];
+
+func codeOf(v: Verdict): int {
+    return match v {
+        Verdict.Valid => 0,
+        Verdict.Malformed => 1,
+        Verdict.Mismatch => 2,
+    };
+}
+
+func test_known_good_sentence(): void {
+    expectEq(codeOf(verdict(BATCH[0])), 0, "valid");
+}
+
+func test_corrupted_checksum(): void {
+    expectEq(codeOf(verdict(BATCH[1])), 2, "mismatch");
+}
+
+func test_malformed_sentences(): void {
+    expectEq(codeOf(verdict(BATCH[2])), 1, "no $");
+    expectEq(codeOf(verdict(BATCH[3])), 1, "one hex digit");
+}
+
+func test_threads_agree_with_sequential(): void {
+    var sequential: list[int] = [];
+    for (s in BATCH) {
+        sequential.push(codeOf(verdict(s)));
+    }
+    var handles: list[ThreadHandle[int]] = [];
+    for (s in BATCH) {
+        handles.push(Thread.spawnWith(func() => codeOf(verdict(s))));
+    }
+    for (k in 0..BATCH.length()) {
+        expectEq(handles[k].join(), sequential[k], i"same verdict at position {$ k $}");
+    }
+}
+@@@END
+
+@@@ROW 868acc3b-c469-58ba-9365-68aaef6e77b2
+@@@LOUP_TOPIC splitting text into string shards for parallel counting
+@@@CHECK test
+@@@TEST_NAME shards
+@@@INSTRUCTION
+I'm speeding up a word-frequency tool for a search indexer by splitting the input lines into shards and counting each shard on its own thread. Write the shard counter in Loup and tests proving that the merged per-thread counts equal a single-threaded count, that case and punctuation are normalized, and that empty lines contribute nothing.
+@@@EXPLANATION
+The shard function takes a `list[string]` of lines and returns a `dict[string, int]`; since both are values in Loup, each thread works on its own copy and nothing needs locking. Normalization lower-cases with `toLowerCase()` and strips a fixed set of punctuation with `replace`, producing new strings each time because strings are immutable. The merge step folds the per-shard dicts with `system.collections.mergeWith`, adding the counts of shared words. The tests compare the merged parallel result with a sequential run by key, so a mismatch names the key that differs.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from system.collections import (chunk, mergeWith);
+
+func normalize(word: string): string {
+    var w = word.toLowerCase();
+    for (p in [".", ",", "!", "?", ";", ":"]) {
+        w = w.replace(p, "");
+    }
+    return w;
+}
+
+func countShard(lines: list[string]): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (line in lines) {
+        for (raw in line.split(" ")) {
+            let w = normalize(raw);
+            if (w.length() > 0) {
+                counts[w] = (counts.get(w) ?? 0) + 1;
+            }
+        }
+    }
+    return counts;
+}
+
+func countParallel(lines: list[string], shards: int): dict[string, int] {
+    let perShard = (lines.length() + shards - 1) // shards;
+    var handles: list[ThreadHandle[dict[string, int]]] = [];
+    for (part in chunk(lines, perShard)) {
+        handles.push(Thread.spawnWith(func() => countShard(part)));
+    }
+    var merged: dict[string, int] = {};
+    for (h in handles) {
+        merged = mergeWith(merged, h.join(), func(a: int, b: int) => a + b);
+    }
+    return merged;
+}
+
+let LINES = ["The cat sat.", "", "the CAT, the hat!", "A hat; a cat?"];
+
+func test_parallel_equals_sequential(): void {
+    let seq = countShard(LINES);
+    let par = countParallel(LINES, 2);
+    expectEq(par.length(), seq.length(), "same number of words");
+    for ((w, n) in seq.entries()) {
+        expectEq(par.get(w) ?? 0, n, i"count of {$ w $}");
+    }
+}
+
+func test_normalization(): void {
+    let c = countShard(["Cat, cat. CAT!"]);
+    expectEq(c.get("cat") ?? 0, 3, "case and punctuation folded");
+    expect(not c.contains("cat,"), "punctuation stripped from keys");
+}
+
+func test_empty_lines_count_nothing(): void {
+    expectEq(countShard(["", "   "]).length(), 0, "no words");
+}
+@@@END
+
+@@@ROW 8ccafe41-c715-50a3-95dd-74b899ef6466
+@@@LOUP_TOPIC interpolated strings built inside async functions
+@@@CHECK test
+@@@TEST_NAME greeting
+@@@INSTRUCTION
+Our onboarding service builds a welcome line in an async handler: `async func welcomeLine(name: string, plan: string, days: int): Task[string]` should produce e.g. "Welcome, Ada Lovelace! Your PRO trial ends in 14 days." with the name trimmed and title-cased and the plan upper-cased, and "Your PRO plan is active." when days is 0. Write it with Loup interpolated strings and string methods, and test it with async test functions.
+@@@EXPLANATION
+Loup's `i"..."` strings insert any expression between `{$` and `$}`, so the formatting is done by ordinary calls inside the placeholders: `toUpperCase()` for the plan and a small `titleCase` helper (split on spaces, `system.text.capitalize` each word, `join`) for the name. The language also specifies filters such as `{$ name | trim | title $}`; method calls do the same job and also work outside interpolation. The result is an ordinary immutable `string`, so returning it from an `async func` is just returning a value. `loup test` accepts `async func test_...(): Task[void]` and awaits it, so the tests can `await` the handler directly. The conditional sentence is an `if` expression inside the interpolation, since Loup has no ternary operator.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from system.text import (capitalize);
+
+func titleCase(s: string): string {
+    let words = [capitalize(w.toLowerCase()) for w in s.trim().split(" ") if w.length() > 0];
+    return words.join(" ");
+}
+
+async func welcomeLine(name: string, plan: string, days: int): Task[string] {
+    let tail = if (days > 0) {
+        i"Your {$ plan.toUpperCase() $} trial ends in {$ days $} days."
+    } else {
+        i"Your {$ plan.toUpperCase() $} plan is active."
+    };
+    return i"Welcome, {$ titleCase(name) $}! {$ tail $}";
+}
+
+async func test_trial_message(): Task[void] {
+    let line = await welcomeLine("  ada lovelace ", "pro", 14);
+    expectEq(line, "Welcome, Ada Lovelace! Your PRO trial ends in 14 days.", "trial wording");
+}
+
+async func test_active_message(): Task[void] {
+    let line = await welcomeLine("grace", "team", 0);
+    expectEq(line, "Welcome, Grace! Your TEAM plan is active.", "active wording");
+}
+
+async func test_inputs_not_modified(): Task[void] {
+    let raw = "  linus ";
+    let line = await welcomeLine(raw, "free", 3);
+    expect(line.contains("Linus"), "title-cased copy in the output");
+    expectEq(raw, "  linus ", "caller's string unchanged");
+}
+@@@END
+
+@@@ROW 8e872b8c-5cd5-5856-ad28-3d1cf8b98e07
+@@@LOUP_TOPIC string validation with startsWith, chars and length
+@@@CHECK test
+@@@TEST_NAME username
+@@@INSTRUCTION
+User story: as the admin of a game server, I want usernames to be 3–16 characters of lowercase letters, digits and underscores, never starting with a digit, so that the chat log stays readable. Write a Loup `validateUsername(name: string): Result[string, string]` that explains the first rule broken, and tests for each rule, including a test that validates 50 generated names concurrently from separate threads.
+@@@EXPLANATION
+The validator inspects the string without changing it: `length()` for the size rule, `chars()`/iteration for the allowed alphabet, and the first character via `name[0]` for the leading-digit rule. Returning `Result[string, string]` gives the caller either the accepted name or a reason, which the tests match on. Because the function only reads its parameter and strings are immutable, calling it from many threads needs no coordination; the concurrent test builds names, validates them in `Thread.spawnWith` closures and checks the count of accepted ones.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+let ALLOWED = "abcdefghijklmnopqrstuvwxyz0123456789_";
+
+func validateUsername(name: string): Result[string, string] {
+    if (name.length() < 3 or name.length() > 16) {
+        return Err(i"must be 3-16 characters, got {$ name.length() $}");
+    }
+    if ("0123456789".contains(name[0])) {
+        return Err("must not start with a digit");
+    }
+    for (ch in name) {
+        if (not ALLOWED.contains(ch)) {
+            return Err(i"character '{$ ch $}' is not allowed");
+        }
+    }
+    return Ok(name);
+}
+
+func reason(r: Result[string, string]): string {
+    return match r {
+        Ok(_) => "ok",
+        Err(msg) => msg,
+    };
+}
+
+func test_accepts_good_names(): void {
+    expect(validateUsername("dragon_slayer9").is_ok(), "typical name");
+    expect(validateUsername("abc").is_ok(), "minimum length");
+}
+
+func test_rejects_each_rule(): void {
+    expectEq(reason(validateUsername("ab")), "must be 3-16 characters, got 2", "too short");
+    expectEq(reason(validateUsername("9lives")), "must not start with a digit", "leading digit");
+    expectEq(reason(validateUsername("Bob")), "character 'B' is not allowed", "uppercase");
+    expectEq(reason(validateUsername("x".repeat(17))), "must be 3-16 characters, got 17", "too long");
+}
+
+func test_concurrent_validation(): void {
+    var handles: list[ThreadHandle[bool]] = [];
+    for (i in 0..50) {
+        let candidate = if (i % 5 == 0) { i"{$ i $}bad" } else { i"player_{$ i $}" };
+        handles.push(Thread.spawnWith(func() => validateUsername(candidate).is_ok()));
+    }
+    var accepted = 0;
+    for (h in handles) {
+        if (h.join()) {
+            accepted = accepted + 1;
+        }
+    }
+    expectEq(accepted, 40, "every fifth name starts with a digit");
+}
+@@@END
+
+@@@ROW 95f4b5bf-1bbe-5bb2-8ce8-9d68cbc8b545
+@@@LOUP_TOPIC string interning with a dict to bound memory
+@@@CHECK test
+@@@TEST_NAME intern
+@@@INSTRUCTION
+A telemetry agent on a 32 MB device receives the same few hundred metric names ("cpu.load", "disk.free", ...) millions of times. Implement a maintainable `NameTable` class in Loup that interns each distinct name once and hands out small integer ids, with lookups in both directions, and write tests for id stability, reverse lookup and the distinct count.
+@@@EXPLANATION
+Interning trades repeated strings for small ints: the table keeps one copy of each distinct name in a `list[string]` (id → name) and a `dict[string, int]` (name → id), so the rest of the agent stores and compares `int`s. Strings are immutable values in Loup, so storing the caller's string in the table cannot be invalidated by later changes on the caller's side. `intern` writes the class's `var` fields and is therefore a `modifier` method, called inside `safe { }`. The tests check that repeated names get the same id, that `nameOf` round-trips, and that only distinct names are stored.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class NameTable {
+    var names: list[string] = [];
+    var ids: dict[string, int] = {};
+
+    pub modifier func intern(name: string): int {
+        match this.ids.get(name) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let id = this.names.length();
+        this.names.push(name);
+        this.ids[name] = id;
+        return id;
+    }
+
+    pub func nameOf(id: int): Option[string] {
+        if (id < 0 or id >= this.names.length()) {
+            return None;
+        }
+        return Some(this.names[id]);
+    }
+
+    pub func distinct(): int {
+        return this.names.length();
+    }
+}
+
+func test_same_name_same_id(): void {
+    let t = NameTable();
+    var a = 0;
+    var b = 0;
+    safe {
+        a = t.intern("cpu.load");
+        t.intern("disk.free");
+        b = t.intern("cpu" + ".load");    # built separately, equal content
+    }
+    expectEq(a, b, "equal strings intern to one id");
+}
+
+func test_reverse_lookup(): void {
+    let t = NameTable();
+    var id = 0;
+    safe {
+        id = t.intern("net.rx");
+    }
+    expectEq(t.nameOf(id) ?? "", "net.rx", "round trip");
+    expect(t.nameOf(99).is_none(), "unknown id");
+}
+
+func test_counts_distinct_only(): void {
+    let t = NameTable();
+    safe {
+        for (i in 0..1000) {
+            t.intern(if (i % 2 == 0) { "cpu.load" } else { "mem.used" });
+        }
+    }
+    expectEq(t.distinct(), 2, "1000 calls, 2 stored strings");
+}
+@@@END
+
+@@@ROW aca7430d-416e-564c-9e10-3558a8e27121
+@@@LOUP_TOPIC bytes vs string: decoding and inspecting raw bytes
+@@@CHECK test
+@@@TEST_NAME bytes
+@@@INSTRUCTION
+Our bootloader log arrives as raw bytes over a serial line, sometimes with stray 0xFF bytes from line noise. Write a low-level Loup function that keeps only printable ASCII bytes (0x20–0x7E plus newline), returns the cleaned text as a string along with the number of bytes dropped, and tests that exercise it with byte literals like b"OK\xff\n".
+@@@EXPLANATION
+Loup keeps text (`string`, always valid UTF-8) and raw data (`bytes`) as separate types, so serial data stays `bytes` until you decide how to interpret it. Indexing a `bytes` value gives each byte as an `int`, which makes a range check straightforward; the kept bytes are collected as ints and turned back into `bytes` with the prelude's `bytesFromInts`, then into text with `.toString()`. Because only ASCII survives, the conversion cannot meet an invalid UTF-8 sequence. The tests use `\xHH` byte escapes to build the noisy input and `toHex()` to check exact bytes.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func cleanSerial(raw: bytes): (string, int) {
+    var kept: list[int] = [];
+    var dropped = 0;
+    for (i in 0..raw.length()) {
+        let b = raw[i];
+        if ((b >= 0x20 and b <= 0x7E) or b == 0x0A) {
+            kept.push(b);
+        } else {
+            dropped = dropped + 1;
+        }
+    }
+    return (bytesFromInts(kept).toString(), dropped);
+}
+
+func test_drops_noise_bytes(): void {
+    let (text, dropped) = cleanSerial(b"OK\xff\n");
+    expectEq(text, "OK\n", "printable bytes and newline kept");
+    expectEq(dropped, 1, "one 0xFF dropped");
+}
+
+func test_clean_input_unchanged(): void {
+    let (text, dropped) = cleanSerial(b"boot v2.1\n");
+    expectEq(text, "boot v2.1\n", "nothing to remove");
+    expectEq(dropped, 0, "no drops");
+}
+
+func test_control_and_high_bytes(): void {
+    let raw = b"\x00A\x1bB\x80C\r\n";
+    let (text, dropped) = cleanSerial(raw);
+    expectEq(text, "ABC\n", "NUL, ESC, 0x80 and CR removed");
+    expectEq(dropped, 4, "four bytes dropped");
+    expectEq(raw.toHex(), "00411b4280430d0a", "input bytes untouched");
+}
+@@@END
+
+@@@ROW c0fd505c-a5a7-53db-bc57-61edd6d72e34
+@@@LOUP_TOPIC building strings with list join instead of repeated concatenation
+@@@CHECK test
+@@@TEST_NAME csvrow
+@@@INSTRUCTION
+In code review I suggested replacing this loop in our export tool, which grows a string with `+` for every cell, with a version that collects the pieces in a list and joins once:
+
+    var row = "";
+    for (cell in cells) { row = row + cell + ","; }
+    row = row.substring(0, row.length() - 1);
+
+Write both versions in Loup and a test file proving they produce identical output on normal rows, a single cell, an empty row and a 500-cell row.
+@@@EXPLANATION
+Strings are immutable, so each `row = row + cell + ","` builds a brand-new string containing everything so far; over n cells that copies O(n²) characters. Collecting cells in a `list[string]` and calling `join(",")` once copies each character a constant number of times, and it handles the separator correctly without trimming afterwards. The tests are a safety net for the refactor: they compare old and new outputs, including the empty-row case, where the old code ends up calling `substring(0, -1)`; Loup clamps out-of-range substring bounds, so it returns an empty string rather than throwing, and both versions agree.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func joinCellsOld(cells: list[string]): string {
+    var row = "";
+    for (cell in cells) {
+        row = row + cell + ",";
+    }
+    row = row.substring(0, row.length() - 1);
+    return row;
+}
+
+func joinCellsNew(cells: list[string]): string {
+    return cells.join(",");
+}
+
+func test_same_output_on_typical_row(): void {
+    let cells = ["2026-11-18", "SKU-114", "3", "19.99"];
+    expectEq(joinCellsNew(cells), joinCellsOld(cells), "identical row");
+    expectEq(joinCellsNew(cells), "2026-11-18,SKU-114,3,19.99", "expected text");
+}
+
+func test_single_cell(): void {
+    expectEq(joinCellsNew(["only"]), joinCellsOld(["only"]), "one cell, no separator");
+}
+
+func test_empty_row(): void {
+    let none: list[string] = [];
+    expectEq(joinCellsNew(none), "", "new version handles an empty row");
+    expectEq(joinCellsOld(none), "", "old version: substring(0, -1) is clamped to empty");
+}
+
+func test_many_cells(): void {
+    var cells: list[string] = [];
+    for (i in 0..500) {
+        cells.push(str(i));
+    }
+    let row = joinCellsNew(cells);
+    expectEq(row.split(",").length(), 500, "500 cells survive the round trip");
+}
+@@@END
+
+@@@ROW c9ba5e08-ebd4-510c-bf11-c10fa214b050
+@@@LOUP_TOPIC escaping strings for JSON serialization
+@@@CHECK test
+@@@TEST_NAME jsonesc
+@@@INSTRUCTION
+For a logging library I'm hand-writing a tiny JSON string encoder, `jsonQuote(s: string): string`, so log lines can be emitted without building a dict first. Implement it in Loup (quotes, backslashes, newlines, tabs and other control characters as \u00XX) and write robust tests that round-trip tricky inputs through `system.json.parse` to prove the output is valid JSON.
+@@@EXPLANATION
+The encoder walks the input one character at a time and appends either the character or its escape to a list of parts, joined at the end; control characters are detected with `scalarAt(0).toInt() < 0x20` and written as `\u00XX` using `system.text.padStart` over the hex digits. The tests don't trust the encoder's own idea of correctness: each one parses the produced literal with `system.json.parse`, which returns `Result[Any, string]`, and checks that the decoded value equals the original string. A failure in either direction (invalid JSON or lossy encoding) is caught.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from system.json import (parse);
+from system.text import (padStart);
+
+let HEX = "0123456789abcdef";
+
+func jsonQuote(s: string): string {
+    var parts: list[string] = ["\""];
+    for (ch in s) {
+        let code = ch.scalarAt(0).toInt();
+        if (ch == "\"") {
+            parts.push("\\\"");
+        } else if (ch == "\\") {
+            parts.push("\\\\");
+        } else if (ch == "\n") {
+            parts.push("\\n");
+        } else if (ch == "\t") {
+            parts.push("\\t");
+        } else if (code < 0x20) {
+            let hex = HEX[code // 16] + HEX[code % 16];
+            parts.push("\\u" + padStart(hex, 4, "0"));
+        } else {
+            parts.push(ch);
+        }
+    }
+    parts.push("\"");
+    return parts.join("");
+}
+
+func roundTrips(original: string): bool {
+    return match parse(jsonQuote(original)) {
+        Ok(value) => ((value as? string) ?? "<not a string>") == original,
+        Err(_) => false,
+    };
+}
+
+func test_plain_text(): void {
+    expectEq(jsonQuote("disk full"), "\"disk full\"", "no escapes needed");
+}
+
+func test_quotes_and_backslashes(): void {
+    expectEq(jsonQuote("C:\\tmp \"x\""), "\"C:\\\\tmp \\\"x\\\"\"", "escaped form");
+    expect(roundTrips("C:\\tmp \"x\""), "round trip");
+}
+
+func test_control_characters(): void {
+    expect(roundTrips("line1\nline2\tend"), "newline and tab");
+    expectEq(jsonQuote("\u{1}"), "\"\\u0001\"", "control char as \\u0001");
+    expect(roundTrips("bell\u{7}"), "BEL round trip");
+}
+
+func test_unicode_passthrough(): void {
+    expect(roundTrips("Zürich ☕"), "non-ASCII stays as is");
+}
+@@@END
+
+@@@ROW cdfebecd-3e3d-59c7-aa84-5e8b456df013
+@@@LOUP_TOPIC repr() and scalar codes for debugging string contents
+@@@CHECK test
+@@@TEST_NAME inspect
+@@@INSTRUCTION
+Users of my CSV library keep filing bugs like "column 'name' doesn't match" when the real cause is an invisible character (a BOM, a non-breaking space, a trailing \r). Add a `describeString(s: string): string` debugging helper that lists every character with its U+XXXX code, and write robust tests showing it exposes each of those three culprits.
+@@@EXPLANATION
+Printing a string hides exactly the characters you are hunting for, so a debug helper should show code points. In Loup, iterating a string yields one-character strings, and `scalarAt(0).toInt()` gives the scalar value; a small hex formatter turns that into `U+FEFF`. The prelude's `repr` is also useful: it quotes the string and escapes control characters such as `\r`. The tests build each culprit with `\u{...}` escapes and assert on the description, so a regression in the helper itself is caught.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from system.text import (padStart);
+
+func hex4(n: int): string {
+    let digits = "0123456789ABCDEF";
+    var out = "";
+    var v = n;
+    while (v > 0) {
+        out = digits[v % 16] + out;
+        v = v // 16;
+    }
+    return padStart(out, 4, "0");
+}
+
+func describeString(s: string): string {
+    var parts: list[string] = [];
+    for (ch in s) {
+        let code = ch.scalarAt(0).toInt();
+        let shown = if (code < 0x21 or code == 0xA0 or code == 0xFEFF) { "?" } else { ch };
+        parts.push(i"{$ shown $}=U+{$ hex4(code) $}");
+    }
+    return parts.join(" ");
+}
+
+func test_byte_order_mark(): void {
+    let header = "\u{FEFF}name";
+    expectEq(header.length(), 5, "the BOM is a real character");
+    expect(describeString(header).startsWith("?=U+FEFF"), "BOM exposed");
+}
+
+func test_non_breaking_space(): void {
+    let d = describeString("a\u{A0}b");
+    expectEq(d, "a=U+0061 ?=U+00A0 b=U+0062", "NBSP exposed");
+}
+
+func test_trailing_carriage_return(): void {
+    let cell = "Smith\r";
+    expect(describeString(cell).endsWith("?=U+000D"), "CR exposed");
+    expectEq(repr(cell), "\"Smith\\r\"", "repr escapes it too");
+    expect(cell.trim() == "Smith", "trim() is the fix");
+}
+@@@END
+
+@@@ROW e4b22e59-ff7c-5619-af4b-f9c1e33a7345
+@@@LOUP_TOPIC fixed-width string formatting with system.text padEnd/padStart
+@@@CHECK test
+@@@TEST_NAME lcd
+@@@LIB_NAME lcd
+@@@INSTRUCTION
+A thermostat's 16x2 character LCD is driven from a Loup script. Each screen is declared as a list of (label, value) pairs, and a formatter must turn every pair into exactly 16 characters: label left-aligned, value right-aligned, label truncated if the two don't fit. Write the formatter and tests for normal, overlong and empty values.
+@@@EXPLANATION
+The formatter drives the LCD, so it is firmware: a `@mode(portable)` library (§1-2.4.7) that writes exactly 16 ASCII bytes into a `Line` value holding a `buffer[uint8, 16]`. Building a padded string is not possible in the portable subset (no concatenation), and not needed: the label is copied from the left with `byteAt`, the value is copied to the right edge, and the gap is filled with spaces, so every row is 16 characters by construction. When label and value don't fit together, the label is truncated, keeping a one-space gap; a value longer than the row is itself cut to 16. The screen definition stays declarative data in the test file, a list of `(label, value)` pairs, and the tests turn each `Line` into text to compare it.
+@@@LIB
+@mode(portable)
+
+pub const WIDTH: int = 16;
+
+pub struct Line {
+    pub var cells: buffer[uint8, 16];
+}
+
+pub func format(label: string, value: string): Line {
+    var line: Line;
+    for (i in 0..WIDTH) {
+        line.cells[i] = 32 as uint8;
+    }
+    var vlen = value.byteLength();
+    if (vlen > WIDTH) {
+        vlen = WIDTH;
+    }
+    var room = WIDTH - vlen;
+    if (vlen > 0 and room > 0) {
+        room = room - 1;                      # keep one space before the value
+    }
+    var llen = label.byteLength();
+    if (llen > room) {
+        llen = room;
+    }
+    for (i in 0..llen) {
+        line.cells[i] = label.byteAt(i) as uint8;
+    }
+    for (i in 0..vlen) {
+        line.cells[WIDTH - vlen + i] = value.byteAt(i) as uint8;
+    }
+    return line;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from lcd import (Line, format, WIDTH);
+
+let SCREEN = [("Room", "21.5C"), ("Setpoint", "22.0C"), ("Outdoor temperature", "-3.2C"), ("Mode", "")];
+
+func text(l: Line): string {
+    var codes: list[int] = [];
+    for (i in 0..WIDTH) {
+        codes.push(l.cells[i] as int);
+    }
+    return bytesFromInts(codes).toString();
+}
+
+func test_normal_row(): void {
+    let (label, value) = SCREEN[0];
+    expectEq(text(format(label, value)), "Room       21.5C", "label left, value right");
+}
+
+func test_every_row_is_16_characters(): void {
+    for ((label, value) in SCREEN) {
+        expectEq(text(format(label, value)).length(), 16, label);
+    }
+}
+
+func test_overlong_label_is_truncated(): void {
+    let (label, value) = SCREEN[2];
+    expectEq(text(format(label, value)), "Outdoor te -3.2C", "label cut, gap kept");
+}
+
+func test_empty_value(): void {
+    let (label, value) = SCREEN[3];
+    expectEq(text(format(label, value)), "Mode            ", "label only");
+}
+@@@END
+
+@@@ROW 01d6a5f3-74f2-5a75-a94a-eeea94d98c5c
+@@@LOUP_TOPIC string transformation pipeline (toLowerCase, chars, join)
+@@@CHECK run
+@@@INSTRUCTION
+Write a concise `slugify(title: string): string` for a blogging library: lower-case, ASCII letters and digits kept, every run of anything else becomes a single hyphen, and no leading or trailing hyphens. Show it on "Hello, World!", "  Loup 2.0 — Release Notes  " and "---".
+@@@EXPLANATION
+The function makes a single pass over the lower-cased string, appending kept characters to a list and remembering whether the last thing appended was a hyphen, so runs of separators collapse naturally. Joining the list once at the end avoids rebuilding the string per character, which matters because Loup strings are immutable. Trimming hyphens at the ends is done by not emitting a pending hyphen until a real character follows. Non-ASCII characters like `—` simply count as separators.
+@@@CODE
+@mode(host.scripted)
+
+let KEEP = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+pub func slugify(title: string): string {
+    var out: list[string] = [];
+    var pendingDash = false;
+    for (ch in title.toLowerCase()) {
+        if (KEEP.contains(ch)) {
+            if (pendingDash and out.length() > 0) {
+                out.push("-");
+            }
+            out.push(ch);
+            pendingDash = false;
+        } else {
+            pendingDash = true;
+        }
+    }
+    return out.join("");
+}
+
+for (t in ["Hello, World!", "  Loup 2.0 — Release Notes  ", "---"]) {
+    println(i"{$ repr(t) $} -> {$ repr(slugify(t)) $}");
+}
+@@@END
+
+@@@ROW 01ffa8d3-7a58-5156-9ca2-d04e1c2a55ec
+@@@LOUP_TOPIC structured log lines built from string parts
+@@@CHECK run
+@@@INSTRUCTION
+Our order pipeline (validate → reserve stock → charge → ship) needs one log line per stage in logfmt style, e.g. `stage=charge order=A-1009 ms=42 msg="card declined"`, where values containing spaces or quotes get quoted and escaped. Write a performant Loup formatter for that and drive it with a short simulated run of the pipeline.
+@@@EXPLANATION
+Each line is assembled from a `list[string]` of `key=value` fragments and joined once with a space, so the formatter allocates one final string per line rather than one per concatenation. A value is quoted only if it contains a space, `=` or `"`, and inner quotes are escaped with `replace`. Keys are emitted in the order of the `(string, string)` pairs passed in, so the output is deterministic and diff-friendly. The pipeline loop shows the orchestrated stages producing their lines.
+@@@CODE
+@mode(host.scripted)
+
+func fmtValue(v: string): string {
+    if (v.contains(" ") or v.contains("=") or v.contains("\"")) {
+        return "\"" + v.replace("\"", "\\\"") + "\"";
+    }
+    return v;
+}
+
+func logfmt(fields: list[(string, string)]): string {
+    var parts: list[string] = [];
+    for ((k, v) in fields) {
+        parts.push(i"{$ k $}={$ fmtValue(v) $}");
+    }
+    return parts.join(" ");
+}
+
+struct StageResult {
+    stage: string;
+    ms: int;
+    ok: bool;
+    note: string;
+}
+
+let order = "A-1009";
+let run = [
+    StageResult(stage = "validate", ms = 3, ok = true, note = ""),
+    StageResult(stage = "reserve", ms = 17, ok = true, note = "2 items held"),
+    StageResult(stage = "charge", ms = 42, ok = false, note = "card declined"),
+];
+
+for (r in run) {
+    var fields = [("stage", r.stage), ("order", order), ("ms", str(r.ms))];
+    if (r.note.length() > 0) {
+        fields.push(("msg", r.note));
+    }
+    println(logfmt(fields));
+    if (not r.ok) {
+        println(logfmt([("stage", "ship"), ("order", order), ("msg", "skipped after \"charge\" failed")]));
+        break;
+    }
+}
+@@@END
+
+@@@ROW 147e7f0c-a4c4-5937-92c6-9ee395dd5aa1
+@@@LOUP_TOPIC string template wrapper struct rendered from threads
+@@@CHECK run
+@@@INSTRUCTION
+I need a small reusable `Subject` wrapper for our newsletter tool: it holds a pattern like "{name}, your {month} statement is ready" and a `fill(values: dict[string, string])` method that substitutes placeholders and leaves unknown ones visible. Then render subjects for a list of customers on worker threads. Keep it maintainable: no string-index arithmetic.
+@@@EXPLANATION
+The wrapper is a struct, so it is a value that can be captured by each `Thread.spawnWith` closure without sharing; the `fill` method only reads `this.pattern` and returns a new string. Substitution uses `replace` once per known key, which keeps the code free of index bookkeeping; an unknown placeholder such as `{plan}` simply stays in the output, which makes template mistakes visible during testing. Each customer's values are a small `dict[string, string]` built on the main thread and copied into its worker.
+@@@CODE
+@mode(host.scripted)
+
+struct Subject {
+    pattern: string;
+
+    pub func fill(values: dict[string, string]): string {
+        var out = this.pattern;
+        for ((key, value) in values.entries()) {
+            out = out.replace("{" + key + "}", value);
+        }
+        return out;
+    }
+}
+
+let subject = Subject(pattern = "{name}, your {month} statement is ready ({plan})");
+let customers = [("Ada", "pro"), ("Grace", "team"), ("Linus", "free")];
+
+var handles: list[ThreadHandle[string]] = [];
+for ((name, plan) in customers) {
+    let values = {"name": name, "month": "November"};
+    if (plan != "free") {
+        values["plan"] = plan.toUpperCase();
+    }
+    handles.push(Thread.spawnWith(func() => subject.fill(values)));
+}
+for (h in handles) {
+    println(h.join());
+}
+println(i"pattern unchanged: {$ subject.pattern $}");
+@@@END
+
+@@@ROW 14aecc2c-b133-5839-8699-18dca332963c
+@@@LOUP_TOPIC single-pass string scanning instead of repeated slicing
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this config-line parser for a memory-constrained router. It handles input like "ssid=HomeNet;channel=6;band=5GHz" by slicing off the remainder after every field, so a 40-field line creates 40 ever-shorter copies:
+
+    var rest = line;
+    while (rest.length() > 0) { let semi = rest.indexOf(";"); ... rest = rest.substring(semi + 1, rest.length()); }
+
+Write the performant version and show both produce the same dict.
+@@@EXPLANATION
+`substring` always creates a new string, so repeatedly taking "the rest" copies the tail of the line once per field, O(n²) characters in total. The refactor scans the line once, character by character, accumulating the current key or value in a small list of characters and emitting an entry at each `;`. Only the final keys and values are materialised as strings. The program runs both versions on the same line and compares the resulting dicts entry by entry.
+@@@CODE
+@mode(host.scripted)
+
+func parseSlicing(line: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    var rest = line;
+    while (rest.length() > 0) {
+        var semi = rest.indexOf(";");
+        if (semi < 0) {
+            semi = rest.length();
+        }
+        let field = rest.substring(0, semi);
+        let eq = field.indexOf("=");
+        out[field.substring(0, eq)] = field.substring(eq + 1, field.length());
+        rest = if (semi < rest.length()) { rest.substring(semi + 1, rest.length()) } else { "" };
+    }
+    return out;
+}
+
+func parseScan(line: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    var key: list[string] = [];
+    var value: list[string] = [];
+    var inValue = false;
+    for (ch in line + ";") {
+        if (ch == ";") {
+            out[key.join("")] = value.join("");
+            key = [];
+            value = [];
+            inValue = false;
+        } else if (ch == "=" and not inValue) {
+            inValue = true;
+        } else if (inValue) {
+            value.push(ch);
+        } else {
+            key.push(ch);
+        }
+    }
+    return out;
+}
+
+let line = "ssid=HomeNet;channel=6;band=5GHz;wpa=wpa3;dns=1.1.1.1";
+let a = parseSlicing(line);
+let b = parseScan(line);
+var same = a.length() == b.length();
+for ((k, v) in a.entries()) {
+    if ((b.get(k) ?? "") != v) {
+        same = false;
+    }
+}
+println(b);
+println(i"identical results: {$ same $}");
+@@@END
+
+@@@ROW 1a6a333c-d7eb-5c81-9aae-231bea751514
+@@@LOUP_TOPIC parsing a request line into a struct with split and indexOf
+@@@CHECK run
+@@@INSTRUCTION
+Write idiomatic Loup that wraps an HTTP/1.1 request line such as "GET /search?q=loup&page=2 HTTP/1.1" in a `RequestLine` struct (method, path, query dict, version) for a high-concurrency web server's router, returning a Result with a clear error for malformed lines like "GET /" or "BREW /pot HTTP/1.1".
+@@@EXPLANATION
+The parser splits the line on spaces and insists on exactly three parts, then separates path and query at the first `?` using `indexOf` and `substring`. The query string becomes a `dict[string, string]` via `split("&")` and `split("=")`, and an unknown method is rejected up front from an allow-list. Returning `Result[RequestLine, string]` lets the router answer 400 with the message instead of throwing. The struct is a value, so each request handler gets its own independent copy.
+@@@CODE
+@mode(host.scripted)
+
+struct RequestLine {
+    method: string;
+    path: string;
+    query: dict[string, string];
+    version: string;
+}
+
+let METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"];
+
+func parseRequestLine(line: string): Result[RequestLine, string] {
+    let parts = line.split(" ");
+    if (parts.length() != 3) {
+        return Err(i"expected 3 parts, got {$ parts.length() $}");
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if (not METHODS.contains(method)) {
+        return Err(i"unsupported method {$ method $}");
+    }
+    if (not version.startsWith("HTTP/")) {
+        return Err(i"bad version {$ version $}");
+    }
+    var path = target;
+    var query: dict[string, string] = {};
+    let q = target.indexOf("?");
+    if (q >= 0) {
+        path = target.substring(0, q);
+        for (pair in target.substring(q + 1, target.length()).split("&")) {
+            let kv = pair.split("=");
+            query[kv[0]] = if (kv.length() > 1) { kv[1] } else { "" };
+        }
+    }
+    return Ok(RequestLine(method = method, path = path, query = query, version = version));
+}
+
+for (line in ["GET /search?q=loup&page=2 HTTP/1.1", "GET /", "BREW /pot HTTP/1.1"]) {
+    match parseRequestLine(line) {
+        Ok(r) => println(i"{$ r.method $} {$ r.path $} query={$ r.query $} ({$ r.version $})"),
+        Err(msg) => println(i"400 Bad Request: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW 1d808081-e969-5f7d-aef4-cde80df2b240
+@@@LOUP_TOPIC composable string-normalization functions in async handlers
+@@@CHECK run
+@@@INSTRUCTION
+Our chat server's async message handler does trimming, whitespace collapsing, a 280-character cap and a banned-word mask all inline in one 60-line function. Refactor it into small named string functions composed in a list, keep the handler async, and show it processing three incoming messages.
+@@@EXPLANATION
+Each normalisation step becomes an `fn(string): string` with a name and one job, and the handler folds the message through a `list[fn(string): string]`. Because every step returns a new immutable string, steps can't interfere with one another or with the original message, and reordering or adding a step is a one-line change. `core.string_utils.splitWhitespace` handles collapsing runs of spaces and tabs. The async handler itself shrinks to a loop, and the program awaits it for three messages.
+@@@CODE
+@mode(host.scripted)
+
+from core.string_utils import (splitWhitespace);
+
+func collapseSpaces(s: string): string {
+    return splitWhitespace(s).join(" ");
+}
+
+func capLength(s: string): string {
+    return if (s.length() > 280) { s.substring(0, 279) + "…" } else { s };
+}
+
+func maskBanned(s: string): string {
+    var out = s;
+    for (word in ["darn", "heck"]) {
+        out = out.replace(word, "*".repeat(word.length()));
+    }
+    return out;
+}
+
+let STEPS: list[fn(string): string] = [collapseSpaces, maskBanned, capLength];
+
+async func handleMessage(raw: string): Task[string] {
+    var msg = raw;
+    for (step in STEPS) {
+        msg = step(msg);
+    }
+    return msg;
+}
+
+let incoming = ["   hello\t\tworld   ", "well heck, that   was darn close", "z".repeat(300)];
+for (m in incoming) {
+    let cleaned = await handleMessage(m);
+    let preview = if (cleaned.length() > 40) { cleaned.substring(0, 40) + "..." } else { cleaned };
+    println(i"[{$ cleaned.length() $}] {$ preview $}");
+}
+@@@END
+
+@@@ROW 2cac2aa1-c93f-5f9d-a2c6-6d13ddbb8419
+@@@LOUP_TOPIC compact numeric-to-string formatting with padStart
+@@@CHECK run
+@@@LIB_NAME wxrow
+@@@INSTRUCTION
+Write a compact Loup routine for a weather station's 20x4 display that formats four readings (temperature, humidity, pressure, wind) as fixed-width rows like "TEMP   -3.4 C", reusing one formatting helper and avoiding float printing surprises (Loup prints 5.0 as 5).
+@@@EXPLANATION
+The display routine runs on the station's controller, so it is a `@mode(portable)` library (§1-2.4.7), and that settles the float question: the portable subset has no floats, so readings travel as integer tenths (`-34` means -3.4), which is how most sensors deliver them anyway. One helper, `row`, writes a 20-byte `Row` (a `buffer[uint8, 20]`): a 4-letter label, the value right-aligned with exactly one decimal placed by digit arithmetic (`/ 10` and `% 10`, sign handled separately), and a unit, so `0` prints as `0.0` and `-3.4` keeps its decimal. Every reading reuses the same helper. The host harness passes the four readings and prints the rows between bars to show the fixed width.
+@@@LIB
+@mode(portable)
+
+pub const WIDTH: int = 20;
+
+pub struct Row {
+    pub var cells: buffer[uint8, 20];
+}
+
+## label (4 chars), value in tenths right-aligned to column 15 with one decimal, unit after a space.
+pub func row(label: string, tenths: int, unit: string): Row {
+    var r: Row;
+    for (i in 0..WIDTH) {
+        r.cells[i] = 32 as uint8;
+    }
+    for (i in 0..label.byteLength()) {
+        if (i < 4) {
+            r.cells[i] = label.byteAt(i) as uint8;
+        }
+    }
+    var mag = if (tenths < 0) { -tenths } else { tenths };
+    var pos = 14;
+    r.cells[pos] = (48 + mag % 10) as uint8;
+    r.cells[pos - 1] = 46 as uint8;                   # '.'
+    pos = pos - 2;
+    mag = mag / 10;
+    r.cells[pos] = (48 + mag % 10) as uint8;
+    mag = mag / 10;
+    while (mag > 0) {
+        pos = pos - 1;
+        r.cells[pos] = (48 + mag % 10) as uint8;
+        mag = mag / 10;
+    }
+    if (tenths < 0) {
+        r.cells[pos - 1] = 45 as uint8;               # '-'
+    }
+    for (i in 0..unit.byteLength()) {
+        if (16 + i < WIDTH) {
+            r.cells[16 + i] = unit.byteAt(i) as uint8;
+        }
+    }
+    return r;
+}
+@@@CODE
+@mode(host.scripted)
+
+from wxrow import (Row, row, WIDTH);
+
+func show(r: Row): string {
+    var codes: list[int] = [];
+    for (i in 0..WIDTH) {
+        codes.push(r.cells[i] as int);
+    }
+    return "|" + bytesFromInts(codes).toString() + "|";
+}
+
+println(show(row("TEMP", -34, "C")));
+println(show(row("HUM", 875, "%")));
+println(show(row("PRES", 10132, "hPa")));
+println(show(row("WIND", 0, "m/s")));
+@@@END
+
+@@@ROW 31e0f508-7b9a-5317-9232-b8938696ce93
+@@@LOUP_TOPIC word wrapping with split and a list of lines
+@@@CHECK run
+@@@INSTRUCTION
+Implement `wrapText(text: string, width: int): list[string]` for a terminal-help library in imperative Loup: greedy word wrap, words longer than the width are hard-split, existing blank lines (paragraph breaks) are preserved. Demonstrate it at width 24 on a two-paragraph help text.
+@@@EXPLANATION
+The implementation is a plain imperative loop: split into paragraphs on `"\n\n"`, split each paragraph into words, and append words to a current line until the next one would exceed the width. Overlong words are cut with `substring` in width-sized pieces. Lines are collected in a `list[string]`, a value the caller owns, and an empty string between paragraphs preserves the blank line. Widths are counted with `length()`, i.e. in characters, which is what a terminal column count needs for this text.
+@@@CODE
+@mode(host.scripted)
+
+pub func wrapText(text: string, width: int): list[string] {
+    var lines: list[string] = [];
+    var firstPara = true;
+    for (para in text.split("\n\n")) {
+        if (not firstPara) {
+            lines.push("");
+        }
+        firstPara = false;
+        var current = "";
+        for (raw in para.replace("\n", " ").split(" ")) {
+            var word = raw;
+            if (word.length() == 0) {
+                continue;
+            }
+            while (word.length() > width) {
+                if (current.length() > 0) {
+                    lines.push(current);
+                    current = "";
+                }
+                lines.push(word.substring(0, width));
+                word = word.substring(width, word.length());
+            }
+            if (current.length() == 0) {
+                current = word;
+            } else if (current.length() + 1 + word.length() <= width) {
+                current = current + " " + word;
+            } else {
+                lines.push(current);
+                current = word;
+            }
+        }
+        if (current.length() > 0) {
+            lines.push(current);
+        }
+    }
+    return lines;
+}
+
+let help = "Usage: backup [options] SOURCE DEST\n\nCopies SOURCE to DEST using hardlinks; see "
+    + "https://example.com/backup-documentation-page for details.";
+for (line in wrapText(help, 24)) {
+    println(i"|{$ line $}");
+}
+@@@END
+
+@@@ROW 403d4d0f-04f9-5c6b-b585-9fb68e9fdbfb
+@@@LOUP_TOPIC template fences for multi-line text reports
+@@@CHECK run
+@@@INSTRUCTION
+After each production rollout our release bot posts a plain-text summary: service, version, a bulleted list of hosts with their status, and a final verdict line. Write it in idiomatic Loup using a template fence rather than a pile of string concatenations, rendering a rollout where 1 of 3 hosts failed.
+@@@EXPLANATION
+A template fence (```` ```(text):(none) ```` … ```` ``` ````) is a multi-line template in the source: `{$ expr $}` interpolates and `{% for %}` / `{% if %}` directives control repetition and branches. Names resolve in the surrounding scope, so the fence lives inside a function and its parameters feed it; `render({})` produces the final `string`. Directive lines leave blank lines in the output, so the program removes empty lines afterwards with a list comprehension. This keeps the report's shape visible in the source instead of hidden in `+` chains.
+@@@CODE
+@mode(host.scripted)
+
+struct HostStatus {
+    host: string;
+    ok: bool;
+    detail: string;
+}
+
+func rolloutReport(service: string, version: string, hosts: list[HostStatus]): string {
+    let failed = hosts.filter(func(h: HostStatus) => not h.ok).length();
+    let t = ```(text):(none)
+    Rollout: {$ service $} {$ version $}
+    {% for (h in hosts) %}
+      - {$ h.host $}: {$ if (h.ok) { "ok" } else { "FAILED" } $} {$ h.detail $}
+    {% end %}
+    {% if (failed == 0) %}
+    Verdict: complete
+    {% else %}
+    Verdict: {$ failed $} of {$ hosts.length() $} hosts need attention
+    {% end %}
+    ```;
+    let lines = t.render({}).split("\n");
+    let kept = [l for l in lines if l.trim().length() > 0];
+    return kept.join("\n");
+}
+
+let hosts = [
+    HostStatus(host = "web-1", ok = true, detail = "(12s)"),
+    HostStatus(host = "web-2", ok = false, detail = "(health check timeout)"),
+    HostStatus(host = "web-3", ok = true, detail = "(9s)"),
+];
+println(rolloutReport("checkout", "v4.18.2", hosts));
+@@@END
+
+@@@ROW 4da01a03-ca01-522c-9ad2-b2a612bd86df
+@@@LOUP_TOPIC validating version strings with split and isDigits
+@@@HOST_SIDE the updater runs on the host that flashes the sensors
+@@@CHECK run
+@@@INSTRUCTION
+Before flashing an IoT sensor, our updater must reject firmware versions that aren't of the form "v<major>.<minor>.<patch>" (numbers only, no leading zeros except "0"), and must refuse downgrades. Write a high-level Loup validator plus comparison and run it on: v2.10.0 vs v2.9.7, v02.1.0, v3.0, v3.0.0-beta, 3.0.0.
+@@@EXPLANATION
+The validator is built from whole-string operations: `startsWith("v")`, `substring` to drop the prefix, `split(".")` into exactly three parts, and `core.string_utils.isDigits` for each part, plus a leading-zero check on the first character. It returns `Result[list[int], string]` so callers get either the parsed numbers or the reason. Comparison is then numeric, part by part, which is why "v2.10.0" correctly beats "v2.9.7" even though it sorts lower as text. Nothing here touches indices directly.
+@@@CODE
+@mode(host.scripted)
+
+from core.string_utils import (isDigits);
+from system.text import (parseInt);
+
+func parseVersion(v: string): Result[list[int], string] {
+    if (not v.startsWith("v")) {
+        return Err("missing 'v' prefix");
+    }
+    let parts = v.substring(1, v.length()).split(".");
+    if (parts.length() != 3) {
+        return Err(i"expected 3 numbers, found {$ parts.length() $}");
+    }
+    var nums: list[int] = [];
+    for (p in parts) {
+        if (not isDigits(p)) {
+            return Err(i"'{$ p $}' is not a number");
+        }
+        if (p.length() > 1 and p.startsWith("0")) {
+            return Err(i"'{$ p $}' has a leading zero");
+        }
+        nums.push(parseInt(p)?);
+    }
+    return Ok(nums);
+}
+
+func compareVersions(a: list[int], b: list[int]): int {
+    for (i in 0..3) {
+        if (a[i] != b[i]) {
+            return a[i] - b[i];
+        }
+    }
+    return 0;
+}
+
+let installed = match parseVersion("v2.9.7") {
+    Ok(nums) => nums,
+    Err(msg) => { throw ValueError(i"installed version unreadable: {$ msg $}"); }
+};
+for (candidate in ["v2.10.0", "v02.1.0", "v3.0", "v3.0.0-beta", "3.0.0", "v2.9.1"]) {
+    match parseVersion(candidate) {
+        Ok(nums) => {
+            let verdict = if (compareVersions(nums, installed) > 0) { "upgrade ok" } else { "refused: downgrade" };
+            println(i"{$ candidate $}: {$ verdict $}");
+        }
+        Err(msg) => println(i"{$ candidate $}: invalid ({$ msg $})"),
+    }
+}
+@@@END
+
+@@@ROW 5076ae0b-e8ff-537b-9f21-2e899d0ddbf0
+@@@LOUP_TOPIC CSV field quoting and escaping when serializing strings
+@@@CHECK run
+@@@INSTRUCTION
+Write an async Loup export task that serializes customer records to RFC 4180 CSV safely: fields containing commas, quotes or newlines are wrapped in quotes with inner quotes doubled, and a leading = + - or @ is prefixed with a single quote to stop spreadsheet formula injection. Export three records, one of them hostile, to a file and print the file back.
+@@@EXPLANATION
+Safety here is entirely about string transformation: a `startsWith` check neutralises formula prefixes first, then `data.csv.escapeField` wraps any field containing the delimiter, a quote or a newline and doubles the inner quotes. Each field produces a new string; the record structs are never modified. The async task builds all lines in a `list[string]`, joins them with CRLF as the RFC asks, writes the file with `writeText`, and returns the row count. The scratch file is removed at the end.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+from data.csv import (escapeField);
+
+struct Customer {
+    name: string;
+    city: string;
+    note: string;
+}
+
+func csvField(raw: string): string {
+    var v = raw;
+    for (p in ["=", "+", "-", "@"]) {
+        if (v.startsWith(p)) {
+            v = "'" + v;
+            break;
+        }
+    }
+    return escapeField(v, ",");
+}
+
+async func exportCsv(path: string, rows: list[Customer]): Task[int] {
+    var lines = ["name,city,note"];
+    for (c in rows) {
+        lines.push([csvField(c.name), csvField(c.city), csvField(c.note)].join(","));
+    }
+    writeText(path, lines.join("\r\n") + "\r\n");
+    return rows.length();
+}
+
+let rows = [
+    Customer(name = "Ada Lovelace", city = "London", note = "prefers email"),
+    Customer(name = "O'Brien, Pat", city = "Cork", note = "says \"call after 5\""),
+    Customer(name = "=HYPERLINK(\"http://evil\")", city = "-", note = "line one\nline two"),
+];
+let n = await exportCsv("b35_customers.csv", rows);
+println(i"exported {$ n $} rows:");
+print(readText("b35_customers.csv").replace("\r\n", "\n"));
+remove("b35_customers.csv");
+@@@END
+
+@@@ROW 55717bec-6050-5126-bd25-a9073c0af769
+@@@LOUP_TOPIC streaming character validation without intermediate lists
+@@@CHECK run
+@@@INSTRUCTION
+Our set-top box loads a 200 KB channel list file and must reject it if it contains any byte outside printable ASCII, tab or newline, reporting the line and column of the first offender. RAM is tight, so don't split the whole file into a list of lines or a list of characters first. Write the Loup validator and test it on a good and a bad sample.
+@@@EXPLANATION
+`text.split("\n")` or `text.chars()` would materialise a list holding a copy of every line or character, roughly doubling peak memory. Iterating the string directly with `for (ch in text)` yields one character at a time, so the validator keeps only two counters and stops at the first offender. Each character's code comes from `scalarAt(0).toInt()`. The result is `Option[(int, int, int)]`: `None` when the file is clean, otherwise the line, column and code point, which is what an operator needs to find the problem.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+func firstBadChar(text: string): Option[(int, int, int)] {
+    var line = 1;
+    var col = 0;
+    for (ch in text) {
+        col = col + 1;
+        let code = ch.scalarAt(0).toInt();
+        if (code == 10) {
+            line = line + 1;
+            col = 0;
+        } else if (code != 9 and (code < 32 or code > 126)) {
+            return Some((line, col, code));
+        }
+    }
+    return None;
+}
+
+let good = "1\tBBC One\n2\tBBC Two\n3\tITV\n";
+let bad = "1\tBBC One\n2\tArte \u{2013} HD\n";
+writeText("b35_good.txt", good.repeat(500));
+writeText("b35_bad.txt", bad);
+
+for (path in ["b35_good.txt", "b35_bad.txt"]) {
+    let text = readText(path);
+    match firstBadChar(text) {
+        None => println(i"{$ path $}: ok ({$ text.byteLength() $} bytes)"),
+        Some((l, c, code)) => println(i"{$ path $}: rejected, line {$ l $} column {$ c $} has code point {$ code $}"),
+    }
+    remove(path);
+}
+@@@END
+
+@@@ROW 61b724da-227f-5e22-8585-9813b02ecf58
+@@@LOUP_TOPIC a StringBuilder class over list[string] and join
+@@@CHECK run
+@@@INSTRUCTION
+Implement a memory-efficient `TextBuilder` class for a code-generation library: `append`, `appendLine`, `indent`/`dedent` that prefix subsequent lines, a `length()` that doesn't build the string, and `build()` that joins once. Use it to generate a small Loup struct declaration.
+@@@EXPLANATION
+Because Loup strings are immutable, repeatedly doing `out = out + piece` copies the whole output each time. The builder instead keeps a `list[string]` of pieces and a running character count, so `length()` is O(1) and `build()` performs a single `join("")`. It is a class because it has identity and changing state; methods that write its `var` fields are `modifier` methods, called inside `safe { }`. The generated text is itself Loup source, a typical code-generator use.
+@@@CODE
+@mode(host.scripted)
+
+class TextBuilder {
+    var parts: list[string] = [];
+    var size: int = 0;
+    var level: int = 0;
+
+    pub modifier func append(s: string): void {
+        this.parts.push(s);
+        this.size = this.size + s.length();
+    }
+
+    pub modifier func appendLine(s: string): void {
+        this.append("    ".repeat(this.level) + s + "\n");
+    }
+
+    pub modifier func indent(): void {
+        this.level = this.level + 1;
+    }
+
+    pub modifier func dedent(): void {
+        if (this.level > 0) {
+            this.level = this.level - 1;
+        }
+    }
+
+    pub func length(): int {
+        return this.size;
+    }
+
+    pub func build(): string {
+        return this.parts.join("");
+    }
+}
+
+let fields = [("id", "int"), ("email", "string"), ("active", "bool")];
+let b = TextBuilder();
+safe {
+    b.appendLine("struct User {");
+    b.indent();
+    for ((name, ty) in fields) {
+        b.appendLine(i"{$ name $}: {$ ty $};");
+    }
+    b.dedent();
+    b.appendLine("}");
+}
+print(b.build());
+println(i"{$ b.length() $} characters in {$ b.build().split("\n").length() - 1 $} lines");
+@@@END
+
+@@@ROW 62cd016a-ac6c-5ec2-b420-c58eef3d1f5b
+@@@LOUP_TOPIC bounded buffer of truncated log strings
+@@@CHECK run
+@@@INSTRUCTION
+A crash reporter on a game console can only keep 4 KB of recent log text in memory. Write performant Loup code that manages a rolling buffer of the last N log lines, truncating any single line to 120 characters, and evicting oldest lines whenever the total character count would exceed the budget. Feed it 50 log lines and show what's retained.
+@@@EXPLANATION
+The buffer keeps a `list[string]` plus a running total of characters so eviction decisions never re-measure the whole buffer. Each incoming line is truncated with `substring` before it's stored, so one runaway line can't push everything else out. Eviction removes from the front with `remove(0)` while the budget is exceeded; for this small buffer that is fine. The demo uses a 600-character budget so the effect is visible; the console would pass 4096.
+@@@CODE
+@mode(host.scripted)
+
+class LogTail {
+    let budget: int;
+    let maxLine: int;
+    var lines: list[string] = [];
+    var chars: int = 0;
+    pub var evicted: int = 0;
+
+    new(budget: int, maxLine: int) {
+        this.budget = budget;
+        this.maxLine = maxLine;
+    }
+
+    pub modifier func add(raw: string): void {
+        let line = if (raw.length() > this.maxLine) { raw.substring(0, this.maxLine - 1) + "~" } else { raw };
+        this.lines.push(line);
+        this.chars = this.chars + line.length();
+        while (this.chars > this.budget) {
+            let old = this.lines.remove(0);
+            this.chars = this.chars - old.length();
+            this.evicted = this.evicted + 1;
+        }
+    }
+
+    pub func snapshot(): list[string] {
+        return this.lines;
+    }
+
+    pub func used(): int {
+        return this.chars;
+    }
+}
+
+let tail = LogTail(600, 120);
+safe {
+    for (i in 0..50) {
+        let msg = if (i == 47) { "texture dump " + "x".repeat(400) } else { i"frame {$ i $}: dt=16ms" };
+        tail.add(msg);
+    }
+}
+println(i"kept {$ tail.snapshot().length() $} lines, {$ tail.used() $} chars, evicted {$ tail.evicted $}");
+for (l in tail.snapshot()) {
+    println(if (l.length() > 40) { l.substring(0, 40) + "..." } else { l });
+}
+@@@END
+
+@@@ROW 69a4bd13-437e-5f7c-bd94-31805fc947e5
+@@@LOUP_TOPIC parallel text normalization over chunks of strings
+@@@CHECK run
+@@@INSTRUCTION
+Write scalable Loup code for a subtitle importer that receives ~10k caption lines: normalize each one (trim, collapse spaces, strip HTML tags like <i>…</i>) by splitting the lines into chunks processed on separate threads, then reassemble them in the original order.
+@@@EXPLANATION
+The lines are split with `system.collections.chunk` into one chunk per worker; each `Thread.spawnWith` closure receives its chunk as a value and returns a new `list[string]`, so workers share nothing. Joining the handles in the order they were created keeps the output in the original order without any sorting. Tag stripping is a small character scanner that skips everything between `<` and `>`, and whitespace collapsing uses `core.string_utils.splitWhitespace`. The demo uses 1,200 lines to keep the run short; the code doesn't change for 10k.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk, flatten);
+from core.string_utils import (splitWhitespace);
+
+func stripTags(s: string): string {
+    var out: list[string] = [];
+    var inTag = false;
+    for (ch in s) {
+        if (ch == "<") {
+            inTag = true;
+        } else if (ch == ">") {
+            inTag = false;
+        } else if (not inTag) {
+            out.push(ch);
+        }
+    }
+    return out.join("");
+}
+
+func normalizeAll(lines: list[string]): list[string] {
+    return [splitWhitespace(stripTags(l)).join(" ") for l in lines];
+}
+
+var captions: list[string] = [];
+for (i in 0..1200) {
+    let plain = "line " + str(i) + "  said\tloudly";
+    captions.push(if (i % 3 == 0) { i"  <i>line   {$ i $}</i> " } else { plain });
+}
+
+let workers = 4;
+var handles: list[ThreadHandle[list[string]]] = [];
+for (part in chunk(captions, captions.length() // workers)) {
+    handles.push(Thread.spawnWith(func() => normalizeAll(part)));
+}
+var results: list[list[string]] = [];
+for (h in handles) {
+    results.push(h.join());
+}
+let cleaned = flatten(results);
+println(i"{$ cleaned.length() $} lines from {$ handles.length() $} workers");
+println(cleaned[0]);
+println(cleaned[1]);
+println(cleaned[1199]);
+@@@END
+
+@@@ROW 7423fdfc-a3d5-5927-b752-a072ce31da29
+@@@LOUP_TOPIC extensible registry of named string transformers
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer on our docs toolchain asked that text "filters" (smart quotes, ellipsis, non-breaking space before units, etc.) be pluggable instead of hard-coded in one function. Write extensible Loup code where filters are registered by name in a dict, a config string like "quotes,ellipsis" selects which run and in what order, and unknown names are reported rather than ignored.
+@@@EXPLANATION
+Filters are first-class functions of type `fn(string): string` stored in a `dict[string, fn(string): string]`, so adding a filter is one registration and needs no change to the runner. The runner parses the selection string with `split(",")` and `trim()`, looks each name up with `get` (an `Option`), and collects unknown names into an error list instead of silently skipping them. Every filter returns a new string, so the original paragraph is still available for a before/after comparison.
+@@@CODE
+@mode(host.scripted)
+
+var registry: dict[string, fn(string): string] = {};
+registry["quotes"] = func(s: string) => s.replace(" \"", " “").replace("\" ", "” ").replace("\".", "”.");
+registry["ellipsis"] = func(s: string) => s.replace("...", "…");
+registry["units"] = func(s: string) => s.replace(" kg", "\u{A0}kg").replace(" km", "\u{A0}km");
+registry["dashes"] = func(s: string) => s.replace(" -- ", " — ");
+
+func runFilters(text: string, selection: string): Result[string, list[string]] {
+    var out = text;
+    var unknown: list[string] = [];
+    for (raw in selection.split(",")) {
+        let name = raw.trim();
+        match registry.get(name) {
+            Some(f) => { out = f(out); }
+            None => { unknown.push(name); }
+        }
+    }
+    if (unknown.length() > 0) {
+        return Err(unknown);
+    }
+    return Ok(out);
+}
+
+let para = "He said \"wait...\" -- then carried 20 kg for 3 km.";
+for (sel in ["quotes, ellipsis, dashes", "ellipsis,units", "ellipsis,smartcaps"]) {
+    match runFilters(para, sel) {
+        Ok(t) => println(i"[{$ sel $}] {$ t $}"),
+        Err(names) => println(i"[{$ sel $}] unknown filter(s): {$ names.join(", ") $}"),
+    }
+}
+println(i"original: {$ para $}");
+@@@END
+
+@@@ROW 798f0540-89b3-57f1-a9bc-f72e314599ef
+@@@LOUP_TOPIC debugging invisible characters with scalar values
+@@@CHECK run
+@@@INSTRUCTION
+Bug report: our async coupon-redemption endpoint says "code not found" for codes customers paste from emails, even though they look identical to valid ones. Write a robust Loup helper that, inside the async handler, normalizes pasted codes (removing zero-width spaces, NBSPs, soft hyphens, surrounding whitespace, case) and logs each removed character's code point so we can see what the emails inject.
+@@@EXPLANATION
+The culprit is usually invisible Unicode: U+200B zero-width space, U+00A0 no-break space, U+00AD soft hyphen. The helper iterates the pasted string character by character, checks `scalarAt(0).toInt()` against a set of invisible code points, and builds a cleaned string from the rest while recording what it dropped. Returning both lets the async handler log the evidence and look up the clean code; `toUpperCase()` and `trim()` finish the normalisation. Valid codes are kept in a `set[string]` and checked with `contains`.
+@@@CODE
+@mode(host.scripted)
+
+let INVISIBLE = {0x200B, 0x200C, 0x200D, 0xFEFF, 0x00A0, 0x00AD};
+let VALID = {"SAVE20", "WELCOME5"};
+
+func normalizeCode(pasted: string): (string, list[int]) {
+    var kept: list[string] = [];
+    var removed: list[int] = [];
+    for (ch in pasted) {
+        let code = ch.scalarAt(0).toInt();
+        if (INVISIBLE.contains(code)) {
+            removed.push(code);
+        } else {
+            kept.push(ch);
+        }
+    }
+    return (kept.join("").trim().toUpperCase(), removed);
+}
+
+async func redeem(pasted: string): Task[string] {
+    let (code, removed) = normalizeCode(pasted);
+    if (removed.length() > 0) {
+        println(i"  debug: removed code points {$ removed $} from {$ repr(pasted) $}");
+    }
+    if (VALID.contains(code)) {
+        return i"redeemed {$ code $}";
+    }
+    return i"code not found: {$ code $}";
+}
+
+for (p in ["SAVE20", "save\u{200B}20", " WELCOME\u{AD}5\u{A0}", "SAVE21"]) {
+    println(await redeem(p));
+}
+@@@END
+
+@@@ROW 7ec43120-7810-53e5-bb68-b10225b45b77
+@@@LOUP_TOPIC masking sensitive substrings before logging
+@@@CHECK run
+@@@INSTRUCTION
+Payment logs in production must never contain a full card number. Write a Loup `redactCards(line: string): string` that finds every run of 13–19 digits (allowing single spaces or dashes between groups) and replaces it with "****-<last4>", leaving other numbers such as order ids and amounts alone. Run it on several realistic log lines.
+@@@EXPLANATION
+The function scans the line once, collecting a candidate run of digits and separators; when the run ends it counts only its digits and, if there are 13–19, emits the mask using the last four digits, otherwise it emits the run unchanged. A separator is only accepted between digits, so "order 1234 - paid" is not glued into a card number. Since strings are immutable the original line is never modified; callers log the returned copy. Collecting output in a list and joining once keeps the scan linear.
+@@@CODE
+@mode(host.scripted)
+
+func flushRun(run: list[string], edits out: list[string]): void {
+    var digits: list[string] = [];
+    for (c in run) {
+        if ("0123456789".contains(c)) {
+            digits.push(c);
+        }
+    }
+    if (digits.length() >= 13 and digits.length() <= 19) {
+        out.push("****-" + digits[-4:].join(""));
+    } else {
+        out.push(run.join(""));
+    }
+}
+
+func redactCards(line: string): string {
+    var out: list[string] = [];
+    var run: list[string] = [];
+    let chars = line.chars();
+    for (i in 0..chars.length()) {
+        let c = chars[i];
+        let isDigit = "0123456789".contains(c);
+        let isSep = (c == " " or c == "-") and run.length() > 0 and i + 1 < chars.length()
+            and "0123456789".contains(chars[i + 1]) and "0123456789".contains(run[-1]);
+        if (isDigit or isSep) {
+            run.push(c);
+        } else {
+            if (run.length() > 0) {
+                flushRun(run, edits: out);
+                run = [];
+            }
+            out.push(c);
+        }
+    }
+    if (run.length() > 0) {
+        flushRun(run, edits: out);
+    }
+    return out.join("");
+}
+
+let lines = [
+    "charge ok card=4111 1111 1111 1111 amount=1999 order=884213",
+    "retry card 5500-0000-0000-0004 declined",
+    "refund order 1234 - 50.00 EUR, card 378282246310005",
+];
+for (l in lines) {
+    println(redactCards(l));
+}
+@@@END

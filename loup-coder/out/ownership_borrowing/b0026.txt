@@ -1,0 +1,1382 @@
+@@@ROW a6dd2c9e-aac4-52d4-a29c-2ff0209a072a
+@@@LOUP_TOPIC designing Sendable owned records alongside non-Sendable lifetime views
+@@@CHECK run
+@@@INSTRUCTION
+For a ride-sharing dispatcher that matches trip requests to drivers on several worker threads, how do Loup's lifetime rules contribute to a robust design? I'm deciding which types should carry lifetimes and which must not.
+@@@EXPLANATION
+A type with a lifetime parameter or a `borrow[~name]` field can never be `Sendable` (`E_SENDABLE_LIFETIME`, §2-1.8.1), and threads cannot capture labelled borrows (`E_BORROW_THREAD_CAPTURE`). That pushes the design toward a clean split, which is what makes it robust: types that cross threads (a `Trip` request, a match result) are owned value structs, while parsing helpers that view raw request text may carry lifetimes and stay on the thread that owns the text. The compiler enforces the split, so a view can never reach a worker that outlives its source. The program parses requests into owned `Trip` values with a local view, then matches them on worker threads.
+@@@CODE
+@mode(host.scripted)
+
+## Local parsing view: carries a lifetime, never leaves this thread.
+struct Field[lifetime ~raw] {
+    borrow[~raw] raw: string;
+    start: int;
+    end: int;
+
+    pub func text(): string {
+        return this.raw.substring(this.start, this.end);
+    }
+}
+
+## Owned, Sendable-by-construction record that threads receive.
+struct Trip {
+    rider: string;
+    zone: int;
+}
+
+func parseTrip(raw: string): Trip {
+    let colon = raw.indexOf(":");
+    let rider = Field(raw = raw, start = 0, end = colon);
+    let zone = Field(raw = raw, start = colon + 1, end = raw.length());
+    return Trip(rider = rider.text(), zone = zone.text().toInt());
+}
+
+func matchDriver(t: Trip, drivers: list[int]): string {
+    for (d in drivers) {
+        if (d == t.zone) {
+            return i"{$ t.rider $} matched in zone {$ t.zone $}";
+        }
+    }
+    return i"{$ t.rider $} waiting (no driver in zone {$ t.zone $})";
+}
+
+let driverZones = [2, 5, 7];
+var handles: list[ThreadHandle[string]] = [];
+for (raw in ["mia:5", "omar:3", "li:7"]) {
+    let trip = parseTrip(raw);
+    handles.push(Thread.spawnWith(func() => matchDriver(trip, driverZones)));
+}
+
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+@@@ROW a939d672-c15c-5a23-884f-5e5170e64946
+@@@LOUP_TOPIC lifetime-labelled TLV record views for low-level decoding
+@@@CHECK run
+@@@INSTRUCTION
+What role do lifetime labels play in a low-level decoding library? Take a TLV (type-length-value) decoder for a smart-card protocol: it should return records that point into the received byte list rather than copying each value out.
+@@@EXPLANATION
+Each decoded record is a `Tlv[lifetime ~buf]` struct holding a `borrow[~buf]` of the byte list plus the offset and length of its value (§1-10.11). The decoder labels its input with the same region and returns `list[Tlv[~b]]`, so the compiler guarantees that callers cannot keep a record after the buffer is gone, which is exactly the low-level hazard a C decoder leaves to discipline (§3-2.4.2). Because labels are erased after checking, a record is three words at run time; values are copied only when a caller asks for them. The program decodes three records from one frame.
+@@@CODE
+@mode(host.scripted)
+
+struct Tlv[lifetime ~buf] {
+    borrow[~buf] bytes: list[int];
+    tag: int;
+    offset: int;
+    length: int;
+
+    pub func valueSum(): int {
+        var s = 0;
+        for (i in this.offset..this.offset + this.length) {
+            s = s + this.bytes[i];
+        }
+        return s;
+    }
+}
+
+func decode[lifetime ~b](borrow[~b] bytes: list[int]): list[Tlv[~b]] {
+    var out: list[Tlv[~b]] = [];
+    var i = 0;
+    while (i + 1 < bytes.length()) {
+        let tag = bytes[i];
+        let len = bytes[i + 1];
+        if (i + 2 + len > bytes.length()) {
+            throw ValueError(i"record at {$ i $} overruns the frame");
+        }
+        out.push(Tlv(bytes = bytes, tag = tag, offset = i + 2, length = len));
+        i = i + 2 + len;
+    }
+    return out;
+}
+
+let frame = [0x5A, 3, 1, 2, 3, 0x9F, 1, 200, 0x50, 4, 76, 79, 85, 80];
+for (r in decode(frame)) {
+    println(i"tag {$ r.tag $}: {$ r.length $} bytes, sum {$ r.valueSum() $}");
+}
+try {
+    decode([0x5A, 9, 1]);
+} catch (ValueError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+@@@ROW aefa2508-98ec-550e-a811-8721d5a5101c
+@@@LOUP_TOPIC synchronized classes holding owned data, with borrows only inside methods (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a chat-room membership service in a `host.native` build where several connection threads join and leave rooms. How do lifetimes and Loup's thread-safety rules combine here: what may the shared object hold, and where are borrows still fine?
+@@@EXPLANATION
+A shared object must not hold borrows: it outlives any single caller's frame, and a lifetime-carrying type cannot be `Sendable` (`E_SENDABLE_LIFETIME`). So the shared room roster is a `synchronized class implements Sendable` whose fields are owned, and every `modifier` method runs under the instance's lock (§3-2.4.13, §2-1.8.1). Borrows are still fine for the duration of a call: a method may take a plain `reads` parameter such as the member name, because the lock and the borrow both end when the method returns. The program has three threads join users to the room and one thread remove one.
+@@@CODE
+@mode(host.native)
+
+synchronized class Room implements Sendable {
+    var count: int = 0;
+    var joins: int = 0;
+
+    pub modifier func join(user: string): void {
+        if (user.length() > 0) {
+            this.count = this.count + 1;
+            this.joins = this.joins + 1;
+        }
+    }
+
+    pub modifier func leave(): void {
+        if (this.count > 0) {
+            this.count = this.count - 1;
+        }
+    }
+
+    pub modifier func summary(): string {
+        return i"{$ this.count $} online after {$ this.joins $} joins";
+    }
+}
+
+func main(): void {
+    let lobby = Room();
+    var threads: list[Thread] = [];
+    for (batch in [["ana", "ben"], ["chloe"], ["dev", "eli", "fay"]]) {
+        threads.push(Thread.spawn(func(): void {
+            for (u in batch) {
+                lobby.join(u);
+            }
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    let leaver = Thread.spawn(func(): void { lobby.leave(); });
+    leaver.join();
+    println(lobby.summary());
+}
+@@@END
+@@@ROW af67c49b-f8a1-548b-aa49-4f49d4bb694d
+@@@LOUP_TOPIC refactoring copied-line indexes into offsets plus on-demand views
+@@@CHECK run
+@@@INSTRUCTION
+Our compliance-audit search keeps a copy of every matching log line in its index, and with 30 days of logs it exhausts the container's 512 MB. Explain how a refactor to lifetime-aware views and offsets makes this scale, and show the refactored index.
+@@@EXPLANATION
+Storing copies makes memory grow with every match. The scalable refactor stores only integers in the long-lived index (line number, start, end) and creates `Hit[lifetime ~log]` views over the log only while printing results (§1-10.11). The views could not be stored in the index anyway: they borrow the log, and the compiler rejects keeping them past it (§3-2.4.2), so the design that compiles is also the one that scales. Integers are values, so the index can live as long as needed. The program indexes matches as offsets and renders them through views.
+@@@CODE
+@mode(host.scripted)
+
+struct Offset {
+    line: int;
+    start: int;
+    end: int;
+}
+
+struct Hit[lifetime ~log] {
+    borrow[~log] lines: list[string];
+    at: Offset;
+    pub func text(): string {
+        return this.lines[this.at.line].substring(this.at.start, this.at.end);
+    }
+}
+
+func buildIndex(lines: list[string], term: string): list[Offset] {
+    var idx: list[Offset] = [];
+    for (n in 0..lines.length()) {
+        let pos = lines[n].indexOf(term);
+        if (pos >= 0) {
+            idx.push(Offset(line = n, start = pos, end = lines[n].length()));
+        }
+    }
+    return idx;
+}
+
+let log = [
+    "09:00 login ok user=ana",
+    "09:05 transfer amount=900 user=ben",
+    "09:07 logout user=ana",
+    "09:09 transfer amount=12000 user=cy",
+];
+let index = buildIndex(log, "transfer");
+println(i"index holds {$ index.length() $} offsets");
+for (o in index) {
+    let h = Hit(lines = log, at = o);
+    println(i"line {$ o.line $}: {$ h.text() $}");
+}
+@@@END
+@@@ROW b604b72c-5f83-5acd-a4e8-f29c2bde1bbc
+@@@LOUP_TOPIC owned captures for spawnBlocking from async code
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's rules keep async code thread-safe when it offloads CPU work? I'm implementing a document service that extracts word counts from uploaded pages inside an `async func` by calling `spawnBlocking`, and I'd like to know what can and cannot be captured.
+@@@EXPLANATION
+`spawnBlocking` runs a synchronous closure on a worker pool, so everything the closure captures must be Sendable; capturing an ordinary class instance is `E_BLOCKING_CAPTURE` (§2-1.9.3). The async function itself may not take lifetime-labelled parameters (`E_BORROW_ASYNC`), so the data it has is already either borrowed plainly for the call or owned. The thread-safe implementation copies the page text into a local and captures that, and the closure returns its count as a value awaited by the async function. The program counts words on three pages this way.
+@@@CODE
+@mode(host.scripted)
+
+class Upload {
+    pub let name: string;
+    pub let pages: list[string];
+    new(name: string, pages: list[string]) {
+        this.name = name;
+        this.pages = pages;
+    }
+}
+
+func wordCount(text: string): int {
+    var n = 0;
+    for (w in text.split(" ")) {
+        if (w.length() > 0) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+async func countUpload(u: Upload): Task[int] {
+    var total = 0;
+    for (page in u.pages) {
+        # Capture the owned page string, not `u` (a class: E_BLOCKING_CAPTURE).
+        let text = page;
+        total = total + await spawnBlocking(func() => wordCount(text));
+    }
+    return total;
+}
+
+let doc = Upload("lease.pdf", ["This lease begins on", "the first day of March", "and runs twelve months."]);
+println(i"{$ doc.name $}: {$ await countUpload(doc) $} words");
+@@@END
+@@@ROW b70c5f40-f73b-5e0a-80d6-c4510c3dff5f
+@@@LOUP_TOPIC hiding internal parallelism and borrows behind a safe library signature
+@@@CHECK run
+@@@INSTRUCTION
+A safe image-histogram library should parallelize internally but expose a boring API: `histogram(pixels: list[int], bins: int): list[int]`. How do Loup's lifetime and capture rules let the library do this without leaking any of the complexity to callers?
+@@@EXPLANATION
+The public function takes its input with the default `reads` verb, so the caller's list is borrowed read-only for the call and returns an owned result; no lifetime appears in the signature (§3-2.4.9). Internally, the library cannot hand that borrow to threads (`E_BORROW_THREAD_CAPTURE` for labelled borrows, Sendable captures in general), so it copies each worker's slice and merges the partial histograms after `join()`. Callers see a pure function; the compiler has checked that no worker can outlive or mutate the caller's data. The program builds a 4-bin histogram of 16 pixel values with two workers.
+@@@CODE
+@mode(host.scripted)
+
+func partial(pixels: list[int], bins: int): list[int] {
+    var h: list[int] = [];
+    for (b in 0..bins) {
+        h.push(0);
+    }
+    for (p in pixels) {
+        let b = p * bins / 256;
+        h[b] = h[b] + 1;
+    }
+    return h;
+}
+
+## Public API: no lifetimes, no verbs beyond the default.
+pub func histogram(pixels: list[int], bins: int): list[int] {
+    let mid = pixels.length() / 2;
+    let left = pixels[0:mid];
+    let right = pixels[mid:];
+    let a = Thread.spawnWith(func() => partial(left, bins));
+    let b = Thread.spawnWith(func() => partial(right, bins));
+    let ha = a.join();
+    let hb = b.join();
+    var merged: list[int] = [];
+    for (i in 0..bins) {
+        merged.push(ha[i] + hb[i]);
+    }
+    return merged;
+}
+
+let image = [0, 10, 70, 80, 130, 140, 200, 255, 5, 64, 128, 192, 250, 60, 61, 62];
+println(histogram(image, 4));
+println(i"input unchanged, first pixel {$ image[0] $}");
+@@@END
+@@@ROW b824a45d-a186-592a-be04-a51b8dabcf8b
+@@@LOUP_TOPIC counting avoided copies when windows borrow instead of slice
+@@@CHECK run
+@@@INSTRUCTION
+On an ECG monitor with 32 KB of RAM, a QRS detector looks at overlapping 50-sample windows of the last 500 samples. Explain how lifetime-labelled windows serve the zero-cost goal here, and optimize the detector so it allocates no window copies; make the program report how many sample copies the slicing version would have made.
+@@@EXPLANATION
+A slice `samples[a:b]` allocates a new list each time (§1-5.3); with overlapping windows that is 50 copied samples per step. A window struct with a `borrow[~ecg]` field reads the original samples in place, and its lifetime label is erased after the compiler proves the window does not outlive the buffer, so each window costs only a reference and two integers (§1-10.11, §3-2.4.2). The program scans the buffer with views, detects peaks above a threshold, and prints the number of sample copies that the slicing version would have performed.
+@@@CODE
+@mode(host.scripted)
+
+struct EcgWindow[lifetime ~ecg] {
+    borrow[~ecg] samples: list[int];
+    start: int;
+    size: int;
+    pub func peak(): int {
+        var p = 0;
+        for (i in this.start..this.start + this.size) {
+            if (this.samples[i] > p) {
+                p = this.samples[i];
+            }
+        }
+        return p;
+    }
+}
+
+var samples: list[int] = [];
+for (i in 0..500) {
+    samples.push(if (i % 120 == 60) { 900 } else { 100 + (i % 7) * 10 });
+}
+
+let size = 50;
+let step = 25;
+var beats = 0;
+var avoidedCopies = 0;
+var start = 0;
+while (start + size <= samples.length()) {
+    let w = EcgWindow(samples = samples, start = start, size = size);
+    if (w.peak() > 600 and (start // step) % 2 == 0) {
+        beats = beats + 1;
+    }
+    avoidedCopies = avoidedCopies + size;
+    start = start + step;
+}
+println(i"windows with a QRS peak: {$ beats $}");
+println(i"sample copies avoided vs slicing: {$ avoidedCopies $}");
+@@@END
+@@@ROW c000bc2e-b81f-5852-b809-1faa6ea1ff7a
+@@@LOUP_TOPIC a request view struct wrapping the raw request line
+@@@CHECK run
+@@@INSTRUCTION
+In a reverse proxy handling tens of thousands of requests per second, I'd like a `RequestView` type that wraps the raw request line and exposes `method()`, `path()` and `version()` accessors, so routing code never copies the line. How do lifetime labels make that wrapper performant and safe?
+@@@EXPLANATION
+The wrapper holds a `borrow[~raw]` of the request line and the positions of its two spaces: `struct RequestView[lifetime ~raw]` (§1-10.11). Its accessors return owned strings only when called, so routing that checks just the method never builds the path. The label lets the compiler prove that no `RequestView` survives past the buffer the proxy reads into, and it is erased afterwards, so the wrapper costs a reference and two integers (§3-2.4.2). Constructing it goes through a labelled function so it can be returned to the router. The program routes three request lines.
+@@@CODE
+@mode(host.scripted)
+
+struct RequestView[lifetime ~raw] {
+    borrow[~raw] line: string;
+    sp1: int;
+    sp2: int;
+
+    pub func method(): string {
+        return this.line.substring(0, this.sp1);
+    }
+
+    pub func path(): string {
+        return this.line.substring(this.sp1 + 1, this.sp2);
+    }
+
+    pub func version(): string {
+        return this.line.substring(this.sp2 + 1, this.line.length());
+    }
+}
+
+func wrap[lifetime ~r](borrow[~r] line: string): RequestView[~r] {
+    let sp1 = line.indexOf(" ");
+    let rest = line.substring(sp1 + 1, line.length());
+    return RequestView(line = line, sp1 = sp1, sp2 = sp1 + 1 + rest.indexOf(" "));
+}
+
+func route[lifetime ~r](req: RequestView[~r]): string {
+    if (req.method() == "CONNECT") {
+        return "405 tunnelling disabled";
+    }
+    if (req.path().startsWith("/api/")) {
+        return i"-> api-pool ({$ req.version() $})";
+    }
+    return "-> static-pool";
+}
+
+for (line in ["GET /api/users HTTP/1.1", "CONNECT example.com:443 HTTP/1.1", "GET /logo.svg HTTP/2"]) {
+    println(i"{$ line $}  {$ route(wrap(line)) $}");
+}
+@@@END
+@@@ROW c372f5e4-2f85-51dd-ac08-25d652e80421
+@@@LOUP_TOPIC wrapping a UART receive buffer in a labelled view with a ~static command table (portable firmware code)
+@@@LIB_NAME atresp
+@@@CHECK run
+@@@INSTRUCTION
+Our cellular modem driver receives AT responses into a fixed receive buffer and must recognise `OK`, `ERROR` and `+CSQ: <n>` quickly. How do lifetime labels let me wrap the buffer in a view type and match it against a constant table without copying either?
+@@@EXPLANATION
+The response is wrapped in `struct Response[lifetime ~rx]` holding a `borrow[~rx]` of the received text; the known prefixes are module-level bindings, which live in the `~static` region, so the matcher takes them as `borrow[~static]` (§3-2.4.2). Matching compares bytes of the view against the table entries in place, so neither the buffer nor the table is copied, and the signal value is parsed from the borrowed bytes directly. The labels are checked at compile time and erased, so they cost nothing at run time. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness classifies four lines, including an unsolicited `RING`.
+@@@LIB
+@mode(portable)
+
+## The known prefixes: module-level, region ~static.
+pub let OK: string = "OK";
+pub let ERROR: string = "ERROR";
+pub let CSQ: string = "+CSQ: ";
+
+pub enum Kind {
+    Ok,
+    Error,
+    Signal(int),
+    Unsolicited
+}
+
+## A view of the received line: no copy, tied to the receive buffer's region.
+pub struct Response[lifetime ~rx] {
+    pub borrow[~rx] text: string;
+}
+
+func startsWith[lifetime ~rx](borrow[~rx] text: string, borrow[~static] prefix: string): bool {
+    if (text.byteLength() < prefix.byteLength()) {
+        return false;
+    }
+    for (i in 0..prefix.byteLength()) {
+        if (text.byteAt(i) != prefix.byteAt(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## Digits after "+CSQ: " up to the comma.
+func signal[lifetime ~rx](borrow[~rx] text: string): int {
+    var n = 0;
+    var i = CSQ.byteLength();
+    while (i < text.byteLength() and text.byteAt(i) != 44) {
+        n = n * 10 + (text.byteAt(i) - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+pub func classify[lifetime ~rx](r: Response[~rx]): Kind {
+    if (startsWith(r.text, CSQ)) {
+        return Kind.Signal(signal(r.text));
+    }
+    if (startsWith(r.text, ERROR)) {
+        return Kind.Error;
+    }
+    if (startsWith(r.text, OK)) {
+        return Kind.Ok;
+    }
+    return Kind.Unsolicited;
+}
+@@@CODE
+@mode(host.scripted)
+
+from atresp import (Kind, Response, classify);
+
+let rx = ["OK", "+CSQ: 23,99", "ERROR", "RING"];
+for (line in rx) {
+    let r = Response(text = line);
+    match classify(r) {
+        Kind.Signal(n) => println(i"{$ line $}: signal {$ n $}"),
+        Kind.Ok => println(i"{$ line $}: OK"),
+        Kind.Error => println(i"{$ line $}: ERROR"),
+        Kind.Unsolicited => println(i"{$ line $}: unsolicited"),
+    }
+}
+@@@END
+@@@ROW c4c09c60-1492-5d70-8693-c7768df3420d
+@@@LOUP_TOPIC replacing defensive copies with the right lifetime label
+@@@CHECK run
+@@@INSTRUCTION
+Code review, memory angle: in our spreadsheet engine someone "fixed" an E_INFERRED_LIFETIME_RETURN by copying the cell reference string (`ref + ""`) into an owned struct for every formula token. Memory went up 40%. Debug this with me: what was the compiler asking for, and what's the memory-efficient fix?
+@@@EXPLANATION
+`E_INFERRED_LIFETIME_RETURN` means a struct with an inferred lifetime was returned, and the caller cannot tell which argument it borrows from (§3-2.4.4). Copying makes the error go away by removing the borrow, at the cost of one string per token. The fix the compiler suggested costs nothing: give the struct a lifetime parameter, `struct CellRef[lifetime ~f]`, label the formula parameter of the function with the same region, and return `CellRef[~f]` (§1-10.11). The view now names its source, the caller can use it while the formula lives, and no string is copied. The program extracts the cell references of a formula through views.
+@@@CODE
+@mode(host.scripted)
+
+# The "fix" under review: CellRef { ref: string } built with `ref + ""` for every token.
+struct CellRef[lifetime ~f] {
+    borrow[~f] formula: string;
+    start: int;
+    end: int;
+
+    pub func text(): string {
+        return this.formula.substring(this.start, this.end);
+    }
+}
+
+func isLetter(c: string): bool {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(c);
+}
+
+func isDigit(c: string): bool {
+    return "0123456789".contains(c);
+}
+
+func refs[lifetime ~f](borrow[~f] formula: string): list[CellRef[~f]] {
+    var out: list[CellRef[~f]] = [];
+    var i = 0;
+    while (i < formula.length()) {
+        if (isLetter(formula[i]) and i + 1 < formula.length() and isDigit(formula[i + 1])) {
+            var j = i + 1;
+            while (j < formula.length() and isDigit(formula[j])) {
+                j = j + 1;
+            }
+            out.push(CellRef(formula = formula, start = i, end = j));
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+let formula = "=SUM(A1:A20)+B7*C12";
+var names: list[string] = [];
+for (r in refs(formula)) {
+    names.push(r.text());
+}
+
+println(i"references in {$ formula $}: {$ names $}");
+@@@END
+@@@ROW e2baa0ce-7714-51fe-bdb7-b7aa615c5dfd
+@@@LOUP_TOPIC keeping lifetimes out of the parallel part of a program
+@@@CHECK run
+@@@INSTRUCTION
+A weather-station archive keeps ten years of daily readings, and I want yearly statistics computed in parallel on a small server. What's the maintainable way to structure this in Loup so that lifetime annotations don't spread into the threaded code?
+@@@EXPLANATION
+Keep the parallel part entirely owned: each worker receives one year's readings as an ordinary list (a copy, which is what Sendable captures are) and returns an owned summary struct (§2-1.8.1). Lifetime labels then appear nowhere in the threaded code, because threads cannot use labelled borrows anyway (`E_BORROW_THREAD_CAPTURE`), and nothing about the summaries depends on the archive staying alive. If the sequential part wants zero-copy views, they stay local to it. For maintainers this means the concurrency code reads like plain functions over values. The program computes per-year minimum, maximum and mean for three years.
+@@@CODE
+@mode(host.scripted)
+
+struct YearStats {
+    year: int;
+    low: int;
+    high: int;
+    mean: int;
+}
+
+func stats(year: int, temps: list[int]): YearStats {
+    var low = temps[0];
+    var high = temps[0];
+    var sum = 0;
+    for (t in temps) {
+        if (t < low) {
+            low = t;
+        }
+        if (t > high) {
+            high = t;
+        }
+        sum = sum + t;
+    }
+    return YearStats(year = year, low = low, high = high, mean = sum / temps.length());
+}
+
+let archive: dict[int, list[int]] = {
+    2023: [-5, 3, 12, 21, 28, 19, 8],
+    2024: [-8, 1, 14, 24, 31, 17, 4],
+    2025: [-2, 6, 15, 22, 26, 18, 9],
+};
+
+var handles: list[ThreadHandle[YearStats]] = [];
+for (year in [2023, 2024, 2025]) {
+    let temps = archive[year];
+    handles.push(Thread.spawnWith(func() => stats(year, temps)));
+}
+for (h in handles) {
+    let s = h.join();
+    println(i"{$ s.year $}: low {$ s.low $}, high {$ s.high $}, mean {$ s.mean $}");
+}
+@@@END
+@@@ROW e3702b85-7b94-59dc-a457-3b22cb4773ba
+@@@LOUP_TOPIC sub-views returned from methods of a lifetime-parameterized string view
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a small parser-combinator library and want a `Text[~src]` wrapper whose methods (`skip(n)`, `takeWhileDigits()`) return new sub-views instead of new strings. How do lifetime parameters on the struct make that zero-cost, and what do the method signatures look like?
+@@@EXPLANATION
+Methods of a lifetime-parameterized struct can return the same type with the same region: `pub func skip(n: int): Text[~src]` builds a new view over the same borrowed source with different offsets (§1-10.11). Because every sub-view carries `~src`, the compiler knows that all of them are valid exactly as long as the original input, and the labels are erased after checking, so producing a sub-view is just building a small struct (§3-2.4.2). Strings are materialised only by `text()`. The program parses `width=1280;height=720` into two integers using only sub-views until the final conversion.
+@@@CODE
+@mode(host.scripted)
+
+struct Text[lifetime ~src] {
+    borrow[~src] src: string;
+    start: int;
+    end: int;
+
+    pub func skip(n: int): Text[~src] {
+        return Text(src = this.src, start = this.start + n, end = this.end);
+    }
+
+    pub func digits(): Text[~src] {
+        var j = this.start;
+        while (j < this.end and "0123456789".contains(this.src[j])) {
+            j = j + 1;
+        }
+        return Text(src = this.src, start = this.start, end = j);
+    }
+
+    pub func afterChar(c: string): Text[~src] {
+        var j = this.start;
+        while (j < this.end and this.src[j] != c) {
+            j = j + 1;
+        }
+        return Text(src = this.src, start = j + 1, end = this.end);
+    }
+
+    pub func text(): string {
+        return this.src.substring(this.start, this.end);
+    }
+}
+
+let input = "width=1280;height=720";
+let all = Text(src = input, start = 0, end = input.length());
+let width = all.afterChar("=").digits();
+let height = all.afterChar(";").afterChar("=").digits();
+println(i"width {$ width.text().toInt() $}, height {$ height.text().toInt() $}");
+println(i"rest after 'width=': {$ all.skip(6).text() $}");
+@@@END
+@@@ROW ee5f3592-aa87-5037-8bfc-b61e62a102dd
+@@@LOUP_TOPIC refactoring cookie parsing from split copies to lifetime views
+@@@CHECK run
+@@@INSTRUCTION
+Refactor our web framework's cookie parser, which does `header.split("; ")` and then `pair.split("=")` for every request, into a version based on lifetime-labelled views. Explain, at the level of what lives in memory, why the refactor helps and why it's still safe.
+@@@EXPLANATION
+The split version allocates a list plus one string per cookie and then another list and two strings per pair (§1-5.3). The view version keeps one reference to the `Cookie` header and, per cookie, three integers: start, `=` position and end, in a `Cookie[lifetime ~hdr]` struct (§1-10.11). Safety comes from the label: every cookie view is tied to the header string, so the compiler rejects storing one in a session cache that outlives the request (§3-2.4.2); a handler that needs to keep a value calls `value()`, which returns an owned string. The program parses a header with three cookies both ways.
+@@@CODE
+@mode(host.scripted)
+
+## Before: allocates lists and strings for every cookie.
+func cookiesBySplit(header: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    for (pair in header.split("; ")) {
+        let kv = pair.split("=");
+        out[kv[0]] = kv[1];
+    }
+    return out;
+}
+
+struct Cookie[lifetime ~hdr] {
+    borrow[~hdr] header: string;
+    start: int;
+    eq: int;
+    end: int;
+
+    pub func name(): string {
+        return this.header.substring(this.start, this.eq);
+    }
+
+    pub func value(): string {
+        return this.header.substring(this.eq + 1, this.end);
+    }
+}
+
+## After: offsets into the header.
+func cookies[lifetime ~h](borrow[~h] header: string): list[Cookie[~h]] {
+    var out: list[Cookie[~h]] = [];
+    var start = 0;
+    var eq = -1;
+    for (i in 0..header.length() + 1) {
+        if (i == header.length() or header[i] == ";") {
+            out.push(Cookie(header = header, start = start, eq = eq, end = i));
+            start = i + 2;
+        } else if (header[i] == "=") {
+            eq = i;
+        }
+    }
+    return out;
+}
+
+let header = "sid=abc123; theme=dark; lang=fr";
+for (c in cookies(header)) {
+    println(i"{$ c.name() $} = {$ c.value() $}");
+}
+
+println(i"split version agrees on theme: {$ cookiesBySplit(header)["theme"] == "dark" $}");
+@@@END
+@@@ROW f2da067e-9fb6-5f8b-a4c0-c2fc0d450497
+@@@LOUP_TOPIC idiomatic CLI argument handling without lifetime annotations
+@@@CHECK run
+@@@INSTRUCTION
+For an image-conversion CLI (`imgconv in.png --to webp --quality 80`), what is the idiomatic Loup way to manage parsed arguments? Do I need lifetime-labelled views into argv, or is there a simpler approach that still avoids pointless copying?
+@@@EXPLANATION
+Idiomatic Loup CLI code needs no labels: argument lists are small, so parsing them into an owned `Options` struct is cheap and lets the options live for the whole run without any region reasoning. Passing `args` to the parser with the default `reads` verb already borrows the list without copying it (§3-2.4.9), and the parser fills an `edits` options struct in place. Lifetime labels earn their keep in hot paths over large inputs, not in one-time argument parsing. The program parses two command lines, including one with an invalid quality.
+@@@CODE
+@mode(host.scripted)
+
+struct Options {
+    var input: string;
+    var format: string;
+    var quality: int;
+    var errors: list[string];
+}
+
+func parse(args: list[string], edits opts: Options): void {
+    var i = 0;
+    while (i < args.length()) {
+        let a = args[i];
+        if (a == "--to" and i + 1 < args.length()) {
+            opts.format = args[i + 1];
+            i = i + 2;
+        } else if (a == "--quality" and i + 1 < args.length()) {
+            let q = args[i + 1].toInt();
+            if (q < 1 or q > 100) {
+                opts.errors.push(i"quality must be 1..100, got {$ args[i + 1] $}");
+            } else {
+                opts.quality = q;
+            }
+            i = i + 2;
+        } else {
+            opts.input = a;
+            i = i + 1;
+        }
+    }
+}
+
+for (argv in [["in.png", "--to", "webp", "--quality", "80"], ["photo.jpg", "--quality", "300"]]) {
+    var opts = Options(input = "", format = "png", quality = 90, errors = []);
+    parse(argv, edits: opts);
+    if (opts.errors.length() > 0) {
+        println(i"error: {$ opts.errors[0] $}");
+    } else {
+        println(i"convert {$ opts.input $} to {$ opts.format $} at quality {$ opts.quality $}");
+    }
+}
+@@@END
+@@@ROW f54f2a35-03fe-514e-bfa3-efe5c0f5b0d4
+@@@LOUP_TOPIC a ~static route table with borrowed path matching
+@@@CHECK run
+@@@INSTRUCTION
+How can a REST router in Loup be both extensible (new routes are just new table rows) and fast (no allocations while matching)? I'm thinking of a module-level route table and borrowed request paths. Explain the role of `~static` and lifetimes in that optimization.
+@@@EXPLANATION
+A module-level table lives in `~static`, so a matcher can return the winning route entry as `borrow[~static] string` without copying it and without constraining how long the caller keeps it (§3-2.4.2). The request path is borrowed only for the call (default `reads`), and matching walks the pattern and the path byte by byte with `byteAt`, so it builds no segment lists. Extending the router is adding a row to the table, with no code change. Labels are erased after checking, so the hot path is a loop of comparisons. The program matches four requests against a pattern table that supports a `:id` placeholder.
+@@@CODE
+@mode(host.scripted)
+
+let ROUTES: list[string] = ["/users", "/users/:id", "/orders/:id/items", "/health"];
+
+## Byte-by-byte match; a `:name` segment in the pattern matches any path segment.
+func matches(pattern: string, path: string): bool {
+    let colon = 58;
+    let slash = 47;
+    var i = 0;
+    var j = 0;
+    while (i < pattern.byteLength() and j < path.byteLength()) {
+        if (pattern.byteAt(i) == colon) {
+            while (i < pattern.byteLength() and pattern.byteAt(i) != slash) {
+                i = i + 1;
+            }
+            while (j < path.byteLength() and path.byteAt(j) != slash) {
+                j = j + 1;
+            }
+        } else if (pattern.byteAt(i) == path.byteAt(j)) {
+            i = i + 1;
+            j = j + 1;
+        } else {
+            return false;
+        }
+    }
+    return i == pattern.byteLength() and j == path.byteLength();
+}
+
+func resolve(borrow[~static] table: list[string], path: string): Option[borrow[~static] string] {
+    for (r in table) {
+        if (matches(r, path)) {
+            return Some(r);
+        }
+    }
+    return None;
+}
+
+for (p in ["/users/42", "/orders/7/items", "/health", "/admin"]) {
+    println(i"{$ p $} -> {$ resolve(ROUTES, p) ?? "404" $}");
+}
+@@@END
+@@@ROW f8fb1291-5fd9-577c-a6b5-203490783d9e
+@@@LOUP_TOPIC one lifetime-labelled back reference from sensors to their controller (portable firmware code)
+@@@LIB_NAME greenalarm
+@@@CHECK run
+@@@INSTRUCTION
+Greenhouse controller firmware: a `Controller` owns its `Sensor` records, and each sensor reports alarms back to the controller. At a high level, how much lifetime management does this need in Loup? Show the design.
+@@@EXPLANATION
+Very little. The controller and its sensors are plain values here, and the only delicate link is the sensor's reference back to the controller: if it owned the controller, ownership would run in a circle. Declaring it `borrow[~owner] owner: Controller` makes it a non-owning reference with a lifetime label, so it adds no reference count and the compiler proves the controller outlives every sensor that refers to it (§1-10.11, §3-2.4.2). That one label is the whole of the lifetime management; everything else is ordinary values. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness checks three sensors against one controller's limit.
+@@@LIB
+@mode(portable)
+
+pub struct Controller {
+    pub site: int;
+    pub limitC: int;
+}
+
+## Each sensor refers back to its controller without owning it.
+pub struct Sensor[lifetime ~owner] {
+    pub id: int;
+    pub readingC: int;
+    pub borrow[~owner] owner: Controller;
+}
+
+pub enum Status { Ok, Alarm(int, int) }
+
+pub func check[lifetime ~o](s: Sensor[~o]): Status {
+    if (s.readingC > s.owner.limitC) {
+        return Status.Alarm(s.owner.site, s.readingC);
+    }
+    return Status.Ok;
+}
+@@@CODE
+@mode(host.scripted)
+
+from greenalarm import (Controller, Sensor, Status, check);
+
+let names = ["north", "south", "roof"];
+let ctl = Controller(site = 2, limitC = 32);
+let readings = [29, 35, 41];
+for (i in 0..3) {
+    let s = Sensor(id = i, readingC = readings[i], owner = ctl);
+    match check(s) {
+        Status.Alarm(site, c) => println(i"ALARM greenhouse-{$ site $}/{$ names[s.id] $}: {$ c $}C"),
+        Status.Ok => println(i"ok {$ names[s.id] $}"),
+    }
+}
+@@@END
+@@@ROW f901797b-7bf4-5e16-b9f0-182677bd3379
+@@@LOUP_TOPIC structs with two lifetime parameters for independent sources (portable firmware code)
+@@@LIB_NAME thermo
+@@@CHECK run
+@@@INSTRUCTION
+In thermocouple firmware, a `Reading` combines a raw ADC frame received each cycle with a calibration loaded once at boot. How should I wrap both borrows in one struct so the code stays maintainable, and what do two lifetime parameters buy over one?
+@@@EXPLANATION
+Declare one region per independent source: `struct Reading[lifetime ~frame, lifetime ~cal] { borrow[~frame] adc: AdcFrame; borrow[~cal] table: Calibration; }` (§1-10.11). With a single shared label the compiler would have to treat both borrows as living only as long as the shorter-lived frame, which would stop code from keeping a calibration-only view across cycles; two labels let each borrow keep its own, longer or shorter, region. That is also the maintainable choice: the signature says where each piece comes from. Neither borrow copies anything. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness builds a reading per frame against the one boot-time calibration.
+@@@LIB
+@mode(portable)
+
+pub struct AdcFrame {
+    pub ch0: int;
+    pub ch1: int;
+    pub ch2: int;
+}
+
+## Loaded once at boot: tenths of a degree per ADC step and an offset.
+pub struct Calibration {
+    pub tenthsPerStep: int;
+    pub offsetTenths: int;
+}
+
+## One region per independent source.
+pub struct Reading[lifetime ~frame, lifetime ~cal] {
+    pub borrow[~frame] adc: AdcFrame;
+    pub borrow[~cal] table: Calibration;
+}
+
+pub func celsiusTenths[lifetime ~f, lifetime ~c](r: Reading[~f, ~c], channel: int): int {
+    let raw = if (channel == 0) { r.adc.ch0 } else if (channel == 1) { r.adc.ch1 } else { r.adc.ch2 };
+    return raw * r.table.tenthsPerStep / 100 + r.table.offsetTenths;
+}
+@@@CODE
+@mode(host.scripted)
+
+from thermo import (AdcFrame, Calibration, Reading, celsiusTenths);
+
+let calibration = Calibration(tenthsPerStep = 25, offsetTenths = -40);
+let frames = [AdcFrame(ch0 = 300, ch1 = 1024, ch2 = 4000), AdcFrame(ch0 = 512, ch1 = 2048, ch2 = 3500)];
+for (f in frames) {
+    let r = Reading(adc = f, table = calibration);
+    println(i"ch0 {$ celsiusTenths(r, 0) $}, ch1 {$ celsiusTenths(r, 1) $}, " +
+        i"ch2 {$ celsiusTenths(r, 2) $} (tenths of a degree)");
+}
+@@@END
+@@@ROW f955d1c7-dc96-51da-a835-03dec0ba590b
+@@@LOUP_TOPIC compact owned records at the async boundary
+@@@CHECK run
+@@@INSTRUCTION
+A podcast-feed indexer parses large RSS XML strings and then awaits a database insert per episode. How do Loup's lifetime rules shape a maintainable and memory-optimized design, given that the parsed episode views can't be passed to the async insert?
+@@@EXPLANATION
+Because async functions may not take lifetime-labelled borrows (`E_BORROW_ASYNC`, §3-2.4.2 rule 5), the design has one explicit conversion point: views into the feed text are used while parsing, and each episode is converted into a compact owned record holding only the fields the database needs. That keeps memory optimized, since the large feed text is not retained per episode, and maintainable, since the async code works with plain values and never mentions a lifetime. The program extracts titles and durations from a small feed through views and inserts compact records asynchronously.
+@@@CODE
+@mode(host.scripted)
+
+struct Tag[lifetime ~xml] {
+    borrow[~xml] xml: string;
+    start: int;
+    end: int;
+    pub func text(): string {
+        return this.xml.substring(this.start, this.end);
+    }
+}
+
+func tag[lifetime ~x](borrow[~x] xml: string, name: string): Tag[~x] {
+    let open = i"<{$ name $}>";
+    let s = xml.indexOf(open) + open.length();
+    let e = xml.indexOf(i"</{$ name $}>");
+    return Tag(xml = xml, start = s, end = e);
+}
+
+struct Episode {
+    title: string;
+    minutes: int;
+}
+
+async func insert(e: Episode): Task[bool] {
+    println(i"INSERT episode('{$ e.title $}', {$ e.minutes $})");
+    return true;
+}
+
+let items = [
+    "<item><title>Borrowing 101</title><duration>42</duration><description>long text ...</description></item>",
+    "<item><title>Moves and Takes</title><duration>37</duration><description>more long text ...</description></item>",
+];
+var inserted = 0;
+for (item in items) {
+    let compact = Episode(title = tag(item, "title").text(), minutes = tag(item, "duration").text().toInt());
+    if (await insert(compact)) {
+        inserted = inserted + 1;
+    }
+}
+println(i"{$ inserted $} episodes indexed");
+@@@END
+@@@ROW f9cac394-b954-5423-9cb0-05d82be4bf6b
+@@@LOUP_TOPIC generic map/filter stages with lifetime labels and noescape functions
+@@@CHECK run
+@@@INSTRUCTION
+I'm orchestrating column transformations in a small dataframe library: `filterRows`, then `mapColumn`, then `sumColumn`. How do lifetime parameters, generics and `noescape` callbacks together keep this scalable as columns grow, and what should the stage signatures be?
+@@@EXPLANATION
+Each stage borrows its input column instead of copying it (`borrow[~a] col: list[T]`) and takes its per-row logic as a `noescape fn`, so the compiler does not allocate or retain the closure and callers can capture local thresholds freely (§3-2.4.1). The type parameter makes one stage implementation serve every column type. Stages that produce new data return owned lists, so they need no result label; the label documents the borrow and costs nothing after checking (§3-2.4.2). The program filters a revenue column by region, converts cents to dollars, and sums.
+@@@CODE
+@mode(host.scripted)
+
+func filterRows[lifetime ~a, T](borrow[~a] col: list[T], keep: noescape fn(int): bool): list[T] {
+    var out: list[T] = [];
+    for (i in 0..col.length()) {
+        if (keep(i)) {
+            out.push(col[i]);
+        }
+    }
+    return out;
+}
+
+func mapColumn[lifetime ~a](borrow[~a] col: list[int], f: noescape fn(int): int): list[int] {
+    var out: list[int] = [];
+    for (x in col) {
+        out.push(f(x));
+    }
+    return out;
+}
+
+func sumColumn[lifetime ~a](borrow[~a] col: list[int]): int {
+    var s = 0;
+    for (x in col) {
+        s = s + x;
+    }
+    return s;
+}
+
+let region = ["eu", "us", "eu", "apac", "eu"];
+let revenueCents = [120000, 98000, 45050, 77000, 30000];
+let wanted = "eu";
+
+let euRevenue = filterRows(revenueCents, func(i: int): bool { return region[i] == wanted; });
+let dollars = mapColumn(euRevenue, func(c: int): int { return c / 100; });
+println(i"{$ wanted $} rows: {$ euRevenue.length() $}, revenue {$ sumColumn(dollars) $} USD");
+@@@END
+@@@ROW fc03ff2a-fdff-5de8-ae1a-25e3b657b937
+@@@LOUP_TOPIC an edits cursor over a lifetime-labelled request body
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing the multipart/form-data scanner of our web server in imperative style: a cursor walks the request body and yields part boundaries. How do lifetime labels support a design where the cursor struct borrows the body and helper functions advance it in place?
+@@@EXPLANATION
+The cursor is `struct Cursor[lifetime ~body] { borrow[~body] body: string; var pos: int; }`: it views the body and owns only its position (§1-10.11). Helpers take it as `edits` and move `pos` forward, which changes the caller's cursor in place while the borrowed body stays read-only (§3-2.4.9). The label guarantees the cursor cannot be stored past the request, and it costs nothing after checking. This keeps the imperative loop allocation-free until a part's content is actually needed. The program scans a body with three parts and prints each part's field name.
+@@@CODE
+@mode(host.scripted)
+
+struct Cursor[lifetime ~body] {
+    borrow[~body] body: string;
+    var pos: int;
+}
+
+## Moves the cursor past the next boundary; returns false when there is none.
+func nextPart[lifetime ~b](edits c: Cursor[~b], boundary: string): bool {
+    let rest = c.body.substring(c.pos, c.body.length());
+    let at = rest.indexOf(boundary);
+    if (at < 0) {
+        return false;
+    }
+    c.pos = c.pos + at + boundary.length();
+    return true;
+}
+
+func fieldName[lifetime ~b](c: Cursor[~b]): string {
+    let rest = c.body.substring(c.pos, c.body.length());
+    let key = "name=";
+    let s = rest.indexOf(key);
+    if (s < 0) {
+        return "";
+    }
+    let after = rest.substring(s + key.length(), rest.length());
+    return after.substring(0, after.indexOf(";"));
+}
+
+let body = "--XYZ name=avatar;png...--XYZ name=bio;Hello--XYZ name=age;42--XYZ--";
+var cur = Cursor(body = body, pos = 0);
+while (nextPart(edits: cur, "--XYZ")) {
+    let name = fieldName(cur);
+    if (name.length() > 0) {
+        println(i"part at {$ cur.pos $}: field '{$ name $}'");
+    }
+}
+@@@END
+@@@ROW fdd65c8a-6dd9-5882-b0b3-b286eedaf278
+@@@LOUP_TOPIC owned by default, labels at hot boundaries
+@@@CHECK run
+@@@INSTRUCTION
+In one short paragraph and a small program: what's the design rule of thumb for lifetimes in production Loup services? Use a payment gateway formatting receipt lines as the example.
+@@@EXPLANATION
+Return owned values by default; ARC and value semantics keep them safe without any annotations (§1-8.1.1). Reach for `borrow[~a]` results only where a hot path would otherwise copy large data that is part of an argument, and keep those labels at the boundary of that hot path (§3-2.4.2). In the example, receipt lines are short and leave the function, so they are owned; the merchant name is chosen from two inputs without copying through a labelled helper.
+@@@CODE
+@mode(host.scripted)
+
+func merchantLabel[lifetime ~m](borrow[~m] displayName: string, borrow[~m] legalName: string): borrow[~m] string {
+    if (displayName.length() > 0) {
+        return displayName;
+    }
+    return legalName;
+}
+
+func receiptLine(merchant: string, cents: int, card: string): string {
+    let last4 = card.substring(card.length() - 4, card.length());
+    return i"{$ merchant $}  {$ cents / 100 $}.{$ cents % 100 $}  ****{$ last4 $}";
+}
+
+println(receiptLine(merchantLabel("Bean & Leaf", "B&L Coffee GmbH"), 1250, "4111111111111111"));
+println(receiptLine(merchantLabel("", "Northwind Books Ltd"), 3999, "5500000000000004"));
+@@@END
+@@@ROW 0d019055-1b54-5dfe-91c2-550a6a029e7b
+@@@LOUP_TOPIC validating that views cannot outlive their buffer
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate, in systems code, that a record view into a buffer never outlives the buffer? Our index reader for a memory-mapped-style file (simulated with a list) keeps "the latest record view" in a variable across reloads, and I want the compiler to tell me if that's unsound.
+@@@EXPLANATION
+You let the region system do it: give the view type a lifetime (`Rec[lifetime ~map]`, or a plain `borrow` field for an inferred one) and the compiler rejects any store that would outlive the source. Assigning a view created inside a reload block to a variable declared outside it is `E_INFERRED_LIFETIME_ESCAPE` (§3-2.4.4), and returning one without a label is `E_INFERRED_LIFETIME_RETURN`. The maintainable fix is to keep owned data across reloads (the record's key and offset) and rebuild the view from the current buffer when you need it. The program performs two reloads and keeps only the owned position of the latest record.
+@@@CODE
+@mode(host.scripted)
+
+struct Rec {
+    borrow buf: list[string];
+    index: int;
+}
+
+func key(r: Rec): string {
+    return r.buf[r.index];
+}
+
+func latestIndex(buf: list[string]): int {
+    return buf.length() - 1;
+}
+
+# Keeping `var latest: Rec` outside the reload loop and assigning a Rec made inside it
+# is rejected (E_INFERRED_LIFETIME_ESCAPE): the view would outlive `mapped`.
+var latestKey = "";
+var latestPos = -1;
+for (reload in 1..3) {
+    let mapped = [i"rec-a@{$ reload $}", i"rec-b@{$ reload $}", i"rec-c@{$ reload $}"];
+    let view = Rec(buf = mapped, index = latestIndex(mapped));
+    latestKey = key(view);
+    latestPos = view.index;
+    println(i"reload {$ reload $}: latest {$ latestKey $} at {$ latestPos $}");
+}
+println(i"kept owned values: {$ latestKey $} / {$ latestPos $}");
+@@@END
+@@@ROW 2229294a-7342-51f2-b23b-7426102b5fc7
+@@@LOUP_TOPIC refactoring a borrowed config captured by threads into an owned struct
+@@@CHECK run
+@@@INSTRUCTION
+How do I refactor a web crawler whose `crawlAll[lifetime ~c](borrow[~c] userAgent: string, urls: list[string])` spawns one thread per URL capturing `userAgent`? It fails with E_BORROW_THREAD_CAPTURE and I need it thread-safe.
+@@@EXPLANATION
+A thread may run after `crawlAll`'s frame is gone, so it cannot capture the labelled borrow (`E_BORROW_THREAD_CAPTURE`, §3-2.4.2 rule 6). The thread-safe refactor bundles everything a worker needs into an owned value struct, here `CrawlConfig`, built once before spawning; structs of strings and numbers are copied into each closure and are Sendable (§2-1.8.1). The function signature can then drop the label entirely and take the user agent as a plain parameter. The program crawls three simulated URLs with the refactored code.
+@@@CODE
+@mode(host.scripted)
+
+struct CrawlConfig {
+    userAgent: string;
+    timeoutMs: int;
+}
+
+func fetchTitle(cfg: CrawlConfig, url: string): string {
+    let host = url.substring(url.indexOf("//") + 2, url.length());
+    return i"GET {$ url $} as '{$ cfg.userAgent $}' ({$ cfg.timeoutMs $} ms) -> title of {$ host $}";
+}
+
+## Was: crawlAll[lifetime ~c](borrow[~c] userAgent: string, ...) capturing the borrow in each thread.
+func crawlAll(userAgent: string, urls: list[string]): list[string] {
+    let cfg = CrawlConfig(userAgent = userAgent, timeoutMs = 5000);
+    var handles: list[ThreadHandle[string]] = [];
+    for (u in urls) {
+        handles.push(Thread.spawnWith(func() => fetchTitle(cfg, u)));
+    }
+    var out: list[string] = [];
+    for (h in handles) {
+        out.push(h.join());
+    }
+    return out;
+}
+
+for (line in crawlAll("loupbot/0.3", ["https://a.example", "https://b.example", "https://c.example"])) {
+    println(line);
+}
+@@@END
+@@@ROW 378c296c-d6ae-5e7a-abc1-a528b8c28afc
+@@@LOUP_TOPIC mapping borrowed views to owned DTOs before an async API
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap lifetime-labelled records for an async API in a declarative way? Our GraphQL-style resolver parses `id|name|email` rows into views and must return them from an `async func` to the transport layer.
+@@@EXPLANATION
+An async function cannot return or accept data tied to a caller's region (`E_BORROW_ASYNC` for parameters, §3-2.4.2 rule 5), so the wrapping step is a pure mapping from views to owned data-transfer structs, written once as a function and applied with a loop. Views keep parsing zero-copy; DTOs are plain value structs the async layer can hold across suspensions. The mapping function is the single place where copying happens, which keeps the design declarative and easy to audit. The program resolves two users asynchronously.
+@@@CODE
+@mode(host.scripted)
+
+struct UserView[lifetime ~row] {
+    borrow[~row] row: string;
+    a: int;
+    b: int;
+}
+
+struct UserDto {
+    id: int;
+    name: string;
+    email: string;
+}
+
+func view[lifetime ~r](borrow[~r] row: string): UserView[~r] {
+    let a = row.indexOf("|");
+    let rest = row.substring(a + 1, row.length());
+    return UserView(row = row, a = a, b = a + 1 + rest.indexOf("|"));
+}
+
+## The single, declarative wrapping step.
+func toDto[lifetime ~r](v: UserView[~r]): UserDto {
+    return UserDto(
+        id = v.row.substring(0, v.a).toInt(),
+        name = v.row.substring(v.a + 1, v.b),
+        email = v.row.substring(v.b + 1, v.row.length()),
+    );
+}
+
+async func resolveUsers(rows: list[string]): Task[list[UserDto]] {
+    var out: list[UserDto] = [];
+    for (r in rows) {
+        out.push(toDto(view(r)));
+    }
+    return out;
+}
+
+let users = await resolveUsers(["7|Ines|ines@example.org", "9|Tomas|tomas@example.org"]);
+for (u in users) {
+    println(i"{ id: {$ u.id $}, name: {$ u.name $}, email: {$ u.email $} }");
+}
+@@@END
+@@@ROW 3987e580-2fd0-56ae-b53a-f4d50f1033fb
+@@@LOUP_TOPIC lifetime-parameterized rule interfaces run inside worker threads
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage an extensible set of lint rules that run on source files across worker threads, where each rule inspects borrowed line views? I'd like new rules to be addable without touching the threading code.
+@@@EXPLANATION
+Give each worker an owned file (a list of lines), and inside the worker create views and run the rules; borrows are fine within a thread because the region is the worker's own (§3-2.4.2). The simplest extensible form is a table of rule names dispatched by a pure function that receives a borrowed (`reads`) line, so adding a rule means adding a table row and a `match` arm. The threading code only ever sees `list[string]` in and `list[string]` out, so new rules never touch it. The program lints two files on two threads.
+@@@CODE
+@mode(host.scripted)
+
+let RULES: list[string] = ["no-tabs", "max-len-40", "no-todo"];
+
+func violates(rule: string, line: string): bool {
+    return match rule {
+        "no-tabs" => line.contains("\t"),
+        "max-len-40" => line.length() > 40,
+        "no-todo" => line.contains("TODO"),
+        _ => false,
+    };
+}
+
+## Runs inside a worker: the file is owned here, rules read borrowed lines.
+func lintFile(name: string, lines: list[string]): list[string] {
+    var findings: list[string] = [];
+    for (n in 0..lines.length()) {
+        for (r in RULES) {
+            if (violates(r, lines[n])) {
+                findings.push(i"{$ name $}:{$ n + 1 $} {$ r $}");
+            }
+        }
+    }
+    return findings;
+}
+
+let files: dict[string, list[string]] = {
+    "main.loup": ["func main(): void {", "    # TODO: handle errors", "}"],
+    "util.loup": ["let veryLongVariableNameForNoGoodReason = 1234567;"],
+};
+var handles: list[ThreadHandle[list[string]]] = [];
+for (name in ["main.loup", "util.loup"]) {
+    let lines = files[name];
+    handles.push(Thread.spawnWith(func() => lintFile(name, lines)));
+}
+for (h in handles) {
+    for (f in h.join()) {
+        println(f);
+    }
+}
+@@@END
+@@@ROW 3f4a011c-89f4-5125-8770-794b7f66e511
+@@@LOUP_TOPIC a reader struct borrowing a byte buffer, advanced through edits
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap a byte buffer and a read position for a PNG chunk walker in systems-style Loup code, so the reader never copies chunk data and the position is updated imperatively?
+@@@EXPLANATION
+Wrap them in one struct with a lifetime parameter: `struct Reader[lifetime ~buf] { borrow[~buf] bytes: list[int]; var pos: int; }` (§1-10.11). Free functions that consume input take the reader as `edits`, so `pos` advances in the caller's reader, while the bytes stay borrowed and read-only (§3-2.4.9). Reading a 32-bit length is a few indexed reads, each bounds-checked, so a truncated file raises `IndexError` instead of reading garbage. The program walks three chunks of a simulated PNG.
+@@@CODE
+@mode(host.scripted)
+
+struct Reader[lifetime ~buf] {
+    borrow[~buf] bytes: list[int];
+    var pos: int;
+}
+
+func u32[lifetime ~b](edits r: Reader[~b]): int {
+    var v = 0;
+    for (i in 0..4) {
+        v = v * 256 + r.bytes[r.pos + i];
+    }
+    r.pos = r.pos + 4;
+    return v;
+}
+
+func chunkType[lifetime ~b](edits r: Reader[~b]): string {
+    var s = "";
+    for (i in 0..4) {
+        s = s + char.of(r.bytes[r.pos + i]).toString();
+    }
+    r.pos = r.pos + 4;
+    return s;
+}
+
+let png = [0, 0, 0, 2, 73, 72, 68, 82, 1, 2, 0, 0, 0, 0,
+           0, 0, 0, 1, 73, 68, 65, 84, 9, 0, 0, 0, 0,
+           0, 0, 0, 0, 73, 69, 78, 68, 0, 0, 0, 0];
+var r = Reader(bytes = png, pos = 0);
+while (r.pos < png.length()) {
+    let len = u32(edits: r);
+    let kind = chunkType(edits: r);
+    println(i"chunk {$ kind $}: {$ len $} data bytes");
+    r.pos = r.pos + len + 4;
+}
+@@@END
+@@@ROW 5154e303-6d11-5aa3-813e-47e2307afa7e
+@@@LOUP_TOPIC returning one of several inputs as a borrow in a library helper
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a library helper `pickLocale(requested, supported)` so it returns the supported locale string it matched, instead of building a new string, and what does the caller have to do differently?
+@@@EXPLANATION
+Label the list parameter and the result with the same region: `func pickLocale[lifetime ~s](requested: string, borrow[~s] supported: list[string]): borrow[~s] string`. The function can then return an element of `supported` itself, and the compiler checks the result is not kept past the list (§3-2.4.2). The caller does nothing differently: it passes ordinary values and uses the result normally; only storing it somewhere that outlives the supported list would be rejected. The label is erased after checking, so the optimization is free. The program negotiates three Accept-Language values.
+@@@CODE
+@mode(host.scripted)
+
+func pickLocale[lifetime ~s](requested: string, borrow[~s] supported: list[string]): borrow[~s] string {
+    for (want in requested.split(",")) {
+        let tag = want.trim().toLowerCase();
+        for (s in supported) {
+            if (s == tag or s.startsWith(tag + "-")) {
+                return s;
+            }
+        }
+    }
+    return supported[0];
+}
+
+let supported = ["en-gb", "fr-fr", "de-de"];
+for (header in ["fr, en;q=0.8", "pt-BR, de", "ja"]) {
+    println(i"{$ header $} -> {$ pickLocale(header, supported) $}");
+}
+@@@END
+@@@ROW 896eb317-300a-5983-a1a5-220c2dd36edd
+@@@LOUP_TOPIC turning borrowed results into indices before parallelizing
+@@@CHECK run
+@@@INSTRUCTION
+How do you parallelize a duplicate-file finder whose sequential version returns borrowed views of file names? Keep it concise.
+@@@EXPLANATION
+Borrowed results cannot travel to threads (`E_BORROW_THREAD_CAPTURE`), so convert them to indices or owned data first: the threads hash owned file contents and return integers, and the main thread pairs hashes with indices into its own name list. Indices are plain values, so no lifetime is involved anywhere in the parallel part (§3-2.4.2). The program hashes four files on four threads and reports the duplicates.
+@@@CODE
+@mode(host.scripted)
+
+func hash(content: string): int {
+    var h = 7;
+    for (k in 0..content.length()) {
+        h = (h * 31 + content.byteAt(k)) % 1000003;
+    }
+    return h;
+}
+
+let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+let contents = ["hello", "world", "hello", "world!"];
+var handles: list[ThreadHandle[int]] = [];
+for (c in contents) {
+    handles.push(Thread.spawnWith(func() => hash(c)));
+}
+var seen: dict[int, int] = {};
+for (i in 0..handles.length()) {
+    let h = handles[i].join();
+    match seen.get(h) {
+        Some(first) => println(i"{$ names[i] $} duplicates {$ names[first] $}"),
+        None => { seen[h] = i; },
+    }
+}
+@@@END
+@@@ROW 8df224f7-68e7-50d6-9d69-872762dbe6a2
+@@@LOUP_TOPIC serializing views into a reused edits buffer
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize a batch of SMS messages into a preallocated outbound buffer without intermediate copies? Each message is a view into the inbound `to|text` line, and the gateway reuses one output list per send cycle because RAM is limited.
+@@@EXPLANATION
+The messages stay views: `Sms[lifetime ~inbox]` records where the number and text sit in the inbound line (§1-10.11). The serializer takes the views and an `edits` output list, so it appends to the caller's reused buffer instead of returning a new one (§3-2.4.9); between cycles the gateway clears the list rather than reallocating it. Strings are produced once, when written into the buffer. The program serializes two cycles of messages into one reused buffer.
+@@@CODE
+@mode(host.scripted)
+
+struct Sms[lifetime ~inbox] {
+    borrow[~inbox] line: string;
+    bar: int;
+}
+
+let Q = "\"";
+
+func serialize[lifetime ~i](msgs: list[Sms[~i]], edits out: list[string]): int {
+    for (m in msgs) {
+        let to = m.line.substring(0, m.bar);
+        let text = m.line.substring(m.bar + 1, m.line.length());
+        out.push(i"AT+CMGS={$ Q $}{$ to $}{$ Q $}|{$ text.length() $}|{$ text $}");
+    }
+    return msgs.length();
+}
+
+var outbound: list[string] = [];
+for (cycle in [
+    ["+4915112345|Your code is 4471", "+4915198765|Parcel delivered"],
+    ["+3361234567|Meeting moved to 3pm"],
+]) {
+    outbound.clear();
+    var msgs: list[Sms] = [];
+    for (line in cycle) {
+        msgs.push(Sms(line = line, bar = line.indexOf("|")));
+    }
+    let n = serialize(msgs, edits: outbound);
+    println(i"cycle: {$ n $} message(s)");
+    for (o in outbound) {
+        println(i"  {$ o $}");
+    }
+}
+@@@END
+@@@ROW b0826828-9c90-5d7f-b2f5-db83a4f184dd
+@@@LOUP_TOPIC module-level templates referenced by workers instead of captured borrows
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize notification emails on worker threads in a web backend when the templates are shared? I tried passing a borrowed template into each thread and got a capture error; what's the thread-safe arrangement?
+@@@EXPLANATION
+Labelled borrows cannot be captured by thread closures (`E_BORROW_THREAD_CAPTURE`, §3-2.4.2 rule 6). Shared, immutable templates belong at module level, where they live for the whole program; worker functions refer to them by name rather than receiving a borrow, so nothing region-tied crosses the thread boundary. The per-email data (recipient, order number) is an owned struct captured by each closure, and each worker returns its serialized email. The program renders three emails on three threads.
+@@@CODE
+@mode(host.scripted)
+
+let SUBJECT_TEMPLATE: string = "Order {order} shipped";
+let BODY_TEMPLATE: string = "Hi {name}, your order {order} is on its way.";
+
+struct Notice {
+    name: string;
+    email: string;
+    order: string;
+}
+
+func render(n: Notice): string {
+    let subject = SUBJECT_TEMPLATE.replace("{order}", n.order);
+    let body = BODY_TEMPLATE.replace("{name}", n.name).replace("{order}", n.order);
+    return i"To: {$ n.email $} | {$ subject $} | {$ body $}";
+}
+
+let notices = [
+    Notice(name = "Ama", email = "ama@example.com", order = "A-17"),
+    Notice(name = "Ben", email = "ben@example.com", order = "A-18"),
+    Notice(name = "Cleo", email = "cleo@example.com", order = "A-19"),
+];
+var handles: list[ThreadHandle[string]] = [];
+for (n in notices) {
+    handles.push(Thread.spawnWith(func() => render(n)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END

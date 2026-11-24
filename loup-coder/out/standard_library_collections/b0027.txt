@@ -1,0 +1,1741 @@
+@@@ROW fca5b008-ce45-5ba7-92d4-fa047c14a1f0
+@@@LOUP_TOPIC preallocated ring buffer replacing push/remove(0) under memory limits
+@@@CHECK run
+@@@INSTRUCTION
+Explain how replacing a grow-and-shift queue (`push` plus `remove(0)`) with a preallocated ring buffer serves performance on a device with a hard memory cap, and refactor an audio-sample queue accordingly, counting element moves for both.
+@@@EXPLANATION
+The grow-and-shift queue pays twice: `remove(0)` moves every remaining sample one slot on each dequeue, and the backing list grows and shrinks with the burst size, so peak memory depends on input timing. A ring buffer allocates its slots once, enqueues and dequeues by moving two indices, and never shifts data; its memory is fixed at construction, which is what a hard cap requires. The program streams 2,000 samples through both with the same producer/consumer rhythm and reports element moves and peak slots used.
+@@@CODE
+@mode(host.scripted)
+
+# Before: grow and shift.
+var q: list[int] = [];
+var shiftMoves = 0;
+var peakBefore = 0;
+var outBefore = 0;
+for (t in 0..2000) {
+    q.push(t);
+    if (q.length() > peakBefore) {
+        peakBefore = q.length();
+    }
+    if (t % 2 == 1 or q.length() > 48) {
+        shiftMoves = shiftMoves + q.length() - 1;
+        q.remove(0);
+        outBefore = outBefore + 1;
+    }
+}
+
+# After: fixed ring of 64 slots.
+let CAP = 64;
+var ring: list[int] = [];
+for (i in 0..CAP) {
+    ring.push(0);
+}
+
+var head = 0;
+var count = 0;
+var outAfter = 0;
+for (t in 0..2000) {
+    ring[(head + count) % CAP] = t;
+    count = count + 1;
+    if (t % 2 == 1 or count > 48) {
+        head = (head + 1) % CAP;
+        count = count - 1;
+        outAfter = outAfter + 1;
+    }
+}
+
+println(i"shift queue: {$ outBefore $} samples out, {$ shiftMoves $} element moves, peak {$ peakBefore $} slots");
+println(i"ring buffer: {$ outAfter $} samples out, 0 element moves, fixed {$ CAP $} slots");
+@@@END
+
+@@@ROW fe03bd0d-50d7-5369-9de0-1f35a8ac9f3d
+@@@LOUP_TOPIC persistent (immutable) queue values for concurrent producers in a library
+@@@CHECK run
+@@@INSTRUCTION
+How can a Loup library offer a queue that several threads may extend concurrently without locks? Explain how an immutable queue value, where every enqueue returns a new queue, serves thread safety, and how the library should handle merging the threads' versions.
+@@@EXPLANATION
+If `enqueue` returns a new queue value instead of changing the receiver, there is nothing for two threads to fight over: each thread extends its own version starting from the same base, and no thread can observe another's half-finished change. The library's `ImmutableQueue` is a struct over a `list[string]`, so `enqueue` returns `this with (items = this.items + [x])` and the base stays valid for every thread. Merging is an explicit, deterministic step the library provides (here: base items once, then each thread's additions in thread order), so concurrent producers never need a lock.
+@@@CODE
+@mode(host.scripted)
+
+struct ImmutableQueue {
+    items: list[string];
+
+    pub func enqueue(x: string): ImmutableQueue {
+        return this with (items = this.items + [x]);
+    }
+
+    pub func size(): int {
+        return this.items.length();
+    }
+
+    pub func added(since: ImmutableQueue): list[string] {
+        return this.items[since.items.length():];
+    }
+}
+
+func merge(base: ImmutableQueue, versions: list[ImmutableQueue]): ImmutableQueue {
+    var all = base.items;
+    for (v in versions) {
+        all = all + v.added(base);
+    }
+    return ImmutableQueue(items = all);
+}
+
+func producer(base: ImmutableQueue, source: string, n: int): ImmutableQueue {
+    var q = base;
+    for (i in 0..n) {
+        q = q.enqueue(i"{$ source $}#{$ i $}");
+    }
+    return q;
+}
+
+let base = ImmutableQueue(items = ["boot"]);
+let handles = [Thread.spawnWith(func() => producer(base, "api", 2)),
+               Thread.spawnWith(func() => producer(base, "cron", 3))];
+var versions: list[ImmutableQueue] = [];
+for (h in handles) {
+    versions.push(h.join());
+}
+let merged = merge(base, versions);
+println(i"base still {$ base.items $}");
+println(i"merged ({$ merged.size() $}): {$ merged.items $}");
+@@@END
+
+@@@ROW 00ac8295-e999-52b4-b3a8-57fc69b7a9e0
+@@@LOUP_TOPIC an owner loop awaiting async jobs from a queue in fixed-size waves
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a large queue of async jobs (2,000 thumbnail regenerations) so they are processed in waves of 50 with a progress line per wave, without loading every result into memory at once?
+@@@EXPLANATION
+Keep the queue with the owner task and take one wave at a time with a slice: `queue[head:head + 50]`. The owner awaits each job in the wave, folds the results into running totals, and discards the per-job results before starting the next wave, so memory holds one wave at a time no matter how long the queue is. Progress is reported per wave, which scales to any queue size without flooding the log. The jobs are `async func`s returning small structs.
+@@@CODE
+@mode(host.scripted)
+
+struct ThumbResult {
+    ok: bool;
+    bytes: int;
+}
+
+async func regenerate(id: int): Task[ThumbResult] {
+    if (id % 397 == 0) {
+        return ThumbResult(ok = false, bytes = 0);
+    }
+    return ThumbResult(ok = true, bytes = 4000 + id % 900);
+}
+
+async func orchestrate(queue: list[int], wave: int): Task[void] {
+    var head = 0;
+    var done = 0;
+    var failed = 0;
+    var bytes = 0;
+    var waves = 0;
+    while (head < queue.length()) {
+        let end = if (head + wave < queue.length()) {
+            head + wave
+        } else {
+            queue.length()
+        };
+        for (id in queue[head:end]) {
+            let r = await regenerate(id);
+            if (r.ok) {
+                done = done + 1;
+                bytes = bytes + r.bytes;
+            } else {
+                failed = failed + 1;
+            }
+        }
+        head = end;
+        waves = waves + 1;
+        if (waves % 10 == 0 or head == queue.length()) {
+            println(i"wave {$ waves $}: {$ head $}/{$ queue.length() $} processed, {$ failed $} failed");
+        }
+    }
+    println(i"total thumbnails {$ done $}, {$ bytes // 1024 $} KiB written");
+}
+
+var ids: list[int] = [];
+for (i in 1..2001) {
+    ids.push(i);
+}
+
+await orchestrate(ids, 50);
+@@@END
+
+@@@ROW 15bacd0b-6323-5644-b009-251b49897e2b
+@@@LOUP_TOPIC draining a PriorityQueue then processing chunks in parallel in priority order
+@@@CHECK run
+@@@INSTRUCTION
+How do you parallelize work that sits in a PriorityQueue without losing the priority order of the results? Show the concise version for a review queue of pull requests ranked by risk.
+@@@EXPLANATION
+A heap is not meant to be shared by workers, so take the work out first: `drain()` returns every item in priority order as a list. That list can then be split with `chunk` and each chunk processed on a thread; joining the handles in creation order and flattening keeps the results in priority order. The whole thing is three short steps: drain, chunk and spawn, join and flatten.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+from system.collections import (chunk, flatten);
+
+struct PR {
+    num: int;
+    risk: int;
+}
+
+func review(batch: list[PR]): list[string] {
+    return batch.map(func(p: PR) => i"#{$ p.num $} (risk {$ p.risk $}) reviewed");
+}
+
+let queue = PriorityQueue[PR](func(a: PR, b: PR) => b.risk - a.risk);
+var ordered: list[PR] = [];
+safe {
+    for ((n, r) in [(311, 2), (298, 9), (305, 5), (320, 7), (299, 1), (318, 9)]) {
+        queue.push(PR(num = n, risk = r));
+    }
+    ordered = queue.drain();
+}
+let handles = chunk(ordered, 2).map(func(b: list[PR]) => Thread.spawnWith(func() => review(b)));
+println(flatten(handles.map(func(h: ThreadHandle[list[string]]) => h.join())));
+@@@END
+
+@@@ROW 170e684a-9eb8-57dc-bed8-42e94e2a1a46
+@@@LOUP_TOPIC refactoring repeated node-walking loops into a generic find(pred) method
+@@@CHECK run
+@@@INSTRUCTION
+Our linked-list code for a ticket system has five nearly identical `while (cur != None)` loops, each searching for a node by a different condition. How do you refactor them into one maintainable method that takes the condition as a parameter?
+@@@EXPLANATION
+The loops differ only in the test, so the test becomes a parameter: `find(pred: fn(T): bool): Option[T]` walks the chain once and returns the first matching value or `None`. Each call site becomes a one-line lambda, the walking logic exists in one place, and a fix to it (for example a cycle guard) applies everywhere. Returning `Option[T]` forces callers to handle "not found". The list is generic, so the same method serves tickets or anything else.
+@@@CODE
+@mode(host.scripted)
+
+class Node[T] {
+    pub let value: T;
+    pub var next: Option[Node[T]] = None;
+
+    new(value: T) {
+        this.value = value;
+    }
+}
+
+class Chain[T] {
+    var head: Option[Node[T]] = None;
+
+    pub modifier func pushFront(v: T): void {
+        let n = Node(v);
+        safe {
+            n.next = this.head;
+        }
+        this.head = Some(n);
+    }
+
+    pub func find(pred: fn(T): bool): Option[T] {
+        var cur = this.head;
+        while (true) {
+            match cur {
+                Some(n) => {
+                    if (pred(n.value)) {
+                        return Some(n.value);
+                    }
+                    cur = n.next;
+                }
+                None => {
+                    break;
+                }
+            }
+        }
+        return None;
+    }
+}
+
+struct Ticket {
+    id: int;
+    owner: string;
+    status: string;
+}
+
+let tickets: Chain[Ticket] = Chain();
+safe {
+    tickets.pushFront(Ticket(id = 1, owner = "ines", status = "open"));
+    tickets.pushFront(Ticket(id = 2, owner = "omar", status = "blocked"));
+    tickets.pushFront(Ticket(id = 3, owner = "ines", status = "done"));
+}
+
+println(tickets.find(func(t: Ticket) => t.status == "blocked"));
+println(tickets.find(func(t: Ticket) => t.owner == "ines" and t.status == "open"));
+println(repr(tickets.find(func(t: Ticket) => t.id == 99)));
+@@@END
+
+@@@ROW 3cacb68f-21d7-541b-9392-f59a1089cc46
+@@@LOUP_TOPIC caller-supplied comparator for a library's parallel work queue
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a library's parallel work-queue runner so callers can supply their own ordering (shortest-first, deadline-first, anything) while the library handles splitting the work across threads?
+@@@EXPLANATION
+Take the ordering as a comparator parameter, `fn(T, T): int`, and use it to build the library's internal `PriorityQueue`; the library then drains the queue in that order and hands consecutive batches to threads. The caller never touches threads or the heap, and the library never needs to know what `T` is. Two callers below use the same runner with different comparators on the same render jobs, so the extension point is visible in the output order.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+from system.collections import (chunk);
+
+struct RenderJob {
+    scene: string;
+    frames: int;
+    dueMin: int;
+}
+
+func runAll[T](jobs: list[T], order: fn(T, T): int, work: fn(T): string, threads: int): list[string] {
+    let pq = PriorityQueue[T](order);
+    var ordered: list[T] = [];
+    safe {
+        for (j in jobs) {
+            pq.push(j);
+        }
+        ordered = pq.drain();
+    }
+    var handles: list[ThreadHandle[list[string]]] = [];
+    for (batch in chunk(ordered, (ordered.length() + threads - 1) // threads)) {
+        handles.push(Thread.spawnWith(func() => batch.map(work)));
+    }
+    var out: list[string] = [];
+    for (h in handles) {
+        out = out + h.join();
+    }
+    return out;
+}
+
+let jobs = [RenderJob(scene = "intro", frames = 120, dueMin = 90),
+            RenderJob(scene = "chase", frames = 900, dueMin = 30),
+            RenderJob(scene = "credits", frames = 60, dueMin = 240),
+            RenderJob(scene = "storm", frames = 400, dueMin = 45)];
+let describe = func(j: RenderJob): string => j.scene;
+
+println(i"shortest first: {$ runAll(jobs, func(a: RenderJob, b: RenderJob) => a.frames - b.frames, describe, 2) $}");
+println(i"deadline first: {$ runAll(jobs, func(a: RenderJob, b: RenderJob) => a.dueMin - b.dueMin, describe, 2) $}");
+@@@END
+
+@@@ROW 4c06afac-c04a-5962-9057-8317ce6c4f3d
+@@@LOUP_TOPIC capped move-to-front "recently viewed" list
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement a "recently viewed products" list for a production storefront that shows the 5 most recent distinct items, moving a re-viewed item to the front, with the cheapest operations Loup's list offers?
+@@@EXPLANATION
+Store the items most-recent-last in a `list[string]`: a view removes the item if present (`indexOf` then `remove(at)`), then appends it with `push`, and trims the oldest with `remove(0)` when the list exceeds 5. Appending at the end is the cheap end of a list, and with a cap of 5 the linear `indexOf` and shift are a handful of moves, cheaper in practice than maintaining a linked structure plus a dict. Rendering most-recent-first is a reversed slice, `items[::-1]`.
+@@@CODE
+@mode(host.scripted)
+
+class RecentlyViewed {
+    var items: list[string] = [];
+    let cap: int;
+
+    new(cap: int) {
+        this.cap = cap;
+    }
+
+    pub modifier func view(sku: string): void {
+        let at = this.items.indexOf(sku);
+        if (at >= 0) {
+            this.items.remove(at);
+        }
+        this.items.push(sku);
+        if (this.items.length() > this.cap) {
+            this.items.remove(0);
+        }
+    }
+
+    pub func newestFirst(): list[string] {
+        return this.items[::-1];
+    }
+}
+
+let rv = RecentlyViewed(5);
+safe {
+    for (sku in ["lamp", "rug", "sofa", "lamp", "vase", "desk", "chair", "rug"]) {
+        rv.view(sku);
+    }
+}
+
+println(rv.newestFirst());
+@@@END
+
+@@@ROW 4fddf216-d00f-5003-8561-769956485bb0
+@@@LOUP_TOPIC a declarative conveyor of per-stage queues advanced tick by tick
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a multi-stage packet pipeline (decode, filter, route) declaratively, where each stage has its own input queue and a per-tick capacity, and items flow stage to stage on each tick? Show the queues' depths over time.
+@@@EXPLANATION
+Describe the pipeline as data: a list of `Stage` structs with a name and how many items it can handle per tick. The orchestrator keeps one queue per stage (a `list[list[int]]`); each tick it walks the stages from last to first, moving up to `capacity` items from a stage's queue into the next stage's queue (or to the output), so an item advances at most one stage per tick. Printing the depth of each queue per tick shows where the bottleneck is, here the filter stage, without any change to the orchestration code.
+@@@CODE
+@mode(host.scripted)
+
+struct Stage {
+    name: string;
+    capacity: int;
+}
+
+let PIPELINE = [
+    Stage(name = "decode", capacity = 4),
+    Stage(name = "filter", capacity = 2),
+    Stage(name = "route", capacity = 3)
+];
+
+var queues: list[list[int]] = [[], [], []];
+var delivered = 0;
+var nextPacket = 0;
+
+for (tick in 1..7) {
+    for (i in 0..3) {                             # 3 packets arrive per tick
+        queues[0] = queues[0] + [nextPacket];
+        nextPacket = nextPacket + 1;
+    }
+    var s = PIPELINE.length() - 1;
+    while (s >= 0) {
+        let cap = PIPELINE[s].capacity;
+        let q = queues[s];
+        let n = if (q.length() < cap) { q.length() } else { cap };
+        let moving = q[:n];
+        queues[s] = q[n:];
+        if (s + 1 < PIPELINE.length()) {
+            queues[s + 1] = queues[s + 1] + moving;
+        } else {
+            delivered = delivered + moving.length();
+        }
+        s = s - 1;
+    }
+    var depths: list[string] = [];
+    for (i in 0..PIPELINE.length()) {
+        depths.push(i"{$ PIPELINE[i].name $}={$ queues[i].length() $}");
+    }
+    println(i"tick {$ tick $}: {$ depths.join(" ") $} delivered={$ delivered $}");
+}
+@@@END
+
+@@@ROW 61ba9db0-5225-550e-926b-800de2a3796f
+@@@LOUP_TOPIC isolating a poison item in a worker thread and re-queueing the rest
+@@@CHECK run
+@@@INSTRUCTION
+A worker thread processes a batch from our ingestion queue in order, and when it hits a poison record the whole batch used to be lost. How do you handle that idiomatically so only the poison record is set aside and the records after it are re-queued?
+@@@EXPLANATION
+Have the worker return how far it got instead of throwing: it processes records in order and, on the first failure, returns `(processedCount, Some(error))`. The main thread, which owns the queue, then knows exactly which record failed: it records that one in a quarantine list and puts the unprocessed tail back on the queue for the next round. Because the worker's result is a value returned through `join()`, nothing is lost when a record is bad, and the queue never needs to be shared with the worker.
+@@@CODE
+@mode(host.scripted)
+
+func processBatch(batch: list[string]): (int, Option[string]) {
+    var done = 0;
+    for (rec in batch) {
+        if (not rec.contains("=")) {
+            return (done, Some(i"malformed record '{$ rec $}'"));
+        }
+        done = done + 1;
+    }
+    return (done, None);
+}
+
+var queue = ["a=1", "b=2", "garbage", "c=3", "d=4", "e=5"];
+var quarantine: list[string] = [];
+var processed = 0;
+var round = 1;
+while (queue.length() > 0) {
+    let batch = queue;
+    let (done, err) = Thread.spawnWith(func() => processBatch(batch)).join();
+    processed = processed + done;
+    match err {
+        Some(msg) => {
+            quarantine.push(msg);
+            queue = batch[done + 1:];       # skip only the poison record
+        }
+        None => { queue = []; }
+    }
+    println(i"round {$ round $}: {$ done $} processed, {$ queue.length() $} re-queued");
+    round = round + 1;
+}
+println(i"total processed {$ processed $}, quarantined {$ quarantine $}");
+@@@END
+
+@@@ROW 921cb4ca-4cc1-52fa-9b11-8bce68d8ca56
+@@@LOUP_TOPIC validating PriorityQueue ordering with a property check
+@@@CHECK run
+@@@INSTRUCTION
+How do you validate, before trusting it in production, that a priority queue really returns items in order for many inputs, not just the three in your unit test? Show a property-style check in Loup over pseudo-random workloads for structures.priority_queue.
+@@@EXPLANATION
+State the property, "every pop returns the smallest item currently held, and nothing is lost", and check it across many generated workloads instead of hand-picked ones, comparing each pop against a plain `list[int]` model of the contents (its `system.collections.min`). A small linear congruential generator produces deterministic pseudo-random values, so failures are reproducible from the seed. Each workload also interleaves pops with pushes, which is where heap bugs usually hide. The check reports how many workloads and items were validated, and would print the first failing seed.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+from system.collections import (min);
+
+var state = 12345;
+func rand(limit: int): int {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    return state % limit;
+}
+
+func checkWorkload(seed: int): bool {
+    state = seed;
+    let pq = PriorityQueue[int](func(a: int, b: int) => a - b);
+    var model: list[int] = [];              # what the heap should hold right now
+    var ok = true;
+    var rest: list[int] = [];
+    safe {
+        let n = 20 + rand(80);
+        for (i in 0..n) {
+            let v = rand(1000);
+            pq.push(v);
+            model.push(v);
+            if (rand(4) == 0 and not pq.isEmpty()) {
+                let got = pq.pop();
+                let want = min(model) ?? -1;
+                if (got != want) {
+                    ok = false;
+                }
+                model.remove(model.indexOf(want));
+            }
+        }
+        rest = pq.drain();
+    }
+    if (rest.length() != model.length()) {
+        return false;
+    }
+    for (i in 1..rest.length()) {
+        if (rest[i - 1] > rest[i]) {
+            return false;
+        }
+    }
+    return ok;
+}
+
+var passed = 0;
+var firstBad = -1;
+for (seed in 1..201) {
+    if (checkWorkload(seed)) {
+        passed = passed + 1;
+    } else if (firstBad < 0) {
+        firstBad = seed;
+    }
+}
+println(i"{$ passed $}/200 workloads kept heap order and lost no items");
+println(i"first failing seed: {$ if (firstBad < 0) { "none" } else { str(firstBad) } $}");
+@@@END
+
+@@@ROW 9cae6a2e-6374-52e6-bbc1-1f360fface42
+@@@LOUP_TOPIC double-buffered (ping-pong) queues swapped between producer and consumer
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate double buffering in Loup: the capture side fills one buffer of video frame ids while the encoder drains the other, then they swap, so neither side ever waits for the other to finish copying?
+@@@EXPLANATION
+Keep two lists, `front` (being filled) and `back` (being drained). At each swap point the roles exchange by rebinding the two variables (lists are values; the language permits an implementation to share rather than copy their storage, §1-10.3, but does not promise it), and the drained buffer is cleared for reuse. The encoder works on a thread with the `back` list as a captured value while the main loop keeps filling `front`; with OS threads (`@mode(host.native)`) capture and encode overlap, while a script runs each thread body at its spawn site (Vol 2 §2-1.8), so this demo shows the hand-off structure rather than the overlap. Each buffer has a fixed size, so memory is two buffers regardless of how long the stream runs.
+@@@CODE
+@mode(host.scripted)
+
+func encode(frames: list[int]): string {
+    var bytes = 0;
+    for (f in frames) {
+        bytes = bytes + 1000 + f % 300;
+    }
+    return i"encoded frames {$ frames[0] $}-{$ frames[-1] $} ({$ bytes $} bytes)";
+}
+
+let BUF = 8;
+var front: list[int] = [];
+var back: list[int] = [];
+var encoder: Option[ThreadHandle[string]] = None;
+var swaps = 0;
+for (frame in 0..32) {
+    front.push(frame);
+    if (front.length() == BUF) {
+        match encoder {
+            Some(e) => println(e.join()), # previous back buffer is done
+            None => {}
+        }
+        let tmp = back; # swap roles; no frames copied
+        back = front;
+        front = tmp;
+        front.clear();
+        swaps = swaps + 1;
+        let work = back;
+        encoder = Some(Thread.spawnWith(func() => encode(work)));
+    }
+}
+
+match encoder {
+    Some(e) => println(e.join()),
+    None => {}
+}
+
+println(i"{$ swaps $} swaps, two buffers of {$ BUF $} frames");
+@@@END
+
+@@@ROW a9fee939-c32e-5c16-b15e-158e0b7fc677
+@@@LOUP_TOPIC a persistent banker's queue built from two immutable enum lists
+@@@CHECK run
+@@@INSTRUCTION
+How do you design an immutable FIFO queue for a library, where enqueue and dequeue return new queues and old versions stay valid, without paying O(n) for every enqueue? Show the classic two-list design in Loup.
+@@@EXPLANATION
+The banker's queue keeps two immutable cons lists: `front` for dequeuing and `rear` (in reverse) for enqueuing. Enqueue conses onto `rear` in O(1); dequeue takes from `front`, and only when `front` is empty is `rear` reversed into a new `front`, an O(n) step that each element goes through once, so operations are amortized O(1). Both lists are a recursive enum, so every queue version shares structure with its predecessors and stays usable. The queue itself is a struct holding the two lists.
+@@@CODE
+@mode(host.scripted)
+
+enum Cells {
+    Nil,
+    Cell(string, Cells),
+}
+
+func reverse(c: Cells): Cells {
+    var out = Cells.Nil;
+    var cur = c;
+    var done = false;
+    while (not done) {
+        match cur {
+            Cells.Nil => { done = true; }
+            Cells.Cell(v, rest) => {
+                out = Cells.Cell(v, out);
+                cur = rest;
+            }
+        }
+    }
+    return out;
+}
+
+struct PQueue {
+    front: Cells;
+    rear: Cells;
+
+    pub func enqueue(x: string): PQueue {
+        return this with (rear = Cells.Cell(x, this.rear));
+    }
+
+    pub func dequeue(): Option[(string, PQueue)] {
+        var f = this.front;
+        var r = this.rear;
+        match f {
+            Cells.Nil => {
+                f = reverse(r);
+                r = Cells.Nil;
+            }
+            Cells.Cell(_, _) => {}
+        }
+        return match f {
+            Cells.Nil => None,
+            Cells.Cell(v, rest) => Some((v, PQueue(front = rest, rear = r))),
+        };
+    }
+}
+
+let empty = PQueue(front = Cells.Nil, rear = Cells.Nil);
+let q3 = empty.enqueue("a").enqueue("b").enqueue("c");
+let (first, q2) = q3.dequeue() ?? ("", empty);
+let q2b = q2.enqueue("d");
+let (second, _) = q2b.dequeue() ?? ("", empty);
+let (againFirst, _) = q3.dequeue() ?? ("", empty);  # old version still valid
+println(i"dequeued {$ first $} then {$ second $}; q3 still starts with {$ againFirst $}");
+println(i"empty dequeue: {$ repr(empty.dequeue()) $}");
+@@@END
+
+@@@ROW b0675725-444a-5786-b2dd-ee509f66d84b
+@@@LOUP_TOPIC a timer table of periodic tasks checked each tick
+@@@CHECK run
+@@@LIB_NAME ticker
+@@@INSTRUCTION
+How do you orchestrate three periodic jobs on a microcontroller (read sensor every 2 ticks, blink LED every 3, send telemetry every 5) concisely, without a separate timer per job?
+@@@EXPLANATION
+Keep one small table with each job's period and next due tick and, on every tick, run each job whose due tick has arrived and advance it by its period. That table is microcontroller firmware, so it is a `@mode(portable)` library (§1-2.4.7): the jobs are an `enum Job`, and `period` and `due` are `buffer[int, 3]` fields indexed by the job, so the scheduler needs no allocation and no timer per job. `runDue` calls a function value for each job that is due; on the device that callback dispatches to the real drivers, while the host harness passes a closure that records the job names so it can print the timeline. Adding a job is one enum variant, one table entry in `initJobs` and one name in the harness.
+@@@LIB
+@mode(portable)
+
+pub enum Job { ReadSensor, BlinkLed, SendTelemetry }
+
+pub struct Schedule {
+    pub var period: buffer[int, 3];
+    pub var due: buffer[int, 3];
+}
+
+pub func jobAt(i: int): Job {
+    return match i {
+        0 => Job.ReadSensor,
+        1 => Job.BlinkLed,
+        _ => Job.SendTelemetry,
+    };
+}
+
+pub func initJobs(edits s: Schedule): void {
+    s.period[0] = 2;
+    s.period[1] = 3;
+    s.period[2] = 5;
+    for (i in 0..3) {
+        s.due[i] = s.period[i];
+    }
+}
+
+## Runs every job due at `tick`; returns how many ran.
+pub func runDue(edits s: Schedule, tick: int, run: fn(Job): void): int {
+    var ran = 0;
+    for (i in 0..3) {
+        if (tick >= s.due[i]) {
+            run(jobAt(i));
+            s.due[i] = s.due[i] + s.period[i];
+            ran = ran + 1;
+        }
+    }
+    return ran;
+}
+@@@CODE
+@mode(host.scripted)
+
+from ticker import (Job, Schedule, initJobs, runDue);
+
+var sched: Schedule;
+initJobs(edits: sched);
+var ranTotal = 0;
+for (tick in 1..11) {
+    var names: list[string] = [];
+    let ran = runDue(edits: sched, tick, func(j: Job): void {
+        names.push(match j {
+            Job.ReadSensor => "read sensor",
+            Job.BlinkLed => "blink LED",
+            Job.SendTelemetry => "send telemetry",
+        });
+    });
+    ranTotal = ranTotal + ran;
+    println(i"tick {$ tick $}: {$ if (names.length() == 0) { "-" } else { names.join(", ") } $}");
+}
+println(i"{$ ranTotal $} job runs in 10 ticks");
+@@@END
+
+@@@ROW 86c7e56a-e154-5fcd-bfa3-4d9384ee2695
+@@@LOUP_TOPIC linked-list pitfalls under ARC: strong back-links, recursion depth, identity equality, mutation during walks
+@@@CHECK run
+@@@INSTRUCTION
+We're designing a production feature around a hand-written linked list in Loup. What are the common pitfalls (memory, correctness and performance) and how do we avoid each one? Please demonstrate them rather than just listing them.
+@@@EXPLANATION
+First, making both `next` and `prev` strong creates a reference cycle between every pair of neighbours, so under ARC the nodes are never released; declare back-links `weak var prev: Node?`. Second, recursive algorithms over long lists use one call frame per node; walk iteratively. Third, `==` on class instances compares identity, so two nodes holding the same value are not equal; compare `.value` when you mean contents. Fourth, unlinking the current node while walking loses the cursor unless the next link is saved first. The program demonstrates the identity pitfall, the save-before-unlink fix, and an iterative length on a 5,000-node chain; the cycle rule is shown by the `weak` declaration.
+@@@CODE
+@mode(host.scripted)
+
+class Node {
+    pub let value: int;
+    pub var next: Option[Node] = None;
+    pub weak var prev: Node?; # pitfall 1 avoided: back-link is weak
+
+    new(value: int) {
+        this.value = value;
+    }
+}
+
+func build(n: int): Node {
+    let head = Node(0);
+    var tail = head;
+    safe {
+        for (i in 1..n) {
+            let node = Node(i);
+            tail.next = Some(node);
+            node.prev = Some(tail);
+            tail = node;
+        }
+    }
+    return head;
+}
+
+# Pitfall 2: recursion depth. Walk iteratively instead.
+func length(head: Node): int {
+    var n = 1;
+    var cur = head.next;
+    while (true) {
+        match cur {
+            Some(node) => {
+                n = n + 1;
+                cur = node.next;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+println(i"iterative length of a long chain: {$ length(build(5000)) $}");
+# Pitfall 3: == is identity for class instances.
+let a = Node(7);
+let b = Node(7);
+println(i"a == b: {$ a == b $} (different objects); a.value == b.value: {$ a.value == b.value $}");
+# Pitfall 4: save the next link before unlinking during a walk.
+let head = build(6);
+var cur: Option[Node] = Some(head);
+var removedOdd = 0;
+safe {
+    while (true) {
+        let node = match cur {
+            Some(n) => n,
+            None => {
+                break;
+            }
+        };
+        let after = node.next; # saved first
+        if (node.value % 2 == 1) {
+            match node.prev {
+                Some(p) => {
+                    p.next = node.next;
+                }
+                None => {}
+            }
+            match node.next {
+                Some(nx) => {
+                    nx.prev = node.prev;
+                }
+                None => {}
+            }
+            node.next = None;
+            removedOdd = removedOdd + 1;
+        }
+        cur = after;
+    }
+}
+
+println(i"removed {$ removedOdd $} odd nodes; remaining length {$ length(head) $}");
+@@@END
+
+@@@ROW b556b26f-e49d-508b-8a5d-af04c835508a
+@@@LOUP_TOPIC web-server queue pitfalls: unbounded growth, O(n) dequeue, unstable priorities
+@@@CHECK run
+@@@INSTRUCTION
+List the pitfalls you see most often with request queues in high-traffic Loup web services and show how to validate that a queue implementation avoids them, with checks that fail loudly when it doesn't.
+@@@EXPLANATION
+Three pitfalls dominate. An unbounded queue turns a traffic spike into memory exhaustion; validate that `offer` refuses work at the bound. `remove(0)` on a large list makes each dequeue O(n); validate that dequeue cost does not grow with queue length (here by counting element moves). A priority queue without a tie-breaker reorders equal-priority requests; validate FIFO order among equals. Each check below runs against a small queue class and prints PASS or FAIL with the measured value, so the same harness can gate a deployment.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+
+class ReqQueue {
+    var items: list[int] = [];
+    var head: int = 0;
+    let bound: int;
+    pub var moves: int = 0;
+
+    new(bound: int) {
+        this.bound = bound;
+    }
+
+    pub modifier func offer(x: int): bool {
+        if (this.items.length() - this.head >= this.bound) {
+            return false;
+        }
+        this.items.push(x);
+        return true;
+    }
+
+    pub modifier func poll(): Option[int] {
+        if (this.head >= this.items.length()) {
+            return None;
+        }
+        let x = this.items[this.head];
+        this.head = this.head + 1;
+        if (this.head * 2 > this.items.length() and this.head > 32) {
+            this.moves = this.moves + this.items.length() - this.head;
+            this.items = this.items[this.head:];
+            this.head = 0;
+        }
+        return Some(x);
+    }
+}
+
+func verdict(ok: bool): string {
+    return if (ok) {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+}
+
+# 1. bounded
+let q = ReqQueue(100);
+var accepted = 0;
+safe {
+    for (i in 0..1000) {
+        if (q.offer(i)) {
+            accepted = accepted + 1;
+        }
+    }
+}
+
+println(i"{$ verdict(accepted == 100) $} bounded: accepted {$ accepted $} of 1000");
+# 2. dequeue cost independent of length
+let big = ReqQueue(100000);
+safe {
+    for (i in 0..20000) {
+        big.offer(i);
+    }
+    for (i in 0..20000) {
+        big.poll();
+    }
+}
+
+println(i"{$ verdict(big.moves < 40000) $} O(1) amortized dequeue: {$ big.moves $} moves for 20000 polls");
+
+# 3. FIFO among equal priorities
+struct Req {
+    prio: int;
+    seq: int;
+}
+
+let pq = PriorityQueue[Req](func(a: Req, b: Req) => if (a.prio != b.prio) {
+    a.prio - b.prio
+} else {
+    a.seq - b.seq
+});
+var seqs: list[int] = [];
+safe {
+    for (s in 0..6) {
+        pq.push(Req(prio = 1, seq = s));
+    }
+    while (not pq.isEmpty()) {
+        seqs.push(pq.pop().seq);
+    }
+}
+
+println(i"{$ verdict(seqs.join(",") == "0,1,2,3,4,5") $} stable ties: {$ seqs $}");
+@@@END
+
+@@@ROW d1539e71-4e1e-5e7c-bb51-f775e93d6b6e
+@@@LOUP_TOPIC pitfalls of parallel queue processing: thread explosion, shared objects, ordering, payload copies
+@@@CHECK run
+@@@INSTRUCTION
+What goes wrong when people parallelize processing of a big queue on a memory-constrained Loup host, and how do you avoid it? Show the pitfalls with a 2,000-item queue of sensor payloads.
+@@@EXPLANATION
+One thread per item creates thousands of threads and closures at once; batch the queue into as many slices as you want workers. Sharing one stats object that every worker updates is not available at all: a class without `implements Sendable` cannot be captured by a thread body (E_NON_SENDABLE_CAPTURE, Vol 2 §2-1.8.1), so return per-batch values and combine them on the owner. Assuming results arrive in completion order is wrong; join in creation order to keep queue order. Finally, each batch reaches its thread as a copy of a slice, so keep batches to what the worker needs; an implementation may defer that copy until someone writes (copy-on-write is permitted, §1-10.3, not promised), which is one more reason for read-only workers. The program applies all four fixes and reports the number of threads used.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk, min, max, sum);
+
+func stats(batch: list[int]): (int, int, int) {
+    let lo = min(batch) ?? 0;                # read-only worker
+    let hi = max(batch) ?? 0;
+    return (lo, hi, sum(batch));
+}
+
+var queue: list[int] = [];
+for (i in 0..2000) {
+    queue.push((i * 7919) % 5000);
+}
+
+let workers = 4;                              # not 2000 threads
+var handles: list[ThreadHandle[(int, int, int)]] = [];
+for (batch in chunk(queue, queue.length() // workers)) {
+    handles.push(Thread.spawnWith(func() => stats(batch)));
+}
+
+let parts: list[(int, int, int)] = [h.join() for h in handles];    # joined in creation order
+let lows: list[int] = [p.0 for p in parts];
+let highs: list[int] = [p.1 for p in parts];
+let order: list[int] = [p.2 for p in parts];
+let lo = min(lows) ?? 0;
+let hi = max(highs) ?? 0;
+let total = sum(order);
+println(i"{$ handles.length() $} threads for {$ queue.length() $} items: min {$ lo $}, max {$ hi $}, mean "
+    + i"{$ total // queue.length() $}");
+println(i"per-batch sums in queue order: {$ order $}");
+@@@END
+
+@@@ROW 18a90b7b-fdd9-513f-a206-e8141e85cfdd
+@@@LOUP_TOPIC queues of struct values versus queues of shared class instances across threads
+@@@CHECK run
+@@@INSTRUCTION
+Describe how the choice between structs and classes for queue items relates to memory safety when threads consume the queue, and refactor a queue of mutable `Order` objects into a queue of `Order` values so workers can't affect each other.
+@@@EXPLANATION
+A class instance is a reference: if the queue holds `Order` objects, whatever receives one holds the same object as the queue, and setting `status` through it changes what everyone sees. That is why Loup will not let a thread body capture them: a class without `implements Sendable`, or a list of such objects, is not Sendable (E_NON_SENDABLE_CAPTURE, Vol 2 §2-1.8.1). A struct is a value: each worker receives its own copy and returns an updated copy built with `with (...)`, so the queue's contents only change when the owner writes the returned values back. The refactor declares the data and its transformation declaratively (a `fulfil` function from `Order` to `Order`) and makes cross-thread interference impossible by construction. The program shows the class version's aliasing on the owner's thread (the thread capture it would need is the commented-out line, with its error) and the struct version keeping the queue unchanged until the owner applies the result.
+@@@CODE
+@mode(host.scripted)
+
+# Before: shared mutable objects.
+class OrderObj {
+    pub let id: int;
+    pub var status: string = "new";
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+let sharedQueue = [OrderObj(1), OrderObj(2)];
+# Thread.spawnWith(func() => sharedQueue[0].status);   # error[E_NON_SENDABLE_CAPTURE]: OrderObj is not Sendable
+let handedOut = sharedQueue[0]; # what a worker would be given: the queue's own object
+safe {
+    handedOut.status = "picked";
+}
+
+println(i"class queue after handing out: order 1 is '{$ sharedQueue[0].status $}' (changed through the alias)");
+
+# After: values.
+struct Order {
+    id: int;
+    status: string;
+}
+
+func fulfil(o: Order): Order {
+    return o with (status = "picked");
+}
+
+var queue = [Order(id = 1, status = "new"), Order(id = 2, status = "new")];
+let first = queue[0];
+let h2 = Thread.spawnWith(func() => fulfil(first));
+let updated = h2.join();
+println(i"struct queue after worker: order 1 is '{$ queue[0].status $}'; worker returned '{$ updated.status $}'");
+queue[0] = updated; # the owner decides to apply it
+println(i"after owner applies: {$ queue[0].status $}");
+@@@END
+
+@@@ROW 1cdcec17-60f9-5bce-88c4-50ff8bbfd870
+@@@LOUP_TOPIC no use-after-free when a removed node is still referenced (ARC)
+@@@CHECK run
+@@@INSTRUCTION
+In C, our packet list had a use-after-free: one module removed and freed a node while another still held a pointer to it. Explain how Loup's memory model makes that impossible for a linked list, and refactor the removal code so the stale holder sees a clearly detached node instead.
+@@@EXPLANATION
+Loup has no manual free: class instances are reference counted, so a node removed from the list stays alive exactly as long as any other reference to it exists, and reading it is always safe. What remains is a logic question, whether the holder should still be using a removed node, which the refactor answers by marking it: `remove` unlinks the node and sets its `detached` flag, so the other module can check and react instead of acting on stale data. The demo removes a node that a "retransmit" module still holds, and that module reads it safely and sees that it was detached.
+@@@CODE
+@mode(host.scripted)
+
+class Packet {
+    pub let seq: int;
+    pub var next: Option[Packet] = None;
+    pub var detached: bool = false;
+
+    new(seq: int) {
+        this.seq = seq;
+    }
+}
+
+class PacketList {
+    pub var head: Option[Packet] = None;
+
+    pub modifier func pushFront(shares p: Packet): void {
+        safe {
+            p.next = this.head;
+        }
+        this.head = Some(p);
+    }
+
+    pub modifier func removeSeq(seq: int): void {
+        var prev: Option[Packet] = None;
+        var cur = this.head;
+        while (true) {
+            let n = match cur {
+                Some(p) => p,
+                None => {
+                    break;
+                }
+            };
+            if (n.seq == seq) {
+                match prev {
+                    Some(p) => {
+                        safe {
+                            p.next = n.next;
+                        }
+                    }
+                    None => {
+                        this.head = n.next;
+                    }
+                }
+                safe {
+                    n.next = None;
+                    n.detached = true;
+                }
+                return;
+            }
+            prev = cur;
+            cur = n.next;
+        }
+    }
+}
+
+let list = PacketList();
+let p1 = Packet(1);
+let p2 = Packet(2);
+let p3 = Packet(3);
+safe {
+    list.pushFront(shares: p3);
+    list.pushFront(shares: p2);
+    list.pushFront(shares: p1);
+}
+
+let retransmitHolds = p2; # another module keeps a reference
+safe {
+    list.removeSeq(2);
+}
+
+println(i"held packet still readable: seq {$ retransmitHolds.seq $}, detached={$ retransmitHolds.detached $}");
+var seqs: list[int] = [];
+var cur = list.head;
+while (true) {
+    match cur {
+        Some(p) => {
+            seqs.push(p.seq);
+            cur = p.next;
+        }
+        None => {
+            break;
+        }
+    }
+}
+
+println(i"list now: {$ seqs $}");
+@@@END
+
+@@@ROW 44fc689c-4709-5de5-a073-6d52659d52fa
+@@@LOUP_TOPIC thread workers that cannot corrupt the owner's queue, with errors as Result values
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's memory model keep a job queue intact when worker threads fail halfway through their jobs? Show workers that hit errors on some jobs while the queue and its bookkeeping stay consistent.
+@@@EXPLANATION
+Workers receive copies of what they need (a job struct is a value) and return a `Result` value, so a worker that fails midway cannot leave the queue in a partially updated state: it never had access to the queue at all. An exception inside a worker is either caught there and converted to `Err`, or rethrown by `join()` on the owner's thread, where it can be handled; there is no torn state to clean up in either case. The owner updates its bookkeeping (done and failed lists) only from returned values, so the counts always add up.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct Job {
+    id: int;
+    input: string;
+}
+
+func work(j: Job): Result[int, string] {
+    try {
+        let parts = j.input.split(":");
+        let n = parseInt(parts[1])?;      # parts[1] is an IndexError when there is no ':'
+        if (n < 0) {
+            throw ValueError("negative quantity");
+        }
+        return Ok(n * 2);
+    } catch (Exception as e) {
+        return Err(i"job {$ j.id $}: {$ e.message $}");
+    }
+}
+
+let queue = [
+    Job(id = 1, input = "qty:4"),
+    Job(id = 2, input = "broken"),
+    Job(id = 3, input = "qty:-1"),
+    Job(id = 4, input = "qty:10")
+];
+var handles: list[ThreadHandle[Result[int, string]]] = [];
+for (j in queue) {
+    handles.push(Thread.spawnWith(func() => work(j)));
+}
+var done: list[int] = [];
+var failed: list[string] = [];
+for (h in handles) {
+    match h.join() {
+        Ok(v) => done.push(v),
+        Err(msg) => failed.push(msg),
+    }
+}
+println(i"done {$ done $}");
+println(i"failed {$ failed $}");
+println(i"bookkeeping consistent: {$ done.length() + failed.length() == queue.length() $}; queue untouched: "
+    + i"{$ queue.length() $} jobs");
+@@@END
+
+@@@ROW 5cf85ea0-b090-568d-8f8d-74787b8862c5
+@@@LOUP_TOPIC bounds-checked ring buffer for CLI command history
+@@@CHECK run
+@@@INSTRUCTION
+Implement a fixed-size command history ring for a CLI shell in Loup and explain how the language's bounds checking relates to memory safety here: what happens if the ring's index arithmetic is ever wrong?
+@@@EXPLANATION
+The history keeps the last 4 commands in a pre-sized `list[string]` and computes slots with modular arithmetic, so memory stays fixed however long the session runs. Every list access is bounds-checked, so if the arithmetic were wrong the program would stop with `IndexError` at the faulty access instead of overwriting neighbouring memory; a scalable ring is still a safe ring. `recall(k)` validates `k` against the number of stored commands and returns an `Option`, so user input like `!!9` can never index outside the ring. The demo deliberately calls an unchecked accessor with a bad index to show the runtime check.
+@@@CODE
+@mode(host.scripted)
+
+class HistoryRing {
+    var slots: list[string] = ["", "", "", ""];
+    var total: int = 0;
+
+    pub modifier func add(cmd: string): void {
+        this.slots[this.total % this.slots.length()] = cmd;
+        this.total = this.total + 1;
+    }
+
+    ## k = 1 is the most recent command.
+    pub func recall(k: int): Option[string] {
+        let stored = if (this.total < this.slots.length()) { this.total } else { this.slots.length() };
+        if (k < 1 or k > stored) {
+            return None;
+        }
+        return Some(this.slots[(this.total - k) % this.slots.length()]);
+    }
+
+    pub func rawSlot(i: int): string {
+        return this.slots[i];               # unchecked by our code, checked by Loup
+    }
+}
+
+let h = HistoryRing();
+safe {
+    for (c in ["ls", "cd src", "make", "make test", "git diff", "git commit"]) {
+        h.add(c);
+    }
+}
+for (k in [1, 4, 5]) {
+    println(i"!-{$ k $} -> {$ h.recall(k) ?? "(not in history)" $}");
+}
+try {
+    println(h.rawSlot(7));
+} catch (IndexError as e) {
+    println(i"bad slot access stopped: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 68164b33-f97d-57de-821d-a01fcd9aefd4
+@@@LOUP_TOPIC weak parent links in a linked tree and why to unlink explicitly
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging a library that builds a category tree with child lists and parent back-links. How do weak references relate to memory safety and leaks here, and why should `detach` unlink both sides explicitly instead of just dropping the subtree from the parent's list?
+@@@EXPLANATION
+Children are owned through the parent's `children` list (strong references), and each child's `parent` is a `weak var parent: Category?`, so the parent/child pairs do not form ownership cycles that ARC could never release (§1-8.6). A weak field is always an `Option` and can never dangle into freed memory. A weak link only stops owning its target; it does not detach anything. While the old parent is still alive, a child whose `parent` was left alone would still report the old path, so the library unlinks explicitly in `detach`, setting the child's `parent` to `None` and removing it from the old parent's list. The demo builds a path, detaches a subtree, and shows both sides updated.
+@@@CODE
+@mode(host.scripted)
+
+class Category {
+    pub let name: string;
+    pub var children: list[Category] = [];
+    pub weak var parent: Category?;
+
+    new(name: string) {
+        this.name = name;
+    }
+
+    pub func path(): string {
+        return match this.parent {
+            Some(p) => p.path() + " / " + this.name,
+            None => this.name,
+        };
+    }
+}
+
+safe func attach(shares parent: Category, shares child: Category): void {
+    parent.children.push(child);
+    child.parent = Some(parent);
+}
+
+safe func detach(edits child: Category): void {
+    match child.parent {
+        Some(p) => {
+            let at = p.children.indexOf(child);
+            if (at >= 0) {
+                p.children.remove(at);
+            }
+        }
+        None => {}
+    }
+    child.parent = None; # explicit: the old parent is still alive, so the link would still point at it
+}
+
+let root = Category("Shop");
+let outdoor = Category("Outdoor");
+let tents = Category("Tents");
+safe {
+    attach(shares: root, shares: outdoor);
+    attach(shares: outdoor, shares: tents);
+}
+
+println(i"before: {$ tents.path() $}");
+safe {
+    detach(edits: outdoor);
+}
+
+println(i"after detach: {$ tents.path() $}; Shop has {$ root.children.length() $} children");
+@@@END
+
+@@@ROW 6e2259ce-359c-52c6-afec-090fa1ceb028
+@@@LOUP_TOPIC shares verb documenting that a queue keeps a reference
+@@@CHECK run
+@@@INSTRUCTION
+In production code that registers webhook subscriptions into a dispatch queue, how do Loup's ownership verbs help a reader see which calls keep a reference to an object? Design the queue API with `shares` and explain the memory-safety implication of a caller mutating the subscription afterwards.
+@@@EXPLANATION
+A parameter declared `shares` tells the reader, and the compiler requires the call site to acknowledge with `shares:`, that the callee keeps a reference after returning. For a dispatch queue that is exactly the contract: the queue holds the same `Subscription` object, so a later change by the caller, such as pausing it, is visible to the dispatcher. That is safe, because the object stays alive as long as either side refers to it under ARC, but it is shared state by design, so the verb makes it explicit where a plain `reads` parameter would hide it. The demo pauses a subscription after enqueueing and the dispatcher honours it.
+@@@CODE
+@mode(host.scripted)
+
+class Subscription {
+    pub let url: string;
+    pub var paused: bool = false;
+
+    new(url: string) {
+        this.url = url;
+    }
+}
+
+class DispatchQueue {
+    var subs: list[Subscription] = [];
+
+    pub modifier func register(shares s: Subscription): void {
+        this.subs.push(s); # keeps a reference
+    }
+
+    pub func dispatch(event: string): list[string] {
+        var sent: list[string] = [];
+        for (s in this.subs) {
+            if (not s.paused) {
+                sent.push(i"{$ event $} -> {$ s.url $}");
+            }
+        }
+        return sent;
+    }
+}
+
+let q = DispatchQueue();
+let billing = Subscription("https://billing.example/hook");
+let crm = Subscription("https://crm.example/hook");
+safe {
+    q.register(shares: billing);
+    q.register(shares: crm);
+}
+
+println(q.dispatch("invoice.paid"));
+safe {
+    crm.paused = true;
+} # visible to the queue: same object
+println(q.dispatch("invoice.refunded"));
+@@@END
+
+@@@ROW 8158b776-f9bf-5866-9774-2fb665935637
+@@@LOUP_TOPIC copy-on-write queue values giving threads isolated views
+@@@CHECK run
+@@@INSTRUCTION
+Explain how value semantics for lists let several threads work on the same large work queue in Loup without data races, and what it costs when one of them modifies its copy. Use a queue of disk-block ids that one thread reorders for locality while others only read it.
+@@@EXPLANATION
+A list captured by a thread's closure is that thread's own value: collections cross a thread boundary as copies (Vol 2 §2-1.8.1), so a thread that sorts or edits its copy leaves every other view untouched. There is no moment where a reader sees a half-sorted queue, so there is no data race to prevent. The cost is the copy: the spec describes it as a deep copy, and an implementation may defer it until a thread actually writes (copy-on-write is permitted by §1-10.3, not promised), so budget for one copy per thread and expect less on a copy-on-write runtime. The program has one thread sort its copy while two others scan theirs, and the main thread's queue is unchanged afterwards.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (max);
+
+var blocks: list[int] = [];
+for (i in 0..16) {
+    blocks.push((i * 37) % 101);
+}
+
+func reorder(q: list[int]): list[int] {
+    var mine = q;                                # sorting changes only this thread's copy
+    mine.sort(func(a: int, b: int) => a - b);
+    return mine[:5];
+}
+
+func scanMax(q: list[int]): int {
+    return max(q) ?? 0;
+}
+
+func countBelow(q: list[int], limit: int): int {
+    return q.filter(func(b: int) => b < limit).length();
+}
+
+let snapshot = blocks;
+let sorter = Thread.spawnWith(func() => reorder(snapshot));
+let maxer = Thread.spawnWith(func() => scanMax(snapshot));
+let counter = Thread.spawnWith(func() => countBelow(snapshot, 50));
+println(i"sorter's first blocks: {$ sorter.join() $}");
+println(i"reader max: {$ maxer.join() $}, reader count below 50: {$ counter.join() $}");
+println(i"main queue unchanged, starts with {$ blocks[:5] $}");
+@@@END
+
+@@@ROW 8369b070-0311-561a-9ffe-f0f7b266cb94
+@@@LOUP_TOPIC Option links and catchable UnwrapError instead of null dereference
+@@@CHECK run
+@@@INSTRUCTION
+In a systems tool that walks a chain of disk extents, what does the end of the chain look like in Loup, and what happens if code forgets to handle it? Compare with a C null-pointer dereference and show how to handle the end properly.
+@@@EXPLANATION
+The end of the chain is `None` in an `Option[Extent]` field. Forgetting to handle it is mostly impossible because the compiler refuses to use an `Option` as an `Extent`; the remaining way to "forget" is an explicit `.unwrap()` on `None`, which throws `UnwrapError` with a clear message, an exception you can catch, not a segmentation fault that corrupts or kills the process. Proper handling uses `match` and treats `None` as the normal end. The program shows the buggy walk failing safely and the correct walk.
+@@@CODE
+@mode(host.scripted)
+
+class Extent {
+    pub let start: int;
+    pub let blocks: int;
+    pub var next: Option[Extent] = None;
+
+    new(start: int, blocks: int) {
+        this.start = start;
+        this.blocks = blocks;
+    }
+}
+
+let e1 = Extent(100, 8);
+let e2 = Extent(512, 16);
+let e3 = Extent(2048, 4);
+safe {
+    e1.next = Some(e2);
+    e2.next = Some(e3);
+}
+
+# Buggy: assumes there are always four extents.
+try {
+    let fourth = e1.next.unwrap().next.unwrap().next.unwrap();
+    println(fourth.start);
+} catch (UnwrapError as e) {
+    println(i"buggy walk stopped safely: {$ e.message $}");
+}
+
+# Correct: None is the normal end of the chain.
+var total = 0;
+var count = 0;
+var cur: Option[Extent] = Some(e1);
+while (true) {
+    match cur {
+        Some(x) => {
+            total = total + x.blocks;
+            count = count + 1;
+            cur = x.next;
+        }
+        None => {
+            break;
+        }
+    }
+}
+
+println(i"{$ count $} extents, {$ total $} blocks; third extent's next: {$ repr(e3.next) $}");
+@@@END
+
+@@@ROW e6f800dc-0e49-5580-8a1a-25bb7a2d8c62
+@@@LOUP_TOPIC a fixed-slot sample queue whose overflow is a checked error, not memory corruption
+@@@CHECK run
+@@@LIB_NAME battq
+@@@INSTRUCTION
+Wrap a fixed 4-slot sample queue for a battery monitor so that overflow is impossible to miss, and explain in a sentence or two how Loup's checked indexing relates to the buffer-overflow bugs this code would have in C.
+@@@EXPLANATION
+The queue is battery-monitor firmware, so it is a `@mode(portable)` library (§1-2.4.7) whose storage is a `buffer[int, 4]` field: the four slots are reserved at build time and nothing grows. `put` returns `false` when the queue is full and bumps an `overflows` counter, so a full queue is a value the caller must look at, not a silent loss; `take` returns `Option[int]`. And if a bug ever computed a slot past the end, the buffer's own bounds check would raise `IndexError` instead of overwriting whatever lies next in memory, which is how the same code fails in C: the worst case is a loud, catchable error, never silent corruption. The host harness fills the queue past capacity, drains it, and then deliberately calls `pokeSlot` with index 4 to show the checked write.
+@@@LIB
+@mode(portable)
+
+pub const CAP: int = 4;
+
+pub struct SampleQueue {
+    pub var slots: buffer[int, 4];
+    pub var head: int = 0;
+    pub var count: int = 0;
+    pub var overflows: int = 0;
+}
+
+pub func put(edits q: SampleQueue, mv: int): bool {
+    if (q.count == CAP) {
+        q.overflows = q.overflows + 1;
+        return false;
+    }
+    q.slots[(q.head + q.count) % CAP] = mv;
+    q.count = q.count + 1;
+    return true;
+}
+
+pub func take(edits q: SampleQueue): Option[int] {
+    if (q.count == 0) {
+        return None;
+    }
+    let v = q.slots[q.head];
+    q.head = (q.head + 1) % CAP;
+    q.count = q.count - 1;
+    return Some(v);
+}
+
+## A raw slot write, as buggy index arithmetic would do it.
+pub func pokeSlot(edits q: SampleQueue, index: int, mv: int): void {
+    q.slots[index] = mv;
+}
+@@@CODE
+@mode(host.scripted)
+
+from battq import (SampleQueue, put, take, pokeSlot);
+
+var q: SampleQueue;
+for (mv in [3710, 3705, 3699, 3690, 3684]) {
+    let ok = put(edits: q, mv);
+    println(i"put {$ mv $} mV: {$ if (ok) { "queued" } else { "FULL" } $}");
+}
+while (true) {
+    match take(edits: q) {
+        Some(v) => println(i"take -> {$ v $}"),
+        None => { break; }
+    }
+}
+println(i"overflows reported: {$ q.overflows $}");
+
+try {
+    pokeSlot(edits: q, 4, 0);
+} catch (IndexError as e) {
+    println(i"slot 4 of a 4-slot buffer: IndexError ({$ e.message $}), nothing overwritten");
+}
+@@@END
+
+@@@ROW f0c5a409-1d5c-5cd0-bb84-215bf2cc903a
+@@@LOUP_TOPIC breaking circular-list reference cycles before discarding
+@@@CHECK run
+@@@INSTRUCTION
+During review of a circular buffer-of-nodes used for a round-robin load balancer, someone asked whether the ring leaks under ARC when the balancer is reconfigured. Describe the relationship between circular links and memory safety in Loup, and implement a `dismantle()` that makes the old ring collectable.
+@@@EXPLANATION
+A ring of strongly linked nodes is a reference cycle: every node is referenced by its predecessor, so even after the balancer drops its pointer, each node's count stays above zero and ARC never releases the ring. That is a leak, not a safety violation: no node is ever freed while in use. The fix is to break the cycle explicitly before discarding the ring, by walking it once and clearing each `next` link; after that, the nodes are reference-free and are released. `dismantle()` returns how many links it cleared, and the balancer builds a new ring for the new backend set.
+@@@CODE
+@mode(host.scripted)
+
+class Backend {
+    pub let host: string;
+    pub var next: Option[Backend] = None;
+
+    new(host: string) {
+        this.host = host;
+    }
+}
+
+func buildRing(hosts: list[string]): Backend {
+    var nodes: list[Backend] = [];
+    for (h in hosts) {
+        nodes.push(Backend(h));
+    }
+    safe {
+        for (i in 0..nodes.length()) {
+            nodes[i].next = Some(nodes[(i + 1) % nodes.length()]);
+        }
+    }
+    return nodes[0];
+}
+
+safe func dismantle(start: Backend): int {
+    var cleared = 0;
+    var cur = start;
+    while (true) {
+        let nxt = match cur.next {
+            Some(n) => n,
+            None => {
+                break;
+            }
+        };
+        cur.next = None; # break the cycle link by link
+        cleared = cleared + 1;
+        cur = nxt;
+    }
+    return cleared;
+}
+
+func rotate(start: Backend, requests: int): list[string] {
+    var out: list[string] = [];
+    var cur = start;
+    for (i in 0..requests) {
+        out.push(cur.host);
+        cur = cur.next ?? start; # a ring always has a next; start is only a fallback
+    }
+    return out;
+}
+
+var ring = buildRing(["app-1", "app-2", "app-3"]);
+println(i"old ring: {$ rotate(ring, 5) $}");
+var cleared = 0;
+safe {
+    cleared = dismantle(ring);
+}
+
+println(i"dismantled: {$ cleared $} links cleared, ring is now collectable");
+ring = buildRing(["app-4", "app-5"]);
+println(i"new ring: {$ rotate(ring, 5) $}");
+@@@END
+
+@@@ROW f2a4307d-42cf-5c3b-a6bd-6270750b202e
+@@@LOUP_TOPIC edits verb making queue mutation visible at call sites
+@@@CHECK run
+@@@INSTRUCTION
+In review I want to know, from the call site alone, whether a helper can change the retry queue I pass it. Explain how Loup's default `reads` parameters and the `edits` verb relate to memory safety and help manage this, with one helper that only inspects the queue and one that prunes it.
+@@@EXPLANATION
+A parameter without a verb is a read-only borrow: the helper may look at the queue but any mutating call on it is the compile error `E_READS_MUTATION`. A helper that is meant to change the caller's queue declares `edits retries: list[...]`, and the caller must write `edits:` at the call site (`E_VERB_REQUIRED` otherwise). So the call site tells the reviewer which calls can change the queue, and the compiler guarantees the others cannot; no aliasing surprise is possible because the default is read-only. The declarative pruning rule (drop entries older than an age) lives in the `edits` helper.
+@@@CODE
+@mode(host.scripted)
+
+struct Retry {
+    id: string;
+    ageS: int;
+}
+
+## Read-only: no verb; mutating `retries` here would not compile.
+func oldest(retries: list[Retry]): string {
+    var best = retries[0];
+    for (r in retries) {
+        if (r.ageS > best.ageS) {
+            best = r;
+        }
+    }
+    return i"{$ best.id $} ({$ best.ageS $}s)";
+}
+
+## Changes the caller's queue: declared and acknowledged with `edits`.
+func pruneOlderThan(edits retries: list[Retry], maxAgeS: int): int {
+    let before = retries.length();
+    let kept = retries.filter(func(r: Retry) => r.ageS <= maxAgeS);
+    retries.clear();
+    for (r in kept) {
+        retries.push(r);
+    }
+    return before - kept.length();
+}
+
+var queue = [Retry(id = "msg-1", ageS = 30), Retry(id = "msg-2", ageS = 900), Retry(id = "msg-3", ageS = 120),
+             Retry(id = "msg-4", ageS = 4000)];
+println(i"oldest: {$ oldest(queue) $}");                      # cannot change queue
+let dropped = pruneOlderThan(edits: queue, 600);              # visibly can
+println(i"pruned {$ dropped $}, remaining {$ queue.map(func(r: Retry) => r.id) $}");
+@@@END
+
+@@@ROW 13531082-fbbf-5b7b-9715-336af97ba0c8
+@@@LOUP_TOPIC an async job queue with cancellation checked before each run
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of a safe async job queue for a report generator where users can cancel queued reports: cancelled jobs must never start, and a job cancelled while others run is skipped when its turn comes.
+@@@EXPLANATION
+The queue holds job ids in FIFO order and cancellation adds the id to a `set[string]`; the runner checks the set immediately before starting each job, so a cancelled job never starts no matter when it was cancelled, and no job is removed from the middle of the queue (which avoids index bookkeeping bugs). Jobs are `async func` calls awaited one at a time; a job can itself cancel later jobs, as the "quarterly" report does here to supersede the monthly one. The runner reports what ran and what was skipped.
+@@@CODE
+@mode(host.scripted)
+
+var cancelled: set[string] = {};
+
+async func generate(id: string): Task[string] {
+    if (id == "report-quarterly") {
+        cancelled.add("report-monthly");      # supersedes a queued job
+    }
+    return i"{$ id $}.pdf";
+}
+
+async func runQueue(queue: list[string]): Task[void] {
+    var produced: list[string] = [];
+    var skipped: list[string] = [];
+    for (id in queue) {
+        if (cancelled.contains(id)) {
+            skipped.push(id);
+            continue;
+        }
+        produced.push(await generate(id));
+    }
+    println(i"produced {$ produced $}");
+    println(i"skipped {$ skipped $}");
+}
+
+let queue = ["report-daily", "report-quarterly", "report-weekly", "report-monthly", "report-audit"];
+cancelled.add("report-weekly");               # the user cancelled this one
+await runQueue(queue);
+@@@END
+
+@@@ROW 1471e4b9-c5aa-5056-92f5-596fb043a239
+@@@LOUP_TOPIC CAN-bus style arbitration-id priority queue
+@@@CHECK run
+@@@LIB_NAME cantx
+@@@INSTRUCTION
+Show an example of designing the transmit queue of a vehicle gateway that forwards CAN frames: lower arbitration ids must go out first (as on the bus), frames with the same id must keep their order, and the queue must hold at most 16 frames.
+@@@EXPLANATION
+The transmit queue runs in the gateway's CAN firmware, so it is a `@mode(portable)` library (§1-2.4.7) with all storage fixed: arbitration ids, insertion sequence numbers and payloads sit in three `buffer[int, 16]` fields, and the queue can never hold more than 16 frames. `push` inserts each frame in sorted position by id and, for equal ids, after the frames already queued, which reproduces CAN's rule that the lowest id wins arbitration while keeping same-id frames in order. When the queue is full, `push` refuses the frame and increments `overflows`, because silently growing a queue is not an option on the bus. The host harness enqueues a burst, forces one overflow and prints the transmit order.
+@@@LIB
+@mode(portable)
+
+pub const CAP: int = 16;
+
+pub struct TxQueue {
+    pub var id: buffer[int, 16];
+    pub var seq: buffer[int, 16];
+    pub var data: buffer[int, 16];
+    pub var count: int = 0;
+    pub var nextSeq: int = 0;
+    pub var overflows: int = 0;
+}
+
+pub func push(edits q: TxQueue, id: int, data: int): bool {
+    if (q.count == CAP) {
+        q.overflows = q.overflows + 1;
+        return false;
+    }
+    var at = q.count;
+    while (at > 0 and q.id[at - 1] > id) {      # stays after equal ids
+        q.id[at] = q.id[at - 1];
+        q.seq[at] = q.seq[at - 1];
+        q.data[at] = q.data[at - 1];
+        at = at - 1;
+    }
+    q.id[at] = id;
+    q.seq[at] = q.nextSeq;
+    q.data[at] = data;
+    q.nextSeq = q.nextSeq + 1;
+    q.count = q.count + 1;
+    return true;
+}
+
+## Removes the frame that would win arbitration: (id, sequence, data).
+pub func pop(edits q: TxQueue): Option[(int, int, int)] {
+    if (q.count == 0) {
+        return None;
+    }
+    let out = (q.id[0], q.seq[0], q.data[0]);
+    for (i in 1..q.count) {
+        q.id[i - 1] = q.id[i];
+        q.seq[i - 1] = q.seq[i];
+        q.data[i - 1] = q.data[i];
+    }
+    q.count = q.count - 1;
+    return Some(out);
+}
+@@@CODE
+@mode(host.scripted)
+
+from cantx import (TxQueue, push, pop, CAP);
+
+var q: TxQueue;
+let burst = [(0x3A0, 1), (0x120, 2), (0x3A0, 3), (0x080, 4), (0x120, 5)];
+for ((id, data) in burst) {
+    push(edits: q, id, data);
+}
+for (i in 0..CAP) {
+    push(edits: q, 0x7FF, 100 + i);          # fill to the limit
+}
+println(i"queued {$ q.count $}, refused {$ q.overflows $}");
+
+for (k in 0..6) {
+    match pop(edits: q) {
+        Some((id, seq, data)) => println(i"tx id={$ id $} seq={$ seq $} data={$ data $}"),
+        None => println("queue empty"),
+    }
+}
+@@@END
+
+@@@ROW 2e47d119-2467-597d-941a-ea94be88c8ec
+@@@LOUP_TOPIC a mediated bounded hand-off between a producer thread and a consumer thread
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of moving readings from a producer thread to a consumer thread through a bounded queue owned by the main thread, so memory is capped at 8 queued readings and neither thread ever touches the queue directly.
+@@@EXPLANATION
+The main thread owns the queue and mediates: each round it starts a producer thread that returns a burst of readings, admits at most enough of them to keep the queue at 8 (counting the rest as dropped), and then starts a consumer thread on a slice of the queue, which returns what it processed. Readings cross threads only as values returned by `join()` or captured by closures, so the queue cannot be corrupted and its length is a hard memory cap. The output shows queue depth per round never exceeding the bound.
+@@@CODE
+@mode(host.scripted)
+
+let BOUND = 8;
+
+func produceBurst(round: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..(3 + round % 4)) {
+        out.push(round * 100 + i);
+    }
+    return out;
+}
+
+func drainBatch(batch: list[int]): int {
+    return batch.length();                # stands in for processing; reports how many it took
+}
+
+var queue: list[int] = [];
+var dropped = 0;
+var consumed = 0;
+for (round in 0..6) {
+    let burst = Thread.spawnWith(func() => produceBurst(round)).join();
+    for (r in burst) {
+        if (queue.length() < BOUND) {
+            queue.push(r);
+        } else {
+            dropped = dropped + 1;
+        }
+    }
+    let depth = queue.length();
+    let take = queue[:3];
+    queue = queue[3:];
+    consumed = consumed + Thread.spawnWith(func() => drainBatch(take)).join();
+    println(i"round {$ round $}: depth {$ depth $}/{$ BOUND $} before consume, {$ queue.length() $} after");
+}
+println(i"consumed {$ consumed $}, dropped {$ dropped $}");
+@@@END

@@ -1,0 +1,1628 @@
+@@@ROW f9e8dbc5-dcec-5883-a93d-4ec718b90454
+@@@LOUP_TOPIC bucket queue (list of FIFO lists indexed by priority) processed per bucket on threads
+@@@CHECK run
+@@@INSTRUCTION
+Teach me the bucket queue: an array of FIFO lists indexed by a small integer priority. When priorities are small integers (say 0 to 3), why is it faster than a heap, and how would I implement one in Loup and process each bucket's items on its own thread?
+@@@EXPLANATION
+A bucket queue keeps one FIFO list per priority level; push appends to `buckets[p]` and pop takes from the lowest non-empty bucket, advancing that bucket's head index instead of shifting its elements. With a handful of levels both operations are O(1) (plus a short scan of the levels), there is no comparator and no sifting, and FIFO order within a level comes for free, which a heap does not give you. Here `buckets` is a `list[list[string]]`; each bucket is a value, so it can be handed to a thread as-is, processed, and the results collected in priority order. This is the low-level structure behind many schedulers and Dijkstra variants with small integer weights.
+@@@CODE
+@mode(host.scripted)
+
+let LEVELS = 4;
+var buckets: list[list[string]] = [];
+var heads: list[int] = [];             # next unread position in each bucket
+for (i in 0..LEVELS) {
+    buckets.push([]);
+    heads.push(0);
+}
+
+func push(priority: int, item: string): void {
+    buckets[priority].push(item);
+}
+
+func popLowest(): Option[string] {
+    for (p in 0..LEVELS) {
+        if (heads[p] < buckets[p].length()) {
+            let item = buckets[p][heads[p]];
+            heads[p] = heads[p] + 1;
+            return Some(item);
+        }
+    }
+    return None;
+}
+
+for ((p, job) in [(2, "reindex"), (0, "page-oncall"), (3, "cleanup"), (0, "failover"), (1, "deploy")]) {
+    push(p, job);
+}
+println(i"next job: {$ popLowest() ?? "-" $}");
+
+var handles: list[ThreadHandle[string]] = [];
+for (p in 0..LEVELS) {
+    let items = buckets[p][heads[p]:];
+    handles.push(Thread.spawnWith(func() => i"p{$ p $}: {$ items.length() $} job(s) {$ items $}"));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW fb6ba336-8446-5d77-bdea-783ceabf2826
+@@@LOUP_TOPIC sorted singly linked timer list with O(1) pop-min
+@@@CHECK run
+@@@INSTRUCTION
+Explain the trade-off of keeping a web server's request timers in a sorted singly linked list: O(n) insert but O(1) access to the earliest deadline. Design it at a low level in Loup and show when it beats a heap.
+@@@EXPLANATION
+A sorted linked list keeps the earliest deadline at the head, so checking "has anything expired?" and removing the expired timer are O(1); the cost moves to insertion, which walks to the right position, O(n) in the worst case. Most server timeouts are scheduled with the same duration, so new deadlines are usually the latest and land at the tail; keeping a tail reference makes that common case O(1) too, which is why some event loops prefer this structure over a heap for uniform timeouts. Nodes are class instances linked with `Option` fields; the program counts how many links each insertion walked.
+@@@CODE
+@mode(host.scripted)
+
+class TimerNode {
+    pub let deadline: int;
+    pub let reqId: string;
+    pub var next: Option[TimerNode] = None;
+
+    new(deadline: int, reqId: string) {
+        this.deadline = deadline;
+        this.reqId = reqId;
+    }
+}
+
+class TimerList {
+    var head: Option[TimerNode] = None;
+    var tail: Option[TimerNode] = None;
+    pub var walked: int = 0;
+
+    pub modifier func schedule(deadline: int, reqId: string): void {
+        let n = TimerNode(deadline, reqId);
+        let first = match this.head {
+            Some(h) => h,
+            None => {
+                this.head = Some(n);
+                this.tail = Some(n);
+                return;
+            }
+        };
+        let last = this.tail ?? first;
+        if (deadline >= last.deadline) {
+            # common case: O(1) append
+            safe {
+                last.next = Some(n);
+            }
+            this.tail = Some(n);
+            return;
+        }
+        if (deadline < first.deadline) {
+            safe {
+                n.next = this.head;
+            }
+            this.head = Some(n);
+            return;
+        }
+        var prev = first;
+        while (true) {
+            match prev.next {
+                Some(nx) => {
+                    if (nx.deadline > deadline) {
+                        break;
+                    }
+                    prev = nx;
+                    this.walked = this.walked + 1;
+                }
+                None => {
+                    break;
+                }
+            }
+        }
+        safe {
+            n.next = prev.next;
+            prev.next = Some(n);
+        }
+    }
+
+    pub modifier func expire(now: int): list[string] {
+        var out: list[string] = [];
+        while (true) {
+            match this.head {
+                Some(h) => {
+                    if (h.deadline > now) {
+                        break;
+                    }
+                    out.push(h.reqId);
+                    this.head = h.next;
+                }
+                None => {
+                    this.tail = None;
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+let timers = TimerList();
+safe {
+    for (i in 0..6) {
+        timers.schedule(100 + i * 10, i"req-{$ i $}"); # uniform timeouts: tail appends
+    }
+    timers.schedule(125, "req-slow-upload"); # one out-of-order insert
+    println(i"expired at t=130: {$ timers.expire(130) $}");
+    println(i"expired at t=200: {$ timers.expire(200) $}");
+}
+
+println(i"links walked for 7 inserts: {$ timers.walked $}");
+@@@END
+
+@@@ROW 09c673d5-43b5-5e04-9883-058f5805ccc6
+@@@LOUP_TOPIC list-backed queues versus per-element node objects for parallel batching
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of a parallel log-shipping job, someone replaced a node-based linked queue with a list[T] queue and claims it's faster. Explain how that choice contributes to performance in Loup, especially when the queue is split into batches for threads.
+@@@EXPLANATION
+A `list[T]` stores elements contiguously as values: no object per element, no reference count updates when walking it, and slicing it into thread batches is a single operation (`items[a:b]`) that produces values a closure can capture. A node-based queue allocates one reference-counted object per element and must be walked link by link to split it, after which the pieces still share node objects. The program builds the same 3,000-entry queue both ways, counts node objects created, and shows that the list version splits into four batches with four slices while the linked version needs a full walk.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (sum);
+
+var nodeObjects = 0;
+
+class Node {
+    pub let line: string;
+    pub var next: Option[Node] = None;
+
+    new(line: string) {
+        this.line = line;
+        nodeObjects = nodeObjects + 1;
+    }
+}
+
+func ship(batch: list[string]): int {
+    var bytes = 0;
+    for (l in batch) {
+        bytes = bytes + l.length();
+    }
+    return bytes;
+}
+
+# Linked queue: one object per entry, splitting means walking.
+var head: Option[Node] = None;
+var tail: Option[Node] = None;
+for (i in 0..3000) {
+    let n = Node(i"level=info seq={$ i $}");
+    match tail {
+        Some(t) => {
+            safe {
+                t.next = Some(n);
+            }
+        }
+        None => {
+            head = Some(n);
+        }
+    }
+    tail = Some(n);
+}
+
+var walked: list[string] = [];
+var cur = head;
+while (true) {
+    match cur {
+        Some(n) => {
+            walked.push(n.line);
+            cur = n.next;
+        }
+        None => {
+            break;
+        }
+    }
+}
+
+# List queue: contiguous values, split by slicing.
+var queue: list[string] = [];
+for (i in 0..3000) {
+    queue.push(i"level=info seq={$ i $}");
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (k in 0..4) {
+    let batch = queue[k * 750:(k + 1) * 750];
+    handles.push(Thread.spawnWith(func() => ship(batch)));
+}
+
+let shipped: list[int] = [h.join() for h in handles];
+let total = sum(shipped);
+println(i"linked: {$ nodeObjects $} node objects, {$ walked.length() $} links followed before batching");
+println(i"list: 0 per-entry objects, 4 slices, {$ total $} bytes shipped (same as walked: "
+    + i"{$ ship(walked) == total $})");
+@@@END
+
+@@@ROW 167ab106-2c65-5fde-ad0d-a9d84f24c0b8
+@@@LOUP_TOPIC Option-returning poll for explicit empty-queue handling
+@@@CHECK run
+@@@INSTRUCTION
+How does making `poll()` return Option[T] instead of throwing on an empty queue contribute to reliable, imperative incident handling in production? Show an on-call paging queue in Loup where the empty case is handled explicitly in the main loop.
+@@@EXPLANATION
+When `poll()` returns `Option[Incident]`, an empty queue is an ordinary value the imperative loop must handle: the compiler rejects using the result as an `Incident` until the code has matched `None` or supplied a default. Nothing is thrown, so there is no hidden control flow in the hot loop and no risk that an uncaught exception from an empty queue takes the pager down at 3 a.m. The loop below polls on every tick, pages when there is work and logs an idle tick otherwise, with each branch visible in the code.
+@@@CODE
+@mode(host.scripted)
+
+struct Incident {
+    id: int;
+    service: string;
+    sev: int;
+}
+
+class PagingQueue {
+    var items: list[Incident] = [];
+    var head: int = 0;
+
+    pub modifier func report(i: Incident): void {
+        this.items.push(i);
+    }
+
+    pub modifier func poll(): Option[Incident] {
+        if (this.head >= this.items.length()) {
+            return None;
+        }
+        this.head = this.head + 1;
+        return Some(this.items[this.head - 1]);
+    }
+}
+
+let q = PagingQueue();
+var idleTicks = 0;
+safe {
+    q.report(Incident(id = 4401, service = "checkout", sev = 1));
+    q.report(Incident(id = 4402, service = "search", sev = 3));
+    for (tick in 0..4) {
+        match q.poll() {
+            Some(inc) => println(i"tick {$ tick $}: page on-call for #{$ inc.id $} {$ inc.service $} (sev "
+                + i"{$ inc.sev $})"),
+            None => {
+                idleTicks = idleTicks + 1;
+                println(i"tick {$ tick $}: queue empty, nothing to page");
+            }
+        }
+    }
+}
+println(i"idle ticks: {$ idleTicks $}");
+@@@END
+
+@@@ROW 19ceb458-2cdb-5160-a800-c7de05ea4cbb
+@@@LOUP_TOPIC PriorityQueue as the frontier in Dijkstra's shortest paths
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a ready-made priority queue lets you design graph algorithms at a high level instead of managing ordering by hand. Use Dijkstra's shortest paths over a small data-centre network topology in Loup with structures.priority_queue.
+@@@EXPLANATION
+Dijkstra's algorithm needs one capability: repeatedly take the unsettled node with the smallest tentative distance. `PriorityQueue[Hop]` (a struct of distance and node) with a comparator on the distance provides exactly that, so the algorithm reads like its textbook description: pop the closest node, skip it if already settled, relax its edges by pushing improved distances. Stale entries are left in the heap and skipped on pop (lazy deletion), which avoids needing a decrease-key operation. The topology is a `dict[string, list[(string, int)]]` of link latencies in microseconds.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+
+let links: dict[string, list[(string, int)]] = {
+    "edge-a": [("spine-1", 40), ("spine-2", 70)],
+    "spine-1": [("leaf-db", 90), ("spine-2", 10)],
+    "spine-2": [("leaf-db", 30), ("leaf-cache", 25)],
+    "leaf-db": [],
+    "leaf-cache": [("leaf-db", 5)],
+};
+
+struct Hop {
+    dist: int;
+    node: string;
+}
+
+func shortest(source: string): dict[string, int] {
+    var dist: dict[string, int] = {};
+    var settled: set[string] = {};
+    let frontier = PriorityQueue[Hop](func(a: Hop, b: Hop) => a.dist - b.dist);
+    safe {
+        frontier.push(Hop(dist = 0, node = source));
+        while (not frontier.isEmpty()) {
+            let hop = frontier.pop();
+            let d = hop.dist;
+            let node = hop.node;
+            if (settled.contains(node)) {
+                continue;
+            }
+            settled.add(node);
+            dist[node] = d;
+            for ((next, w) in links.get(node) ?? []) {
+                if (not settled.contains(next)) {
+                    frontier.push(Hop(dist = d + w, node = next));
+                }
+            }
+        }
+    }
+    return dist;
+}
+
+for ((node, us) in shortest("edge-a").entries()) {
+    println(i"edge-a -> {$ node $}: {$ us $} us");
+}
+@@@END
+
+@@@ROW 1c8e61d8-857b-5a29-898e-9a7bdf9b216c
+@@@LOUP_TOPIC order-preserving parallel map over a queue with chunk and flatten
+@@@CHECK run
+@@@INSTRUCTION
+For a Loup library function `parallelMap(queue, f, workers)`, explain how standard collection helpers make the idiomatic version short and order-preserving, and why order preservation matters to library users. Demonstrate with a queue of postal codes to geocode.
+@@@EXPLANATION
+Splitting the queue with `system.collections.chunk` keeps elements contiguous, each thread maps its chunk with the list's own `map`, and joining the handles in creation order followed by `system.collections.flatten` reassembles the results exactly in input order. Library users can then zip inputs with outputs without carrying indices, which is the property most callers silently rely on. The function is generic over `T` and `U`, so the same helper serves any element type; the closure captures only its chunk and the mapping function.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (chunk, flatten, zip);
+from system.text import (parseInt);
+
+func parallelMap[T, U](queue: list[T], f: fn(T): U, workers: int): list[U] {
+    if (queue.length() == 0) {
+        let none: list[U] = [];
+        return none;
+    }
+    let size = (queue.length() + workers - 1) // workers;
+    var handles: list[ThreadHandle[list[U]]] = [];
+    for (part in chunk(queue, size)) {
+        handles.push(Thread.spawnWith(func() => part.map(f)));
+    }
+    var pieces: list[list[U]] = [];
+    for (h in handles) {
+        pieces.push(h.join());
+    }
+    return flatten(pieces);
+}
+
+func geocode(postcode: string): string {
+    let n = parseInt(postcode[:4]).unwrap_or(0);
+    return i"({$ 50 + n % 4 $}.{$ n % 97 $}, {$ 3 + n % 5 $}.{$ n % 89 $})";
+}
+
+let codes = ["1012 AB", "3511 LX", "9711 CK", "2511 BT", "6211 LK"];
+let coords = parallelMap(codes, geocode, 3);
+for ((code, c) in zip(codes, coords)) {
+    println(i"{$ code $} -> {$ c $}");
+}
+@@@END
+
+@@@ROW 1cf1cbd6-55f6-560c-863b-3e23feb472ee
+@@@LOUP_TOPIC per-thread local outboxes merged after join (no shared queue contention)
+@@@CHECK run
+@@@INSTRUCTION
+Explain how designing with per-thread local queues, merged at the end, contributes to performance compared with one shared queue that every thread appends to. Illustrate with a web crawler where each worker discovers new links.
+@@@EXPLANATION
+A single shared queue becomes a serialization point: every append from every thread has to be synchronized, so threads queue up behind each other (and in Loup a plain class instance cannot even be captured by a thread body, since classes are not implicitly Sendable, Vol 2 §2-1.8.1). Giving each worker its own local list removes all contention while the work runs; the owner merges the lists once after `join()`, and the merge can also deduplicate. In a Loup script the local list is simply a value the closure builds and returns, so the design costs nothing and is deterministic. The demo has three workers discover links and the main thread merges and deduplicates them into the next crawl frontier.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (flatten, distinct);
+
+func crawl(page: string): list[string] {
+    var outbox: list[string] = [];           # thread-local, no locking
+    for (i in 1..4) {
+        outbox.push(i"{$ page $}/link{$ i $}");
+    }
+    outbox.push("/about");                   # every page links here
+    return outbox;
+}
+
+let frontier = ["/docs", "/blog", "/shop"];
+var handles: list[ThreadHandle[list[string]]] = [];
+for (p in frontier) {
+    handles.push(Thread.spawnWith(func() => crawl(p)));
+}
+
+let outboxes: list[list[string]] = [h.join() for h in handles];
+let discovered = flatten(outboxes);
+let next = distinct(discovered);              # keeps the first occurrence, in join order
+println(i"{$ discovered.length() $} links discovered, {$ next.length() $} unique queued for the next round");
+println(next[:5]);
+@@@END
+
+@@@ROW 1e1bc6f2-b133-517e-a2d7-0e21fc55bd6c
+@@@LOUP_TOPIC bounded queue backpressure bounding memory in a pipeline
+@@@CHECK run
+@@@INSTRUCTION
+How does a bounded queue with backpressure contribute to scalability when memory is limited? Orchestrate a two-stage pipeline in Loup where the producer is three times faster than the consumer, and compare the maximum queue depth with and without a bound.
+@@@EXPLANATION
+Without a bound, a fast producer simply piles items into the queue and its depth grows with the input size, so memory, not throughput, becomes the limit. With a bound, the producer checks the queue length before producing and waits (here: skips its turn) when the queue is full, so the pipeline runs at the consumer's pace and memory stays at a fixed ceiling no matter how large the input is. The simulation advances both stages tick by tick and reports the high-water mark of each configuration for 300 items.
+@@@CODE
+@mode(host.scripted)
+
+func simulate(total: int, bound: int): (int, int) {
+    var queue: list[int] = [];
+    var produced = 0;
+    var consumed = 0;
+    var highWater = 0;
+    var ticks = 0;
+    while (consumed < total) {
+        ticks = ticks + 1;
+        for (k in 0..3) {                              # producer: 3 items per tick
+            if (produced < total and (bound == 0 or queue.length() < bound)) {
+                queue.push(produced);
+                produced = produced + 1;
+            }
+        }
+        if (queue.length() > highWater) {
+            highWater = queue.length();
+        }
+        if (queue.length() > 0) {                      # consumer: 1 item per tick
+            queue.remove(0);
+            consumed = consumed + 1;
+        }
+    }
+    return (highWater, ticks);
+}
+
+let (freeDepth, freeTicks) = simulate(300, 0);
+let (boundDepth, boundTicks) = simulate(300, 16);
+println(i"unbounded: peak depth {$ freeDepth $} items, {$ freeTicks $} ticks");
+println(i"bound 16:  peak depth {$ boundDepth $} items, {$ boundTicks $} ticks");
+@@@END
+
+@@@ROW 292a839f-6376-5a98-b5cb-a517d691319a
+@@@LOUP_TOPIC concise queue processing with partition and slicing
+@@@CHECK run
+@@@INSTRUCTION
+Refactor a CLI's retry logic for failed uploads into something concise: it walks the pending queue, uploads what it can, and must keep only the failures for the next run. Explain how Loup's collection helpers make the concise version as clear as the loop it replaces.
+@@@EXPLANATION
+`system.collections.partition(xs, pred)` splits a list into the items that satisfy a predicate and those that don't in one pass, returning a tuple that destructures straight into two names. Applied to the queue, "upload what you can, keep the rest" becomes one line, and the remaining queue is just the second half of the tuple. Because lists are values, the original queue is untouched until you rebind it, which keeps the refactor easy to reason about. The program shows the before loop and the after line producing the same result.
+@@@CODE
+@mode(host.scripted)
+
+from system.collections import (partition);
+
+func upload(file: string): bool {
+    return not file.endsWith(".tmp") and file.length() < 14;
+}
+
+let pending = ["a.jpg", "notes.tmp", "b.png", "very-long-name.mov", "c.gif"];
+
+# Before: a manual loop with two accumulators.
+var doneLoop: list[string] = [];
+var retryLoop: list[string] = [];
+for (f in pending) {
+    if (upload(f)) {
+        doneLoop.push(f);
+    } else {
+        retryLoop.push(f);
+    }
+}
+
+# After: one call.
+let (done, retry) = partition(pending, upload);
+
+println(i"uploaded {$ done $}");
+println(i"keep for next run {$ retry $}");
+println(i"same as loop: {$ done.join(",") == doneLoop.join(",") and retry.join(",") == retryLoop.join(",") $}");
+@@@END
+
+@@@ROW 36566e3c-6588-59d8-87bb-3c99b2b08b97
+@@@LOUP_TOPIC modifier/safe marking that makes queue mutations visible in review
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's `modifier` methods and `safe { }` blocks help a reviewer manage state changes in imperative queue code? Show a ticket-triage queue where every place that changes the queue is marked, and explain what the compiler rejects if a mark is missing.
+@@@EXPLANATION
+A method that writes a field of the queue object must be declared `modifier`, and every call to a `modifier` method on a shared object must sit in a `safe { }` block or a `safe func` (§3-2.4.11–12). For a reviewer that means every mutation of the triage queue is findable by searching for `safe`, while read-only methods such as `size()` can be called anywhere. Leaving out `modifier` on `assign` is `E_MODIFIER_REQUIRED`, and calling it outside `safe` is `E_SAFE_CONTEXT_REQUIRED`; both are compile errors, so unmarked mutation cannot slip in. The program performs reads and marked writes side by side.
+@@@CODE
+@mode(host.scripted)
+
+class TriageQueue {
+    var tickets: list[string] = [];
+    pub var assigned: dict[string, string] = {};
+
+    pub modifier func add(ticket: string): void {
+        this.tickets.push(ticket);
+    }
+
+    pub modifier func assign(agent: string): Option[string] {
+        if (this.tickets.length() == 0) {
+            return None;
+        }
+        let t = this.tickets.remove(0);
+        this.assigned[t] = agent;
+        return Some(t);
+    }
+
+    pub func size(): int {                     # read-only: no mark needed
+        return this.tickets.length();
+    }
+}
+
+let q = TriageQueue();
+println(i"open tickets: {$ q.size() $}");      # reads can happen anywhere
+
+safe {                                           # every write is inside a safe block
+    q.add("SUP-101 login loop");
+    q.add("SUP-102 invoice missing");
+    q.add("SUP-103 slow export");
+    q.assign("maria");
+    q.assign("kenji");
+}
+# q.assign("maria");   # outside safe: error[E_SAFE_CONTEXT_REQUIRED]
+println(i"open tickets: {$ q.size() $}, assigned: {$ q.assigned $}");
+@@@END
+
+@@@ROW 4ef7f660-ab45-56e9-9bba-d31d97db276c
+@@@LOUP_TOPIC immutable queue snapshots scanned by threads without locks
+@@@CHECK run
+@@@INSTRUCTION
+Our order book keeps a queue of resting orders and several monitoring threads scan it for stale entries. Explain how taking an immutable snapshot of the queue makes those scans thread-safe in Loup, and how snapshotting once (rather than per thread) keeps it cheap.
+@@@EXPLANATION
+A `list[Order]` of structs is a value; binding it to `snapshot` freezes what the monitors see, so the trading loop can keep modifying its own queue without any monitor observing a half-applied change. All three threads capture the same snapshot value; the language permits an implementation to share that storage copy-on-write instead of copying the orders (§1-10.3), though it does not promise it. Taking the snapshot once per monitoring cycle instead of once per thread keeps the cost to one logical copy. The program mutates the live queue after the snapshot and shows the monitors' consistent view.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    id: int;
+    side: string;
+    ageMs: int;
+}
+
+var live: list[Order] = [];
+for (i in 0..12) {
+    live.push(Order(id = 900 + i, side = if (i % 2 == 0) { "buy" } else { "sell" }, ageMs = i * 450));
+}
+
+let snapshot = live;                          # one snapshot per monitoring cycle
+
+func stale(orders: list[Order], side: string, limitMs: int): string {
+    let old = orders.filter(func(o: Order) => o.side == side and o.ageMs > limitMs);
+    return i"{$ side $}: {$ old.length() $} stale of {$ orders.length() $}";
+}
+
+let monitors = [
+    Thread.spawnWith(func() => stale(snapshot, "buy", 3000)),
+    Thread.spawnWith(func() => stale(snapshot, "sell", 3000)),
+    Thread.spawnWith(func() => stale(snapshot, "buy", 1000)),
+];
+
+live.clear();                                  # the trading loop moves on
+live.push(Order(id = 999, side = "buy", ageMs = 0));
+
+for (m in monitors) {
+    println(m.join());
+}
+println(i"live queue now has {$ live.length() $} order(s)");
+@@@END
+
+@@@ROW 5a9f4d21-25d2-53ef-b177-fdaca0faf678
+@@@LOUP_TOPIC accepting Iterable[T] so functions work with any queue type
+@@@CHECK run
+@@@INSTRUCTION
+In review, a helper that summarises pending work was declared to take `list[Task]`, so it couldn't accept our custom linked queue. Explain how Loup's Iterable interface makes such helpers extensible across queue implementations, and show the fix.
+@@@EXPLANATION
+Declaring the parameter as `Iterable[Task]` instead of `list[Task]` lets the helper accept any queue class that implements `iter()` returning an `Iterator[Task]`. A plain list is handed over through a tiny `ListView` adapter, so the helper only ever deals with `Iterable[Task]` objects that expose the same iterator class. Adding a new queue implementation then never requires touching the helpers that consume queues, which is the extensibility the reviewer was after. The custom queue below implements `Iterable[Task]` with a small iterator class; the same `summarise` function receives a list and the custom queue.
+@@@CODE
+@mode(host.scripted)
+
+struct Task {
+    name: string;
+    minutes: int;
+}
+
+class TaskQueueIterator implements Iterator[Task] {
+    let items: list[Task];
+    var i: int;
+    new(items: list[Task], start: int) {
+        this.items = items;
+        this.i = start;
+    }
+    pub modifier func next(): Option[Task] {
+        if (this.i >= this.items.length()) {
+            return None;
+        }
+        this.i = this.i + 1;
+        return Some(this.items[this.i - 1]);
+    }
+}
+
+## A queue that has already consumed `head` items.
+class ConsumingQueue implements Iterable[Task] {
+    var items: list[Task];
+    var head: int = 0;
+    new(items: list[Task]) {
+        this.items = items;
+    }
+
+    pub modifier func take(): void {
+        this.head = this.head + 1;
+    }
+
+    pub func iter(): Iterator[Task] {
+        return TaskQueueIterator(this.items, this.head);
+    }
+}
+
+## Adapter: presents a plain list through the same iterator class as the queue.
+class ListView implements Iterable[Task] {
+    let items: list[Task];
+    new(items: list[Task]) {
+        this.items = items;
+    }
+
+    pub func iter(): Iterator[Task] {
+        return TaskQueueIterator(this.items, 0);
+    }
+}
+
+func summarise(work: Iterable[Task]): string {
+    var n = 0;
+    var total = 0;
+    for (t in work) {
+        n = n + 1;
+        total = total + t.minutes;
+    }
+    return i"{$ n $} tasks, {$ total $} min";
+}
+
+let tasks = [Task(name = "review PR", minutes = 30), Task(name = "fix flaky test", minutes = 45),
+             Task(name = "write docs", minutes = 20)];
+let q = ConsumingQueue(tasks);
+safe { q.take(); }
+println(i"list via view:   {$ summarise(ListView(tasks)) $}");
+println(i"consuming queue: {$ summarise(q) $}");
+@@@END
+
+@@@ROW 65984f6a-3def-5d05-adf9-23edd5a9f9f3
+@@@LOUP_TOPIC sliding-window rate limiter over a timestamp queue
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a queue of timestamps implements a sliding-window rate limiter for a web server, and wrap it imperatively in a Loup class that allows at most 3 requests per client per 10 seconds.
+@@@EXPLANATION
+For each client, keep a FIFO of the timestamps of its accepted requests. On a new request, drop timestamps older than the window from the front (they are always the oldest, which is why a queue fits), then accept only if fewer than the limit remain, and push the new timestamp. Each timestamp is pushed and popped once, so the cost per request is amortized O(1), and memory per client is bounded by the limit. The class wraps a `dict[string, list[int]]` and is driven by a simulated clock.
+@@@CODE
+@mode(host.scripted)
+
+class SlidingLimiter {
+    var windows: dict[string, list[int]] = {};
+    let limit: int;
+    let windowS: int;
+
+    new(limit: int, windowS: int) {
+        this.limit = limit;
+        this.windowS = windowS;
+    }
+
+    pub modifier func allow(client: string, now: int): bool {
+        var q = this.windows.get(client) ?? [];
+        while (q.length() > 0 and q[0] <= now - this.windowS) {
+            q.remove(0);                        # expired: oldest first
+        }
+        let ok = q.length() < this.limit;
+        if (ok) {
+            q.push(now);
+        }
+        this.windows[client] = q;
+        return ok;
+    }
+}
+
+let limiter = SlidingLimiter(3, 10);
+let traffic = [(0, "10.1.1.1"), (1, "10.1.1.1"), (2, "10.1.1.1"), (3, "10.1.1.1"), (4, "10.2.2.2"),
+               (11, "10.1.1.1"), (12, "10.1.1.1"), (13, "10.1.1.1")];
+safe {
+    for ((t, ip) in traffic) {
+        let verdict = if (limiter.allow(ip, t)) { "200" } else { "429" };
+        println(i"t={$ t $}s {$ ip $} -> {$ verdict $}");
+    }
+}
+@@@END
+
+@@@ROW 65d6b219-832b-55a3-b1aa-c7421e9aec49
+@@@LOUP_TOPIC k-way merge of thread-sorted shards with a PriorityQueue
+@@@CHECK run
+@@@INSTRUCTION
+How do a declarative sort key plus a priority-queue k-way merge let threads optimize a large sort? Explain with sorting customer events by (tier, timestamp): each thread sorts one shard, and a heap merges the sorted shards.
+@@@EXPLANATION
+The ordering is declared once as a comparator built from the key (tier first, then timestamp), and every stage reuses it: each thread sorts its shard with `sort(cmp)` independently, and the merge uses a `PriorityQueue` holding the current head of each shard. Popping the smallest head and pushing that shard's next element merges k sorted lists in O(n log k), so the expensive sorting runs in parallel and the merge is cheap. Shards are values captured by the threads; the merge happens on the main thread.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+
+struct Event {
+    tier: int;
+    ts: int;
+    customer: string;
+}
+
+func cmp(a: Event, b: Event): int {
+    if (a.tier != b.tier) {
+        return a.tier - b.tier;
+    }
+    return a.ts - b.ts;
+}
+
+func sortShard(shard: list[Event]): list[Event] {
+    var s = shard; # a list is a value: sorting s leaves the caller's shard alone
+    s.sort(cmp);
+    return s;
+}
+
+var all: list[Event] = [];
+for (i in 0..12) {
+    all.push(Event(tier = (i * 7) % 3, ts = 1000 - i * 37, customer = i"c{$ i $}"));
+}
+
+let shards = [all[0:4], all[4:8], all[8:12]];
+var handles: list[ThreadHandle[list[Event]]] = [];
+for (s in shards) {
+    handles.push(Thread.spawnWith(func() => sortShard(s)));
+}
+
+var sorted: list[list[Event]] = [];
+for (h in handles) {
+    sorted.push(h.join());
+}
+
+# Heap entries: the event plus which shard and position it came from.
+struct Head {
+    ev: Event;
+    shard: int;
+    pos: int;
+}
+
+let heap = PriorityQueue[Head](func(a: Head, b: Head) => cmp(a.ev, b.ev));
+var merged: list[string] = [];
+safe {
+    for (k in 0..sorted.length()) {
+        heap.push(Head(ev = sorted[k][0], shard = k, pos = 0));
+    }
+    while (not heap.isEmpty()) {
+        let h = heap.pop();
+        merged.push(i"{$ h.ev.tier $}/{$ h.ev.ts $}");
+        if (h.pos + 1 < sorted[h.shard].length()) {
+            heap.push(Head(ev = sorted[h.shard][h.pos + 1], shard = h.shard, pos = h.pos + 1));
+        }
+    }
+}
+
+println(merged.join(" "));
+@@@END
+
+@@@ROW 81b64da2-c956-5b3b-aea3-d367be840c82
+@@@LOUP_TOPIC validated ring buffer for a tail -n CLI
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a ring buffer gives a `tail -n` command constant memory regardless of file size, and how validating the `-n` argument and the buffer's indices up front prevents subtle bugs. Implement it at a low level in Loup.
+@@@EXPLANATION
+To print the last n lines you only ever need n lines in memory: write each line into slot `count % n` of an n-slot ring and, at the end, read the ring starting at the oldest slot. Memory is n strings whatever the input length. Validation matters at both ends: `n` must be parsed as a positive integer (`parseInt` returns a `Result`, and 0 or negative values are rejected before allocating), and the read-out must start at the oldest slot only when the ring has wrapped, otherwise at 0. The program runs the command on a 1,000-line input and on bad arguments.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func tail(lines: list[string], nArg: string): Result[list[string], string] {
+    let n = match parseInt(nArg) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(i"tail: invalid number of lines: '{$ nArg $}'");
+        }
+    };
+    if (n <= 0) {
+        return Err(i"tail: number of lines must be positive, got {$ n $}");
+    }
+    var ring: list[string] = [];
+    for (i in 0..n) {
+        ring.push("");
+    }
+    var count = 0;
+    for (l in lines) {
+        ring[count % n] = l;
+        count = count + 1;
+    }
+    let kept = if (count < n) {
+        count
+    } else {
+        n
+    };
+    let start = if (count < n) {
+        0
+    } else {
+        count % n
+    };
+    var out: list[string] = [];
+    for (i in 0..kept) {
+        out.push(ring[(start + i) % n]);
+    }
+    return Ok(out);
+}
+
+var input: list[string] = [];
+for (i in 1..1001) {
+    input.push(i"line {$ i $}");
+}
+
+for (arg in ["3", "0", "x5"]) {
+    match tail(input, arg) {
+        Ok(out) => println(i"-n {$ arg $}: {$ out $}"),
+        Err(msg) => println(msg),
+    }
+}
+
+println(i"short input: {$ tail(["only", "two"], "5").unwrap_or([]) $}");
+@@@END
+
+@@@ROW 9de5e66a-2bb9-5ce0-97cd-eb79057e89c8
+@@@LOUP_TOPIC fixed-size binary records as compact queue messages between threads
+@@@CHECK run
+@@@INSTRUCTION
+Explain how encoding queue messages as fixed-size binary records (instead of a list of objects) helps when worker threads exchange many small messages, and implement a byte-record queue in Loup that workers fill and the main thread decodes.
+@@@EXPLANATION
+A fixed-size record (here 6 bytes: a 2-byte sensor id and a 4-byte reading) can be appended to a `ByteWriter` with no per-message object and decoded by position: message k starts at byte `6 * k`. Each worker encodes its messages into its own writer and returns a single `bytes` value, an immutable value that crosses `join()` without sharing anything; the main thread can index straight into it without parsing delimiters. Compared with a `list` of structs, the queue is one compact buffer whose size is known exactly.
+@@@CODE
+@mode(host.scripted)
+
+from io.streams import (ByteWriter);
+
+let REC = 6;
+
+func encode(sensorBase: int, count: int): bytes {
+    let w = ByteWriter();
+    safe {
+        for (i in 0..count) {
+            let id = sensorBase + i;
+            let reading = 100000 + id * 13;
+            w.writeByte(id // 256);
+            w.writeByte(id % 256);
+            w.writeByte((reading >> 24) & 255);
+            w.writeByte((reading >> 16) & 255);
+            w.writeByte((reading >> 8) & 255);
+            w.writeByte(reading & 255);
+        }
+    }
+    return w.toBytes();
+}
+
+func decodeAt(q: bytes, k: int): (int, int) {
+    let o = k * REC;
+    let id = q[o] * 256 + q[o + 1];
+    let reading = (q[o + 2] << 24) | (q[o + 3] << 16) | (q[o + 4] << 8) | q[o + 5];
+    return (id, reading);
+}
+
+let workers = [Thread.spawnWith(func() => encode(1000, 4)), Thread.spawnWith(func() => encode(2000, 3))];
+for (w in workers) {
+    let q = w.join();
+    let n = q.length() // REC;
+    let (firstId, firstVal) = decodeAt(q, 0);
+    let (lastId, lastVal) = decodeAt(q, n - 1);
+    println(i"{$ n $} records in {$ q.length() $} bytes: first {$ firstId $}={$ firstVal $}, last "
+        + i"{$ lastId $}={$ lastVal $}");
+}
+@@@END
+
+@@@ROW 9f73c0e6-24e2-5381-af5c-251da3edcf73
+@@@LOUP_TOPIC capacity invariants and high-water marks on a fixed queue
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-budgeted controller, how does giving a queue a fixed capacity plus invariant checks contribute to validating that the system never exceeds its budget? Show a Loup queue that tracks its high-water mark and refuses to be configured over budget.
+@@@EXPLANATION
+A fixed capacity turns "how much memory can the queue use?" into a number you can check at construction: the constructor computes `capacity * bytesPerItem` and throws `ValueError` if it exceeds the budget, so a misconfiguration fails at startup instead of under load. During operation the queue records its high-water mark, and a `check()` method validates the invariants (`0 <= size <= capacity`, high-water at most capacity) that tests and debug builds can call after every operation. The demo runs a burst, reports the mark, and tries an over-budget configuration.
+@@@CODE
+@mode(host.scripted)
+
+class BudgetQueue {
+    var items: list[int] = [];
+    let capacity: int;
+    pub var highWater: int = 0;
+    pub var refused: int = 0;
+
+    new(capacity: int, bytesPerItem: int, budgetBytes: int) {
+        if (capacity * bytesPerItem > budgetBytes) {
+            throw ValueError(i"capacity {$ capacity $} x {$ bytesPerItem $} B exceeds budget {$ budgetBytes $} B");
+        }
+        this.capacity = capacity;
+    }
+
+    pub modifier func push(x: int): bool {
+        if (this.items.length() == this.capacity) {
+            this.refused = this.refused + 1;
+            return false;
+        }
+        this.items.push(x);
+        if (this.items.length() > this.highWater) {
+            this.highWater = this.items.length();
+        }
+        return true;
+    }
+
+    pub modifier func pop(): Option[int] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        return Some(this.items.remove(0));
+    }
+
+    pub func check(): bool {
+        return this.items.length() >= 0 and this.items.length() <= this.capacity and this.highWater <= this.capacity;
+    }
+}
+
+let q = BudgetQueue(32, 64, 4096);
+safe {
+    for (t in 0..50) {
+        q.push(t);
+        if (t % 3 == 0) {
+            q.pop();
+        }
+    }
+}
+
+println(i"high-water {$ q.highWater $}/32, refused {$ q.refused $}, invariants hold: {$ q.check() $}");
+try {
+    let tooBig = BudgetQueue(128, 64, 4096);
+} catch (ValueError as e) {
+    println(i"configuration rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW b10d45ad-596d-5129-aa39-31e02e3c487d
+@@@LOUP_TOPIC actor-style mailbox owned by one thread of control
+@@@CHECK run
+@@@INSTRUCTION
+Explain how an actor-style design, where one owner processes a mailbox queue of commands sequentially, contributes to thread safety. Show a bank-account actor in Loup whose commands are produced by several threads but applied by a single owner.
+@@@EXPLANATION
+In the actor model, state is touched by exactly one owner, and everyone else sends it messages; the owner processes its mailbox one message at a time, so there is never concurrent access to the state and no locks are needed. In a Loup script the producer threads compute their commands and return them as lists of enum values; the owner appends them to its mailbox and applies them in order, including rejecting a withdrawal that would overdraw. The commands are values of an enum, so the owner's `match` must handle every kind of command.
+@@@CODE
+@mode(host.scripted)
+
+enum Command {
+    Deposit(int),
+    Withdraw(int),
+}
+
+class AccountActor {
+    var balance: int = 0;
+    var mailbox: list[Command] = [];
+    pub var log: list[string] = [];
+
+    pub modifier func send(cmds: list[Command]): void {
+        this.mailbox = this.mailbox + cmds;
+    }
+
+    pub modifier func processAll(): void {
+        for (c in this.mailbox) {
+            match c {
+                Command.Deposit(n) => {
+                    this.balance = this.balance + n;
+                    this.log.push(i"+{$ n $} -> {$ this.balance $}");
+                }
+                Command.Withdraw(n) => {
+                    if (n > this.balance) {
+                        this.log.push(i"-{$ n $} rejected (balance {$ this.balance $})");
+                    } else {
+                        this.balance = this.balance - n;
+                        this.log.push(i"-{$ n $} -> {$ this.balance $}");
+                    }
+                }
+            }
+        }
+        this.mailbox.clear();
+    }
+}
+
+func payroll(): list[Command] {
+    return [Command.Deposit(5000), Command.Deposit(1200)];
+}
+
+func bills(): list[Command] {
+    return [Command.Withdraw(800), Command.Withdraw(9000), Command.Withdraw(150)];
+}
+
+let producers = [Thread.spawnWith(func() => payroll()), Thread.spawnWith(func() => bills())];
+let actor = AccountActor();
+safe {
+    for (p in producers) {
+        actor.send(p.join());
+    }
+    actor.processAll();
+}
+
+for (line in actor.log) {
+    println(line);
+}
+@@@END
+
+@@@ROW b25041d2-c1a6-5052-bc4e-0213b7fda2ad
+@@@LOUP_TOPIC Option-based dequeue versus catching IndexError in a hot loop
+@@@CHECK run
+@@@INSTRUCTION
+A production metrics aggregator drains a queue by indexing `queue[0]` inside try/catch and treating IndexError as "empty". Explain why an Option-returning dequeue is both safer and cheaper in Loup, and show the two side by side.
+@@@EXPLANATION
+Using an exception as the normal "empty" signal hides the expected case inside error handling: a genuine indexing bug elsewhere in the `try` block is swallowed as "queue empty", and building an exception object for every drain is extra work. A dequeue that returns `Option[T]` makes emptiness a value: the loop ends when it sees `None`, no exception is created, and any real `IndexError` still surfaces. The program drains the same metrics both ways and also shows the exception version hiding a real bug.
+@@@CODE
+@mode(host.scripted)
+
+let metrics = [12, 7, 30, 4];
+
+# Exception as control flow: also swallows real bugs.
+var q1 = metrics;
+var sum1 = 0;
+var drained1 = 0;
+try {
+    while (true) {
+        let m = q1[0];
+        q1.remove(0);
+        sum1 = sum1 + m;
+        drained1 = drained1 + 1;
+        if (drained1 == 2) {
+            let weights = [1, 2];
+            sum1 = sum1 + weights[5];            # a real bug, hidden as "empty"
+        }
+    }
+} catch (IndexError as e) {
+    println(i"exception version stopped after {$ drained1 $} items, sum {$ sum1 $} (bug hidden)");
+}
+
+# Option-returning dequeue: emptiness is a value.
+var q2 = metrics;
+var head = 0;
+func next(): Option[int] {
+    if (head >= q2.length()) {
+        return None;
+    }
+    head = head + 1;
+    return Some(q2[head - 1]);
+}
+var sum2 = 0;
+while (true) {
+    match next() {
+        Some(m) => { sum2 = sum2 + m; }
+        None => { break; }
+    }
+}
+println(i"Option version drained {$ head $} items, sum {$ sum2 $}");
+@@@END
+
+@@@ROW bf364226-15be-558a-ab54-ad97aeebb0fc
+@@@LOUP_TOPIC takes-verb hand-off of a queued job to an async worker
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's `takes` ownership verb make handing a job from a queue to an async worker safe? I want the compiler, not a code comment, to stop anyone from touching a job after it has been handed off. Wrap the hand-off in a small dispatcher.
+@@@EXPLANATION
+A parameter declared `takes` consumes its argument: after `run(takes: job)` the caller's binding is gone, and any later use is the compile-time error `E_USE_AFTER_TAKE` (§3-2.4.9). The dispatcher pops a job object from its queue and passes it with `takes:` to the async worker, so "the worker now owns this job" is enforced rather than documented. Mutating a job after hand-off (for example marking it as retried while the worker is using it) is exactly the bug this prevents; the commented line shows what the compiler rejects.
+@@@CODE
+@mode(host.scripted)
+
+class Job {
+    pub let id: int;
+    pub let payload: string;
+    pub var attempts: int = 0;
+
+    new(id: int, payload: string) {
+        this.id = id;
+        this.payload = payload;
+    }
+}
+
+async func runJob(takes job: Job): Task[string] {
+    safe {
+        job.attempts = job.attempts + 1;
+    }
+    return i"job {$ job.id $} ran '{$ job.payload $}' (attempt {$ job.attempts $})";
+}
+
+async func dispatch(queue: list[Job]): Task[void] {
+    for (j in queue) {
+        let job = j;
+        let result = await runJob(takes: job);
+        # safe { job.attempts = 0; }   # error[E_USE_AFTER_TAKE]: binding 'job' was consumed
+        println(result);
+    }
+}
+
+await dispatch([Job(1, "resize avatar"), Job(2, "send welcome mail")]);
+@@@END
+
+@@@ROW c6cfa50e-edd9-596e-93d6-afd79589d2f0
+@@@LOUP_TOPIC thin generic wrapper class over list[T] with no behavioural overhead
+@@@CHECK run
+@@@INSTRUCTION
+Is wrapping a list[T] in a small generic `Fifo[T]` class essentially free in Loup, compared to using the raw list in production code? Explain what the wrapper costs, what it buys, and show both producing identical results.
+@@@EXPLANATION
+The wrapper adds one object (the `Fifo` instance) and one method call per operation; the elements still live in the same `list[T]`, so there is no per-element overhead and no extra copying. What it buys is type-checked intent: `Fifo[Order]` only accepts orders, only exposes FIFO operations (no accidental `sort` or index writes), and its `modifier` methods make mutation visible. The program drives the raw list and the wrapper with the same operations and compares the results element by element.
+@@@CODE
+@mode(host.scripted)
+
+class Fifo[T] {
+    var items: list[T] = [];
+    var head: int = 0;
+
+    pub modifier func put(x: T): void {
+        this.items.push(x);
+    }
+
+    pub modifier func take(): Option[T] {
+        if (this.head >= this.items.length()) {
+            return None;
+        }
+        this.head = this.head + 1;
+        return Some(this.items[this.head - 1]);
+    }
+}
+
+let ops = ["put A", "put B", "take", "put C", "take", "take", "take"];
+var raw: list[string] = [];
+var rawOut: list[string] = [];
+for (op in ops) {
+    if (op.startsWith("put")) {
+        raw.push(op[4:]);
+    } else if (raw.length() > 0) {
+        rawOut.push(raw.remove(0));
+    } else {
+        rawOut.push("-");
+    }
+}
+
+let fifo: Fifo[string] = Fifo();
+var wrapOut: list[string] = [];
+safe {
+    for (op in ops) {
+        if (op.startsWith("put")) {
+            fifo.put(op[4:]);
+        } else {
+            wrapOut.push(fifo.take() ?? "-");
+        }
+    }
+}
+
+println(i"raw list: {$ rawOut $}");
+println(i"wrapper:  {$ wrapOut $}");
+println(i"identical: {$ rawOut.join("") == wrapOut.join("") $}");
+@@@END
+
+@@@ROW cd40b9d9-c9d3-58b9-a7c5-065d8f1da101
+@@@LOUP_TOPIC an interface for queue strategies (FIFO and de-duplicating) in a library
+@@@CHECK run
+@@@INSTRUCTION
+For a Loup library that schedules cache-invalidation keys, explain how defining the queue as an interface lets callers plug in different strategies without the library changing, and provide a plain FIFO and a de-duplicating FIFO.
+@@@EXPLANATION
+The library depends only on an `InvalidationQueue` interface with `add` and `drain`; the scheduling code calls those two methods and never sees the storage. A plain FIFO keeps every key, while the de-duplicating variant uses a `set[string]` to drop keys already pending, which matters when the same hot key is invalidated hundreds of times a second. Callers choose the strategy at construction time; new strategies (rate-limited, priority) are new classes, not library edits.
+@@@CODE
+@mode(host.scripted)
+
+interface InvalidationQueue {
+    func add(key: string): void;
+    func drain(): list[string];
+}
+
+class PlainFifo implements InvalidationQueue {
+    var keys: list[string] = [];
+
+    pub modifier func add(key: string): void {
+        this.keys.push(key);
+    }
+
+    pub modifier func drain(): list[string] {
+        let out = this.keys;
+        this.keys = [];
+        return out;
+    }
+}
+
+class DedupFifo implements InvalidationQueue {
+    var keys: list[string] = [];
+    var pending: set[string] = {};
+
+    pub modifier func add(key: string): void {
+        if (not this.pending.contains(key)) {
+            this.pending.add(key);
+            this.keys.push(key);
+        }
+    }
+
+    pub modifier func drain(): list[string] {
+        let out = this.keys;
+        this.keys = [];
+        let fresh: set[string] = {};
+        this.pending = fresh;
+        return out;
+    }
+}
+
+## Library code: knows only the interface.
+func flushInvalidations(q: InvalidationQueue, events: list[string]): list[string] {
+    var out: list[string] = [];
+    safe {
+        for (e in events) {
+            q.add(e);
+        }
+        out = q.drain();
+    }
+    return out;
+}
+
+let events = ["user:42", "product:7", "user:42", "user:42", "cart:9", "product:7"];
+println(i"plain: {$ flushInvalidations(PlainFifo(), events) $}");
+println(i"dedup: {$ flushInvalidations(DedupFifo(), events) $}");
+@@@END
+
+@@@ROW cdd8d873-22e9-5cce-9300-a2d7a8e213a8
+@@@LOUP_TOPIC retry queue with pluggable backoff policies around async operations
+@@@CHECK run
+@@@INSTRUCTION
+How does a retry queue with pluggable backoff policies keep async error handling extensible? Wrap flaky async webhook calls in Loup so each failed call is re-queued with a delay computed by a policy function, and compare linear and exponential policies on a simulated clock.
+@@@EXPLANATION
+The retry queue holds `Due` entries (due time, try number, target) and always runs the earliest due entry; a failed call is re-queued with `due = now + policy(attempt)`. The backoff policy is just a function `fn(int): int`, so adding jittered or capped backoff means passing a different function, with no change to the queue. The async call is simulated: a target succeeds on a fixed attempt. A `PriorityQueue` ordered by due time keeps the queue correct when entries with different delays interleave.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+
+struct Due {
+    at: int;
+    tryNo: int;
+    target: string;
+}
+
+async func callWebhook(target: string, tryNo: int): Task[bool] {
+    let needed = if (target.contains("flaky")) {
+        3
+    } else {
+        1
+    };
+    return tryNo >= needed;
+}
+
+async func runWithRetries(targets: list[string], policy: fn(int): int): Task[list[string]] {
+    let q = PriorityQueue[Due](func(a: Due, b: Due) => a.at - b.at);
+    var log: list[string] = [];
+    safe {
+        for (t in targets) {
+            q.push(Due(at = 0, tryNo = 1, target = t));
+        }
+    }
+    while (not q.isEmpty()) {
+        var d = Due(at = 0, tryNo = 0, target = "");
+        safe {
+            d = q.pop();
+        } # no await inside a safe block
+        if (await callWebhook(d.target, d.tryNo)) {
+            log.push(i"t={$ d.at $} {$ d.target $} ok (try {$ d.tryNo $})");
+        } else if (d.tryNo < 5) {
+            safe {
+                q.push(Due(at = d.at + policy(d.tryNo), tryNo = d.tryNo + 1, target = d.target));
+            }
+        } else {
+            log.push(i"t={$ d.at $} {$ d.target $} gave up");
+        }
+    }
+    return log;
+}
+
+let targets = ["https://flaky.example/hook", "https://stable.example/hook"];
+println(await runWithRetries(targets, func(n: int) => 2 * n));
+println(await runWithRetries(targets, func(n: int) => 1 << (n + 1)));
+@@@END
+
+@@@ROW ceb86368-43a1-560b-8d73-d6173ad55eb5
+@@@LOUP_TOPIC top-k per shard with a size-bounded PriorityQueue, merged after join
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a bounded min-heap finds the top k items in a stream with O(k) memory, and use it at a high level to parallelize "top 3 slowest endpoints" across log shards in a Loup library function.
+@@@EXPLANATION
+To keep the k largest values, maintain a min-heap of at most k items: push each candidate and, when the heap grows past k, pop the smallest. The heap's top is always the weakest of the current top k, so memory stays O(k) and each item costs O(log k). Because top-k is mergeable, each shard can be reduced on its own thread and the per-shard results merged by running the same procedure over their union. `PriorityQueue` with an ascending comparator provides the min-heap, and `drain()` returns the survivors.
+@@@CODE
+@mode(host.scripted)
+
+from structures.priority_queue import (PriorityQueue);
+
+struct Lat {
+    path: string;
+    ms: int;
+}
+
+func topK(items: list[(string, int)], k: int): list[(string, int)] {
+    let heap = PriorityQueue[Lat](func(a: Lat, b: Lat) => a.ms - b.ms);
+    var kept: list[Lat] = [];
+    safe {
+        for ((path, ms) in items) {
+            heap.push(Lat(path = path, ms = ms));
+            if (heap.len() > k) {
+                heap.pop();                 # drop the current smallest
+            }
+        }
+        kept = heap.drain();
+    }
+    var out: list[(string, int)] = [];
+    for (l in kept) {
+        out.push((l.path, l.ms));
+    }
+    out.sort(func(a: (string, int), b: (string, int)) => b.1 - a.1);
+    return out;
+}
+
+let shards = [
+    [("/login", 120), ("/search", 340), ("/cart", 90), ("/pay", 610)],
+    [("/search", 280), ("/export", 1900), ("/home", 40)],
+    [("/report", 1250), ("/cart", 110), ("/img", 15), ("/pay", 700)],
+];
+var handles: list[ThreadHandle[list[(string, int)]]] = [];
+for (s in shards) {
+    handles.push(Thread.spawnWith(func() => topK(s, 3)));
+}
+var candidates: list[(string, int)] = [];
+for (h in handles) {
+    candidates = candidates + h.join();
+}
+println(i"top 3 slowest: {$ topK(candidates, 3) $}");
+@@@END
+
+@@@ROW d41a60d5-a98a-509e-ac18-dfeb448c3d9a
+@@@LOUP_TOPIC a bounded window of in-flight ThreadHandles drained in FIFO order
+@@@CHECK run
+@@@INSTRUCTION
+Explain how keeping a queue of in-flight thread handles with a maximum size bounds concurrency, and wrap it in a Loup helper that processes 10 image conversions with at most 3 threads alive at once, returning results in submission order.
+@@@EXPLANATION
+The helper keeps a FIFO of `ThreadHandle`s: before starting a new thread it checks whether 3 are already in flight and, if so, joins the oldest one first. That bounds concurrency (and the memory each conversion needs) to 3, and because handles are joined in the order they were started, results come out in submission order. The handles queue is a `list[ThreadHandle[string]]` used with `push` and `remove(0)`, and the counters show the maximum number in flight never exceeds the limit.
+@@@CODE
+@mode(host.scripted)
+
+func convert(name: string): string {
+    return name.replace(".heic", ".jpg");
+}
+
+func boundedMap(names: list[string], maxInFlight: int): (list[string], int) {
+    var inFlight: list[ThreadHandle[string]] = [];
+    var results: list[string] = [];
+    var peak = 0;
+    for (n in names) {
+        if (inFlight.length() == maxInFlight) {
+            results.push(inFlight.remove(0).join());
+        }
+        inFlight.push(Thread.spawnWith(func() => convert(n)));
+        if (inFlight.length() > peak) {
+            peak = inFlight.length();
+        }
+    }
+    while (inFlight.length() > 0) {
+        results.push(inFlight.remove(0).join());
+    }
+    return (results, peak);
+}
+
+var photos: list[string] = [];
+for (i in 1..11) {
+    photos.push(i"IMG_{$ 4400 + i $}.heic");
+}
+let (converted, peak) = boundedMap(photos, 3);
+println(i"peak threads in flight: {$ peak $}");
+println(converted);
+@@@END
+
+@@@ROW d8648b2e-1805-59ba-961e-a2e0fe7c9c20
+@@@LOUP_TOPIC enum-typed queue items with exhaustive match handling
+@@@CHECK run
+@@@INSTRUCTION
+How does declaring the kinds of messages in a library's work queue as an enum help with handling them correctly? Show a document-processing queue in Loup where adding a new message kind forces every handler to deal with it.
+@@@EXPLANATION
+When queue items are an enum (`Index(path)`, `Delete(path)`, `Rename(from, to)`, `Reindex`), each handler is a `match` that must cover every variant; a non-exhaustive `match` on an enum is a compile error, so adding a variant such as `Rename` (the newest one here) immediately points at every handler that needs updating. The variants carry exactly the data each kind needs, so there are no optional fields or string type tags to check at runtime. The queue is a `list[DocMsg]` and the handler returns a description of what it did.
+@@@CODE
+@mode(host.scripted)
+
+enum DocMsg {
+    Index(string),
+    Delete(string),
+    Rename(string, string),
+    Reindex,
+}
+
+func handle(m: DocMsg): string {
+    return match m {
+        DocMsg.Index(path) => i"indexed {$ path $}",
+        DocMsg.Delete(path) => i"removed {$ path $} from the index",
+        DocMsg.Rename(oldPath, newPath) => i"moved index entry {$ oldPath $} -> {$ newPath $}",
+        DocMsg.Reindex => "rebuilt the whole index",
+    };
+}
+
+let queue = [
+    DocMsg.Index("handbook.md"),
+    DocMsg.Rename("draft.md", "policy.md"),
+    DocMsg.Delete("old-faq.md"),
+    DocMsg.Reindex,
+];
+for (m in queue) {
+    println(handle(m));
+}
+@@@END
+
+@@@ROW e29d991f-73d1-5253-87ea-bd1563276c84
+@@@LOUP_TOPIC compacting the consumed prefix of a head-index queue
+@@@CHECK run
+@@@INSTRUCTION
+In a long-running systems daemon, our head-index queue never shrinks: consumed entries stay in the backing list forever. Explain how compacting the consumed prefix keeps memory flat, and show the backing list's size over time with and without compaction.
+@@@EXPLANATION
+A head index makes dequeue O(1) but leaves consumed entries in the list, so a daemon that enqueues forever grows forever even if the queue is usually nearly empty. Compaction drops the consumed prefix with a slice (`items[head:]`) when the consumed part is at least half the list, so each element is copied at most a constant number of times (amortized O(1)) and the backing list stays proportional to the live queue length. Under ARC the dropped prefix's elements are released when the old list is no longer referenced. The program tracks the backing length for 10,000 operations both ways.
+@@@CODE
+@mode(host.scripted)
+
+func run(compact: bool): (int, int) {
+    var items: list[string] = [];
+    var head = 0;
+    var peakBacking = 0;
+    for (t in 0..10000) {
+        items.push(i"evt-{$ t $}");
+        if (t % 4 != 3) {
+            head = head + 1;                    # consume one
+        }
+        if (compact and head >= 64 and head * 2 >= items.length()) {
+            items = items[head:];
+            head = 0;
+        }
+        if (items.length() > peakBacking) {
+            peakBacking = items.length();
+        }
+    }
+    return (items.length() - head, peakBacking);
+}
+
+let (liveA, backingA) = run(false);
+let (liveB, backingB) = run(true);
+println(i"no compaction:   live {$ liveA $}, backing list peaked at {$ backingA $}");
+println(i"with compaction: live {$ liveB $}, backing list peaked at {$ backingB $}");
+@@@END
+
+@@@ROW ef3c97d7-d90c-56bb-bf94-ac259c4f52ee
+@@@LOUP_TOPIC concise empty-queue defaults with Option and ??
+@@@CHECK run
+@@@LIB_NAME armq
+@@@INSTRUCTION
+In firmware for a robotic arm, the control loop takes the next command from a queue and must fall back to "hold position" when nothing is queued. How does Loup's `??` operator keep that handling concise without hiding the empty case? Show it.
+@@@EXPLANATION
+The command queue and the control step are robot-arm firmware, so they are a `@mode(portable)` library (§1-2.4.7): the queue is a `buffer[Cmd, 8]` ring, and `poll` returns `Option[Cmd]`. `controlStep` is then one line, `poll(edits: q) ?? Cmd.Hold`, which reads exactly like the requirement: take the next command, or hold position. The empty case is still explicit in the source (the compiler rejects using the `Option` directly as a `Cmd`), but it costs one operator instead of a `match` block. Commands are an enum, so whoever executes them must handle `Hold` like any other command. The host harness queues three commands and runs the control loop for six ticks, showing the arm holding once the queue is empty.
+@@@LIB
+@mode(portable)
+
+pub enum Cmd { Hold, MoveTo(int, int), Grip, Release }
+
+pub const QCAP: int = 8;
+
+pub struct CmdQueue {
+    pub var items: buffer[Cmd, 8];
+    pub var head: int = 0;
+    pub var count: int = 0;
+}
+
+pub func submit(edits q: CmdQueue, c: Cmd): bool {
+    if (q.count == QCAP) {
+        return false;
+    }
+    q.items[(q.head + q.count) % QCAP] = c;
+    q.count = q.count + 1;
+    return true;
+}
+
+pub func poll(edits q: CmdQueue): Option[Cmd] {
+    if (q.count == 0) {
+        return None;
+    }
+    let c = q.items[q.head];
+    q.head = (q.head + 1) % QCAP;
+    q.count = q.count - 1;
+    return Some(c);
+}
+
+## One control tick: the next command, or hold position.
+pub func controlStep(edits q: CmdQueue): Cmd {
+    return poll(edits: q) ?? Cmd.Hold;
+}
+@@@CODE
+@mode(host.scripted)
+
+from armq import (Cmd, CmdQueue, submit, controlStep);
+
+var q: CmdQueue;
+submit(edits: q, Cmd.MoveTo(120, 45));
+submit(edits: q, Cmd.Grip);
+submit(edits: q, Cmd.MoveTo(0, 90));
+
+for (tick in 0..6) {
+    let action = match controlStep(edits: q) {
+        Cmd.Hold => "hold position",
+        Cmd.MoveTo(x, y) => i"move to ({$ x $}, {$ y $})",
+        Cmd.Grip => "close gripper",
+        Cmd.Release => "open gripper",
+    };
+    println(i"tick {$ tick $}: {$ action $}");
+}
+@@@END
+
+@@@ROW ef835a22-fe7a-51eb-947f-bd31b87adbec
+@@@LOUP_TOPIC checked indexing exposing ring-buffer off-by-one bugs
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's bounds-checked indexing help debug an off-by-one in a ring buffer on a memory-constrained logger? In C the bug silently overwrote the neighbouring variable. Reproduce the off-by-one in Loup, show the error it produces, and fix it.
+@@@EXPLANATION
+The buggy ring wraps its write index with `if (tail > capacity)` instead of `>=`, so it writes one slot past the end. In C that write lands in whatever memory follows the array; in Loup every list index is checked, so the write throws `IndexError` with the offending index and the list length, at the exact line of the bug. The program catches the error to print it, then runs the corrected ring (wrapping with `% capacity`) over the same input. Memory safety turns a heisenbug into a deterministic failure.
+@@@CODE
+@mode(host.scripted)
+
+func fillBuggy(values: list[int], capacity: int): list[int] {
+    var slots: list[int] = [];
+    for (i in 0..capacity) {
+        slots.push(0);
+    }
+    var tail = 0;
+    for (v in values) {
+        slots[tail] = v;
+        tail = tail + 1;
+        if (tail > capacity) {
+            # off by one: should be >=
+            tail = 0;
+        }
+    }
+    return slots;
+}
+
+func fillFixed(values: list[int], capacity: int): list[int] {
+    var slots: list[int] = [];
+    for (i in 0..capacity) {
+        slots.push(0);
+    }
+    var tail = 0;
+    for (v in values) {
+        slots[tail] = v;
+        tail = (tail + 1) % capacity;
+    }
+    return slots;
+}
+
+let samples = [11, 12, 13, 14, 15, 16];
+try {
+    println(fillBuggy(samples, 4));
+} catch (IndexError as e) {
+    println(i"caught at the faulty write: {$ e.message $}");
+}
+
+println(i"fixed ring: {$ fillFixed(samples, 4) $}");
+@@@END
+
+@@@ROW f144c873-93aa-5a02-8dad-ee0213004ae8
+@@@LOUP_TOPIC serializing a queue of trace tuples to compact text lines
+@@@CHECK run
+@@@INSTRUCTION
+I collect a queue of syscall trace events as tuples (timestamp, pid, call, result) in a Loup tool. What's the most concise way to serialize the queue to one line per event and parse it back, and why do tuples help here?
+@@@EXPLANATION
+A tuple is a small fixed-shape value, so a `list[(int, int, string, int)]` queue serializes with a single comprehension-like loop: destructure each tuple in the `for` header and interpolate the fields with a separator. Parsing back is `split` on lines and on the separator, with `system.text.parseInt` for numeric fields; `?` propagates its `Result`, so a corrupt line is reported instead of read as a wrong number. Destructuring keeps both directions short and makes the field order visible in one place. The round trip is verified by comparing the re-serialized text with the original.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let trace: list[(int, int, string, int)] = [
+    (1001, 4410, "openat", 3),
+    (1002, 4410, "read", 512),
+    (1005, 4410, "close", 0),
+    (1009, 4422, "connect", -111),
+];
+
+func encode(events: list[(int, int, string, int)]): string {
+    var lines: list[string] = [];
+    for ((ts, pid, call, res) in events) {
+        lines.push(i"{$ ts $}|{$ pid $}|{$ call $}|{$ res $}");
+    }
+    return lines.join("\n");
+}
+
+func decode(text: string): Result[list[(int, int, string, int)], string] {
+    var out: list[(int, int, string, int)] = [];
+    for (line in text.split("\n")) {
+        let f = line.split("|");
+        out.push((parseInt(f[0])?, parseInt(f[1])?, f[2], parseInt(f[3])?));
+    }
+    return Ok(out);
+}
+
+let text = encode(trace);
+println(text);
+match decode(text) {
+    Ok(back) => {
+        let failed = back.filter(func(e: (int, int, string, int)) => e.3 < 0);
+        println(i"round trip identical: {$ encode(back) == text $}, failed calls: {$ failed.length() $}");
+    }
+    Err(msg) => println(i"corrupt trace: {$ msg $}"),
+}
+@@@END

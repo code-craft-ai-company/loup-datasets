@@ -1,0 +1,1571 @@
+@@@ROW 7b0d416f-2528-5536-a7e3-9f6a651f72df
+@@@LOUP_TOPIC per-thread sampling loops with private generators
+@@@CHECK run
+@@@INSTRUCTION
+Design a Monte Carlo estimate of pi in Loup that runs 4 threads, each doing 25,000 samples in a tight loop with its own linear congruential generator, and combines the hit counts. The result must be reproducible across runs.
+@@@EXPLANATION
+Each thread owns everything its loop touches: a local LCG state seeded from the thread index and a local hit counter, so the hot loop has no shared state and no locks. The loop draws two coordinates per iteration with integer arithmetic (`(a * s + c) % m`), tests `x*x + y*y < r*r`, and returns the count, which the main thread sums in a join loop. Because the seeds are fixed and integer math is exact, the estimate is identical on every run, which is what you want for regression tests. Script mode runs the threads in turn; a native build runs them in parallel with the same code.
+@@@CODE
+@mode(host.scripted)
+
+let M = 2147483648;
+let R = 10000;
+
+func countHits(seed: int, samples: int): int {
+    var state = seed;
+    var hits = 0;
+    for (i in 0..samples) {
+        state = (1103515245 * state + 12345) % M;
+        let x = state % R;
+        state = (1103515245 * state + 12345) % M;
+        let y = state % R;
+        if (x * x + y * y < R * R) {
+            hits = hits + 1;
+        }
+    }
+    return hits;
+}
+
+let threads = 4;
+let perThread = 25000;
+var handles: list[ThreadHandle[int]] = [];
+for (t in 0..threads) {
+    handles.push(Thread.spawnWith(func() => countHits(t * 7919 + 1, perThread)));
+}
+
+var hits = 0;
+for (h in handles) {
+    hits = hits + h.join();
+}
+let total = threads * perThread;
+let estimate = 4.0 * (hits as float) / (total as float);
+println(i"{$ hits $} of {$ total $} samples inside the quarter circle");
+println(i"pi is roughly {$ estimate $}");
+@@@END
+
+@@@ROW 85569d86-f796-50e3-b0b8-7bc4d7422a78
+@@@LOUP_TOPIC rolling row buffers in nested image loops
+@@@LIB_NAME camfilter
+@@@CHECK run
+@@@INSTRUCTION
+Our camera module's 3x1 vertical smoothing filter builds a full copy of the 8x8 frame before writing the output. Refactor the nested loops so they keep only the previous input row in a small buffer, and show that the output is unchanged.
+@@@EXPLANATION
+A vertical filter at row r needs rows r-1, r and r+1 of the original image; if you overwrite rows in place, row r-1 has already been replaced by the time you need it. Keeping a one-row `buffer[int, 8]` with the original values of the previous row is enough, so the extra memory drops from a whole frame to one row. The outer loop walks rows, the inner loop walks columns, and the row buffer is refreshed at the end of each outer pass. The frame and both filters are the camera module's code, a `@mode(portable)` library (§1-2.4.7); the host harness runs the full-copy and rolling versions on the same frame and compares every pixel.
+@@@LIB
+@mode(portable)
+
+pub let N = 8;
+
+pub unique class Frame {
+    var px: buffer[int, 64];
+
+    new() {}
+
+    pub func at(r: int, c: int): int {
+        return this.px[r * N + c];
+    }
+
+    pub modifier func set(r: int, c: int, v: int): void {
+        this.px[r * N + c] = v;
+    }
+}
+
+## Reference version: reads from an untouched copy of the frame.
+pub func smoothCopy(edits out: Frame, original: Frame): void {
+    for (r in 1..N - 1) {
+        for (c in 0..N) {
+            out.set(r, c, (original.at(r - 1, c) + original.at(r, c) + original.at(r + 1, c)) // 3);
+        }
+    }
+}
+
+## In place, keeping only the previous original row.
+pub func smoothRolling(edits img: Frame): void {
+    var prev: buffer[int, 8];
+    var cur: buffer[int, 8];
+    for (c in 0..N) {
+        prev[c] = img.at(0, c);
+    }
+    for (r in 1..N - 1) {
+        for (c in 0..N) {
+            cur[c] = img.at(r, c);
+        }
+        for (c in 0..N) {
+            img.set(r, c, (prev[c] + cur[c] + img.at(r + 1, c)) // 3);
+        }
+        for (c in 0..N) {
+            prev[c] = cur[c];
+        }
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from camfilter import (N, Frame, smoothCopy, smoothRolling);
+
+func load(): Frame {
+    let f = Frame();
+    for (r in 0..N) {
+        for (c in 0..N) {
+            f.set(r, c, (r * 37 + c * 11) % 64);
+        }
+    }
+    return f;
+}
+
+func row(f: Frame, r: int): list[int] {
+    var out: list[int] = [];
+    for (c in 0..N) {
+        out.push(f.at(r, c));
+    }
+    return out;
+}
+
+let original = load();
+let copied = load();
+let rolled = load();
+smoothCopy(edits: copied, original);
+smoothRolling(edits: rolled);
+
+var same = true;
+for (r in 0..N) {
+    for (c in 0..N) {
+        same = same and copied.at(r, c) == rolled.at(r, c);
+    }
+}
+println(i"row 3 before: {$ row(original, 3) $}");
+println(i"row 3 after:  {$ row(rolled, 3) $}");
+println(i"rolling buffer matches full copy: {$ same $}");
+@@@END
+
+@@@ROW 87415ccc-f87e-5bea-a263-f00ba0debc44
+@@@LOUP_TOPIC probing loops in an open-addressing hash table
+@@@CHECK run
+@@@INSTRUCTION
+I need an open-addressing hash table with linear probing in Loup for a routing daemon: fixed 16 slots, `put` and `get` each loop over slots starting at `hash % capacity` until they find the key or an empty slot, and the table must refuse inserts when full instead of looping forever.
+@@@EXPLANATION
+Linear probing is a loop that visits at most `capacity` slots: start at the home slot and step `(i + 1) % capacity`. Bounding the loop by a probe counter, not just by "until empty", is what makes a full table terminate; `put` then throws instead of spinning. `get` returns `Option[int]` and stops at the first empty slot because an inserted key would have been placed there. The program inserts colliding keys, reads them back, and fills the table to show the refusal.
+@@@CODE
+@mode(host.scripted)
+
+let CAP = 16;
+var keys = ["" for i in 0..CAP];
+var values = [0 for i in 0..CAP];
+
+func slotOf(key: string): int {
+    var h = 0;
+    for (ch in key.chars()) {
+        h = (h * 31 + ch.length() * 7 + key.length()) % CAP;
+    }
+    return h;
+}
+
+func put(key: string, value: int): int {
+    var i = slotOf(key);
+    for (probe in 0..CAP) {
+        if (keys[i] == "" or keys[i] == key) {
+            keys[i] = key;
+            values[i] = value;
+            return probe;
+        }
+        i = (i + 1) % CAP;
+    }
+    throw RuntimeError(i"table full, cannot insert '{$ key $}'");
+}
+
+func get(key: string): Option[int] {
+    var i = slotOf(key);
+    for (probe in 0..CAP) {
+        if (keys[i] == "") {
+            return None;
+        }
+        if (keys[i] == key) {
+            return Some(values[i]);
+        }
+        i = (i + 1) % CAP;
+    }
+    return None;
+}
+
+for (k in ["eth0", "eth1", "wlan0", "lo"]) {
+    let probes = put(k, k.length() * 100);
+    println(i"put {$ k $} at home slot {$ slotOf(k) $} after {$ probes $} extra probes");
+}
+println(i"get wlan0: {$ get("wlan0") ?? -1 $}, get usb0: {$ get("usb0") ?? -1 $}");
+
+try {
+    for (n in 0..20) {
+        put(i"veth{$ n $}", n);
+    }
+} catch (RuntimeError as e) {
+    println(e.message);
+}
+@@@END
+
+@@@ROW 9373d989-ebee-5d0b-9eab-b2ebacffdbb3
+@@@LOUP_TOPIC supervisor restart loops with a restart budget
+@@@CHECK run
+@@@INSTRUCTION
+Sketch a process supervisor loop in Loup: it runs a worker, restarts it when it crashes, gives up after 3 restarts within the run, and logs every transition. Use a simulated worker that crashes twice and then exits cleanly, plus one that always crashes.
+@@@EXPLANATION
+The supervisor is a `while (true)` loop with a restart counter; each pass runs the worker inside `try`, `break`s on a clean exit, and on a crash either restarts or gives up when the budget is spent. Keeping the policy (budget, logging) in the loop and the work in a function value makes the supervisor reusable for any worker. The simulated workers receive the restart count as their argument, so they need no outside state.
+@@@CODE
+@mode(host.scripted)
+
+func supervise(name: string, worker: fn(int): int, maxRestarts: int): void {
+    var restarts = 0;
+    while (true) {
+        try {
+            let code = worker(restarts);
+            println(i"[{$ name $}] exited cleanly with code {$ code $}");
+            break;
+        } catch (RuntimeError as e) {
+            println(i"[{$ name $}] crashed: {$ e.message $}");
+            if (restarts >= maxRestarts) {
+                println(i"[{$ name $}] restart budget exhausted, giving up");
+                break;
+            }
+            restarts = restarts + 1;
+            println(i"[{$ name $}] restart #{$ restarts $}");
+        }
+    }
+}
+
+let flaky = func(run: int): int {
+    if (run < 2) {
+        throw RuntimeError(i"segfault in run {$ run $}");
+    }
+    return 0;
+};
+let broken = func(run: int): int {
+    throw RuntimeError("config missing");
+};
+
+supervise("indexer", flaky, 3);
+supervise("mailer", broken, 3);
+@@@END
+
+@@@ROW 99a24f58-fc79-5f2e-b2a5-41c11590f5e7
+@@@LOUP_TOPIC nested bit loops for a CRC-8 checksum
+@@@CHECK run
+@@@INSTRUCTION
+Implement a CRC-8 (polynomial 0x07, initial value 0) for a small serial-protocol library in Loup, written as the classic nested loop: an outer loop over bytes and an inner loop over 8 bits. Show the checksum for a few messages, including the standard check string "123456789".
+@@@EXPLANATION
+The outer `for` loop XORs each byte into the CRC register; the inner `for (bit in 0..8)` shifts left and conditionally XORs the polynomial when the top bit was set, masking with `& 0xFF` to keep the register 8 bits wide. Loup's `int` is 64-bit, so the mask is what models the 8-bit register. For CRC-8 with polynomial 0x07 the check value of "123456789" is 0xF4 (244), which the program verifies. The message text is turned into its byte values with `byteAt` over `0..byteLength()` (§1-4.1.5).
+@@@CODE
+@mode(host.scripted)
+
+func crc8(data: list[int]): int {
+    var crc = 0;
+    for (b in data) {
+        crc = crc ^ b;
+        for (bit in 0..8) {
+            if ((crc & 0x80) != 0) {
+                crc = ((crc << 1) ^ 0x07) & 0xFF;
+            } else {
+                crc = (crc << 1) & 0xFF;
+            }
+        }
+    }
+    return crc;
+}
+
+func bytesOf(text: string): list[int] {
+    var out: list[int] = [];
+    for (i in 0..text.byteLength()) {
+        out.push(text.byteAt(i));
+    }
+    return out;
+}
+
+let check = crc8(bytesOf("123456789"));
+println(i"crc8('123456789') = {$ check $} (expected 244): {$ check == 244 $}");
+println(i"crc8([0x01, 0x02]) = {$ crc8([0x01, 0x02]) $}");
+println(i"crc8([]) = {$ crc8([]) $}");
+@@@END
+
+@@@ROW a4c0c390-9d89-5431-8360-9b839c2653d4
+@@@LOUP_TOPIC per-row render loops split across threads
+@@@LIB_NAME ledmatrix
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable way to render a 16x6 scrolling-text frame for an LED matrix with loops, where each thread renders a band of rows. The per-pixel rule should live in one function so the parallel and serial renderers can't drift apart.
+@@@EXPLANATION
+Keeping the pixel rule in `pixelOn(row, col, offset)` means every renderer shares it; the parallel one only differs in the loop that splits row bands across threads and joins them. The rule is the matrix driver's code, a `@mode(portable)` library compiled into the LED controller (§1-2.4.7), and the host harness does the rendering: nested range loops whose band bounds are exclusive, so bands never overlap (§1-6.4). The harness prints the frame as `#` and `.` and checks that the two-thread render equals the single-threaded one.
+@@@LIB
+@mode(portable)
+
+pub let WIDTH = 16;
+pub let HEIGHT = 6;
+
+pub func pixelOn(row: int, col: int, offset: int): bool {
+    let x = (col + offset) % 8;
+    return x == row or x == HEIGHT - 1 - row or (row == 0 and x < 6);
+}
+@@@CODE
+@mode(host.scripted)
+
+from ledmatrix import (WIDTH, HEIGHT, pixelOn);
+
+func renderRows(start: int, end: int, shift: int): list[string] {
+    var rows: list[string] = [];
+    for (r in start..end) {
+        var line = "";
+        for (c in 0..WIDTH) {
+            line = line + (if (pixelOn(r, c, shift)) { "#" } else { "." });
+        }
+        rows.push(line);
+    }
+    return rows;
+}
+
+let scroll = 3;
+let top = Thread.spawnWith(func() => renderRows(0, 3, scroll));
+let bottom = Thread.spawnWith(func() => renderRows(3, HEIGHT, scroll));
+let frame = top.join() + bottom.join();
+
+for (line in frame) {
+    println(line);
+}
+let serial = renderRows(0, HEIGHT, scroll);
+println(i"matches serial render: {$ frame.join("|") == serial.join("|") $}");
+@@@END
+
+@@@ROW ae5f95d2-4e7e-5a71-ac4d-11567a634cbc
+@@@LOUP_TOPIC instrumented loops for finding slow items
+@@@CHECK run
+@@@INSTRUCTION
+In production one in a few hundred invoices takes far longer to render than the rest. Show how to instrument the rendering loop to debug this cheaply: record a cost per invoice, keep only the 3 most expensive seen so far, and print them at the end without storing all costs.
+@@@EXPLANATION
+A top-k tracker inside the loop keeps a list of at most three `(cost, id)` pairs; each iteration inserts the new pair only if it beats the smallest kept one, then re-sorts the three. Memory is constant and the loop stays linear, which matters when the loop runs over millions of items. The cost here is a deterministic count of rendered lines, standing in for elapsed time. The report names the outliers to investigate.
+@@@CODE
+@mode(host.scripted)
+
+func renderCost(invoiceId: int): int {
+    var lines = 3 + invoiceId % 5;
+    if (invoiceId % 317 == 0) {
+        lines = lines + 400;
+    }
+    if (invoiceId == 1999) {
+        lines = lines + 900;
+    }
+    return lines;
+}
+
+var top: list[(int, int)] = [];
+var totalCost = 0;
+for (id in 1..2500) {
+    let cost = renderCost(id);
+    totalCost = totalCost + cost;
+    if (top.length() < 3 or cost > top[top.length() - 1].0) {
+        top.push((cost, id));
+        top.sort(func(a: (int, int), b: (int, int)) => b.0 - a.0);
+        if (top.length() > 3) {
+            top.pop();
+        }
+    }
+}
+
+println(i"average cost: {$ totalCost // 2499 $}");
+for ((cost, id) in top) {
+    println(i"slow invoice #{$ id $}: cost {$ cost $}");
+}
+@@@END
+
+@@@ROW b4b95d28-7ea8-5882-9d64-e35800326c83
+@@@LOUP_TOPIC explicit-stack loops for tree serialization
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic loop that serializes a nested deployment config (a tree of sections with key/value leaves) into indented YAML-style text, using an explicit stack in a `while` loop rather than recursion so very deep configs cannot overflow the call stack.
+@@@EXPLANATION
+The tree is stored flat: each node has a name, an optional value and a list of child indexes. A `while` loop pops `(node, depth)` pairs from a stack and pushes children in reverse so they come out in order, which reproduces a depth-first walk without recursion. Indentation is `"  ".repeat(depth)`. The loop ends when the stack is empty, and its work is bounded by the number of nodes.
+@@@CODE
+@mode(host.scripted)
+
+struct Node {
+    name: string;
+    value: string;
+    children: list[int];
+}
+
+let nodes = [
+    Node(name = "service", value = "", children = [1, 2, 5]),
+    Node(name = "image", value = "api:1.4", children = []),
+    Node(name = "resources", value = "", children = [3, 4]),
+    Node(name = "cpu", value = "500m", children = []),
+    Node(name = "memory", value = "256Mi", children = []),
+    Node(name = "env", value = "", children = [6]),
+    Node(name = "LOG_LEVEL", value = "info", children = []),
+];
+
+var out: list[string] = [];
+var stack: list[(int, int)] = [(0, 0)];
+while (stack.length() > 0) {
+    let (index, depth) = stack.pop();
+    let node = nodes[index];
+    let indent = "  ".repeat(depth);
+    if (node.children.length() == 0) {
+        out.push(i"{$ indent $}{$ node.name $}: {$ node.value $}");
+    } else {
+        out.push(i"{$ indent $}{$ node.name $}:");
+        for (k in 0..node.children.length()) {
+            let child = node.children[node.children.length() - 1 - k];
+            stack.push((child, depth + 1));
+        }
+    }
+}
+println(out.join("\n"));
+@@@END
+
+@@@ROW b5a45d57-d173-55ca-921e-f453edda4294
+@@@LOUP_TOPIC lease-scanning loops to find leaked pooled connections
+@@@CHECK run
+@@@INSTRUCTION
+Help me hunt down a connection-pool leak on our web server: requests acquire and release connections in a loop, but some error path forgets to release. Write the request loop and a scan loop that reports which request ids still hold leases at the end.
+@@@EXPLANATION
+The pool is a list of slots holding the id of the request that leased it (or -1). The request loop acquires with a small search loop, and the buggy error path returns without releasing. After the loop, a scan over the slots lists the leaked leases; this is a cheap, deterministic debug aid compared to waiting for the pool to run dry. The fixed handler releases in `finally`, so the second run shows no leaks.
+@@@CODE
+@mode(host.scripted)
+
+let POOL = 4;
+
+func runRequests(ids: list[int], fixed: bool): list[int] {
+    var slots = [-1 for i in 0..POOL];
+    for (id in ids) {
+        var slot = -1;
+        for (s in 0..POOL) {
+            if (slots[s] == -1) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot == -1) {
+            println(i"  request {$ id $}: pool exhausted");
+            continue;
+        }
+        slots[slot] = id;
+        let fails = id % 3 == 0;
+        if (fixed) {
+            try {
+                if (fails) {
+                    throw RuntimeError("upstream timeout");
+                }
+            } catch (RuntimeError as e) {
+            } finally {
+                slots[slot] = -1;
+            }
+        } else {
+            if (fails) {
+                continue;
+            }
+            slots[slot] = -1;
+        }
+    }
+    return [holder for holder in slots if holder != -1];
+}
+
+println("buggy handler:");
+println(i"  leaked leases held by requests {$ runRequests([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], false) $}");
+println("fixed handler:");
+println(i"  leaked leases held by requests {$ runRequests([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], true) $}");
+@@@END
+
+@@@ROW b6663c39-d026-5bd9-9730-8a4bb20cd535
+@@@LOUP_TOPIC progress-reporting loops with pluggable formatters
+@@@CHECK run
+@@@INSTRUCTION
+Our file-sync CLI needs an extensible progress reporter: the copy loop calls a formatter every time another 25% is done, and users can choose between a bar formatter and a plain-percent formatter without the loop knowing which.
+@@@EXPLANATION
+The copy loop computes the percentage after each file and fires the formatter whenever it crosses the next 25% milestone, tracked in a `var`. The formatter is a `fn(int, int): string` parameter, so new styles are new functions, not loop edits. Milestones are crossed in a `while` loop inside the main loop, so a single large file that jumps from 20% to 80% still reports 25, 50 and 75.
+@@@CODE
+@mode(host.scripted)
+
+func barFormat(percent: int, files: int): string {
+    let filled = percent // 10;
+    return "[" + "#".repeat(filled) + ".".repeat(10 - filled) + i"] {$ percent $}%";
+}
+
+func plainFormat(percent: int, files: int): string {
+    return i"{$ percent $}% ({$ files $} files)";
+}
+
+func sync(sizes: list[int], report: fn(int, int): string): void {
+    var total = 0;
+    for (s in sizes) {
+        total = total + s;
+    }
+    var copied = 0;
+    var nextMilestone = 25;
+    for (i in 0..sizes.length()) {
+        copied = copied + sizes[i];
+        let percent = copied * 100 // total;
+        while (nextMilestone <= 100 and percent >= nextMilestone) {
+            println(report(nextMilestone, i + 1));
+            nextMilestone = nextMilestone + 25;
+        }
+    }
+}
+
+let sizes = [10, 5, 5, 60, 10, 10];
+sync(sizes, barFormat);
+sync(sizes, plainFormat);
+@@@END
+
+@@@ROW ba818fe9-076c-5465-8284-9e1563868f2a
+@@@LOUP_TOPIC loop order and row-parallel matrix multiplication
+@@@CHECK run
+@@@INSTRUCTION
+In code review, a matrix-multiply loop is written i-j-k with the inner loop reading a column. Show an example that reorders it to i-k-j (hoisting `a[i][k]` out of the inner loop) and then parallelizes the outer i loop by row bands, verifying all three versions give the same product.
+@@@EXPLANATION
+In the i-k-j order the scalar `a[i][k]` is loaded once per inner loop and the inner loop walks a row of `b` and a row of the result, which is the cache-friendly order in native builds and fewer index operations in any build. Rows of the result are independent, so the outer loop splits into bands handled by threads that each return their rows. The program checks the reordered and parallel results against the textbook version.
+@@@CODE
+@mode(host.scripted)
+
+let N = 12;
+let a = [[(i + j) % 5 for j in 0..N] for i in 0..N];
+let b = [[(i * j) % 7 for j in 0..N] for i in 0..N];
+
+func mulIJK(rowsFrom: int, rowsTo: int): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (i in rowsFrom..rowsTo) {
+        var row = [0 for j in 0..N];
+        for (j in 0..N) {
+            var s = 0;
+            for (k in 0..N) {
+                s = s + a[i][k] * b[k][j];
+            }
+            row[j] = s;
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+func mulIKJ(rowsFrom: int, rowsTo: int): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (i in rowsFrom..rowsTo) {
+        var row = [0 for j in 0..N];
+        for (k in 0..N) {
+            let aik = a[i][k];
+            let bk = b[k];
+            for (j in 0..N) {
+                row[j] = row[j] + aik * bk[j];
+            }
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+let reference = mulIJK(0, N);
+let reordered = mulIKJ(0, N);
+var bands: list[ThreadHandle[list[list[int]]]] = [];
+for (t in 0..3) {
+    bands.push(Thread.spawnWith(func() => mulIKJ(t * 4, t * 4 + 4)));
+}
+let parallel = [row for h in bands for row in h.join()];
+
+var same = true;
+for (i in 0..N) {
+    for (j in 0..N) {
+        same = same and reference[i][j] == reordered[i][j] and reference[i][j] == parallel[i][j];
+    }
+}
+println(i"row 0 of product: {$ reference[0] $}");
+println(i"all three versions agree: {$ same $}");
+@@@END
+
+@@@ROW c4c4002f-f2ae-5db0-bbea-459130a6877e
+@@@LOUP_TOPIC two-pass parallel prefix sums
+@@@CHECK run
+@@@INSTRUCTION
+For a statistics module, show a high-level example of a parallel prefix sum (running totals) over 20 daily sales numbers using loops: each thread scans its block, the block totals are scanned serially, and a second parallel pass adds each block's offset.
+@@@EXPLANATION
+A prefix sum looks inherently sequential, but it splits into three loops: a parallel pass where each block computes its local running totals, a short serial loop that turns block totals into starting offsets, and a parallel pass that adds each block's offset. Every pass is an ordinary `for` loop over a range, and the threads only read their inputs and return new lists. The program checks the result against a single sequential scan.
+@@@CODE
+@mode(host.scripted)
+
+let sales = [12, 7, 30, 5, 18, 22, 9, 14, 3, 27, 11, 8, 16, 4, 25, 19, 6, 13, 21, 10];
+let BLOCK = 5;
+let blocks = sales.length() // BLOCK;
+
+func localScan(xs: list[int]): list[int] {
+    var out: list[int] = [];
+    var running = 0;
+    for (x in xs) {
+        running = running + x;
+        out.push(running);
+    }
+    return out;
+}
+
+func addOffset(xs: list[int], offset: int): list[int] {
+    return [x + offset for x in xs];
+}
+
+var firstPass: list[ThreadHandle[list[int]]] = [];
+for (k in 0..blocks) {
+    let block = sales[k * BLOCK:(k + 1) * BLOCK];
+    firstPass.push(Thread.spawnWith(func() => localScan(block)));
+}
+let scanned = [h.join() for h in firstPass];
+
+var offsets: list[int] = [];
+var carry = 0;
+for (s in scanned) {
+    offsets.push(carry);
+    carry = carry + s.last();
+}
+
+var secondPass: list[ThreadHandle[list[int]]] = [];
+for (k in 0..blocks) {
+    let part = scanned[k];
+    let off = offsets[k];
+    secondPass.push(Thread.spawnWith(func() => addOffset(part, off)));
+}
+let prefix = [v for h in secondPass for v in h.join()];
+
+let expected = localScan(sales);
+var same = true;
+for (i in 0..expected.length()) {
+    same = same and prefix[i] == expected[i];
+}
+println(i"running totals: {$ prefix $}");
+println(i"matches sequential scan: {$ same $}");
+@@@END
+
+@@@ROW c652acaf-5ba6-5a20-9a33-8cf7be2e7f0a
+@@@LOUP_TOPIC comprehensions that keep only the previous row
+@@@CHECK run
+@@@INSTRUCTION
+Using a declarative style, wrap in a function `binomialRow(n)` the logic that returns row n of Pascal's triangle by repeatedly building the next row from the previous one with a comprehension, so only one row is ever kept, and print rows 0 through 8.
+@@@EXPLANATION
+Row k+1 of Pascal's triangle is `[1] + [prev[i - 1] + prev[i] for i in 1..prev.length()] + [1]`, a comprehension over the previous row. A `for` loop applies it n times and rebinds `row` each time, so memory holds one row at a time rather than the whole triangle. Wrapping it in a function gives callers a single row on demand. The range `1..prev.length()` is empty for row 0, so the edge case needs no special code.
+@@@CODE
+@mode(host.scripted)
+
+func binomialRow(n: int): list[int] {
+    var row = [1];
+    for (k in 0..n) {
+        let prev = row;
+        let middle = [prev[i - 1] + prev[i] for i in 1..prev.length()];
+        row = [1] + middle + [1];
+    }
+    return row;
+}
+
+for (n in 0..9) {
+    println(i"{$ n $}: {$ binomialRow(n) $}");
+}
+let row20 = binomialRow(20);
+println(i"C(20, 10) = {$ row20[10] $}");
+@@@END
+
+@@@ROW c9cc970e-25b2-5a49-9114-c28d2412323e
+@@@LOUP_TOPIC chunked transfer encoding in an async write loop
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate HTTP chunked transfer encoding of a response body inside an async task: an imperative loop cuts the body into 16-character chunks, writes each as `<hex length>\r\n<data>\r\n` with an awaited write, and ends with the zero-length chunk.
+@@@EXPLANATION
+The loop advances an offset by the chunk size, slices the body (out-of-range slice ends clamp, so the final chunk is just shorter, §1-5.3), converts the length to hex with a small digit loop, and awaits each write before the next one so the wire order is guaranteed. The terminating `0\r\n\r\n` is written after the loop. The program prints each frame with `<CR><LF>` standing in for the `\r\n` bytes so they are visible.
+@@@CODE
+@mode(host.scripted)
+
+let HEX = "0123456789abcdef";
+
+func toHex(n: int): string {
+    if (n == 0) {
+        return "0";
+    }
+    var v = n;
+    var out = "";
+    while (v > 0) {
+        out = HEX[v % 16] + out;
+        v = v // 16;
+    }
+    return out;
+}
+
+var wire: list[string] = [];
+
+async func write(frame: string): Task[void] {
+    wire.push(frame);
+}
+
+async func sendChunked(body: string, size: int): Task[int] {
+    var offset = 0;
+    var chunks = 0;
+    while (offset < body.length()) {
+        let piece = body[offset:offset + size];
+        await write(toHex(piece.length()) + "<CR><LF>" + piece + "<CR><LF>");
+        offset = offset + size;
+        chunks = chunks + 1;
+    }
+    await write("0<CR><LF><CR><LF>");
+    return chunks;
+}
+
+let n = await sendChunked("Loops make chunked encoding straightforward to stream.", 16);
+for (frame in wire) {
+    println(frame);
+}
+println(i"{$ n $} data chunks");
+@@@END
+
+@@@ROW ccaff85e-8d39-5476-8c96-552630d91dde
+@@@LOUP_TOPIC Kahn's algorithm with queue-driven loops
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable build-orchestration example: given compile targets and the targets they depend on, use Kahn's algorithm (in-degree counts plus a ready queue processed in a `while` loop) to print a valid build order, and detect a dependency cycle.
+@@@EXPLANATION
+Kahn's algorithm is three loops: one that counts in-degrees, one that seeds the queue with targets of in-degree zero, and a `while` loop that takes the next ready target, appends it to the order, and decrements its dependents, enqueuing any that reach zero. If the loop ends before every target is ordered, the leftovers form a cycle. Keeping the graph as a dict and each step as its own loop keeps the code easy to follow and to test. The program builds a valid graph and a cyclic one.
+@@@CODE
+@mode(host.scripted)
+
+func buildOrder(deps: dict[string, list[string]]): string {
+    var indegree: dict[string, int] = {};
+    var dependents: dict[string, list[string]] = {};
+    for ((target, needs) in deps.entries()) {
+        indegree[target] = needs.length();
+        for (n in needs) {
+            var waiting = dependents.get(n) ?? [];
+            waiting.push(target);
+            dependents[n] = waiting;
+        }
+    }
+
+    var ready: list[string] = [];
+    for ((target, d) in indegree.entries()) {
+        if (d == 0) {
+            ready.push(target);
+        }
+    }
+
+    var order: list[string] = [];
+    while (ready.length() > 0) {
+        let t = ready.remove(0);
+        order.push(t);
+        for (dep in dependents.get(t) ?? []) {
+            indegree[dep] = indegree[dep] - 1;
+            if (indegree[dep] == 0) {
+                ready.push(dep);
+            }
+        }
+    }
+
+    if (order.length() < deps.length()) {
+        return i"cycle detected; built only {$ order $}";
+    }
+    return order.join(" -> ");
+}
+
+println(
+    buildOrder(
+        {"app": ["libnet", "libui"], "libnet": ["libcore"], "libui": ["libcore"], "libcore": [], "tests": ["app"]}
+    )
+);
+println(buildOrder({"a": ["b"], "b": ["c"], "c": ["a"], "d": []}));
+@@@END
+
+@@@ROW d9600d00-b2fe-5cb5-bf88-5a7c97ddc554
+@@@LOUP_TOPIC block-pool allocation loops with double-free detection
+@@@CHECK run
+@@@INSTRUCTION
+A network driver manages a fixed block pool (8 blocks of 64 bytes); `alloc` loops to find a free block, `free` marks it free again, and the loops must safely reject a double free and an out-of-range handle. Write that pool in Loup.
+@@@EXPLANATION
+The pool is a `list[bool]` of in-use flags; `alloc` scans it with a `for` loop and returns `Option[int]`, `None` when exhausted. `free` validates the handle range before indexing and throws on a double free instead of corrupting the free list, the kind of bug that is silent in C allocators. Because every list access is checked, even a missed validation would raise `IndexError` rather than touch unrelated memory. The program allocates until exhaustion, frees, and triggers both error paths.
+@@@CODE
+@mode(host.scripted)
+
+let BLOCKS = 8;
+var inUse = [false for i in 0..BLOCKS];
+
+func alloc(): Option[int] {
+    for (i in 0..BLOCKS) {
+        if (not inUse[i]) {
+            inUse[i] = true;
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+func release(handle: int): void {
+    if (handle < 0 or handle >= BLOCKS) {
+        throw ValueError(i"invalid handle {$ handle $}");
+    }
+    if (not inUse[handle]) {
+        throw RuntimeError(i"double free of block {$ handle $}");
+    }
+    inUse[handle] = false;
+}
+
+var handles: list[int] = [];
+while (true) {
+    match alloc() {
+        Some(h) => handles.push(h),
+        None => {
+            break;
+        },
+    }
+}
+println(i"allocated {$ handles.length() $} blocks ({$ handles.length() * 64 $} bytes)");
+
+release(3);
+println(i"after freeing 3, next alloc gives {$ alloc() ?? -1 $}");
+release(5);
+
+try {
+    release(5);
+} catch (RuntimeError as e) {
+    println(e.message);
+}
+try {
+    release(42);
+} catch (ValueError as e) {
+    println(e.message);
+}
+@@@END
+
+@@@ROW dc25a27c-3546-50eb-b5e1-1b89c1a01d97
+@@@LOUP_TOPIC event rings drained by loops into pluggable listeners
+@@@CHECK run
+@@@INSTRUCTION
+Show the design of a small event bus for a wearable with very little RAM: events go into a fixed 5-slot ring (oldest dropped when full), and a drain loop delivers each event to every registered listener. New listeners must be pluggable without changing the drain loop.
+@@@EXPLANATION
+The ring keeps a fixed list and head/count indexes; `publish` writes at `(head + count) % CAP` or overwrites the oldest when full, so memory never grows. The drain loop pops events in order with a `while (count > 0)` and, for each, loops over a `list[fn(string): void]` of listeners. Listeners are registered by pushing a function value, which is the extension point. The program publishes seven events into the five-slot ring, so the two oldest are dropped.
+@@@CODE
+@mode(host.scripted)
+
+let CAP = 5;
+var ring = ["" for i in 0..CAP];
+var head = 0;
+var count = 0;
+var dropped = 0;
+var listeners: list[fn(string): void] = [];
+
+func publish(ev: string): void {
+    if (count == CAP) {
+        ring[head] = ev;
+        head = (head + 1) % CAP;
+        dropped = dropped + 1;
+    } else {
+        ring[(head + count) % CAP] = ev;
+        count = count + 1;
+    }
+}
+
+func drain(): void {
+    while (count > 0) {
+        let ev = ring[head];
+        head = (head + 1) % CAP;
+        count = count - 1;
+        for (listener in listeners) {
+            listener(ev);
+        }
+    }
+}
+
+var steps = 0;
+listeners.push(func(ev: string): void { println(i"display: {$ ev $}"); });
+listeners.push(func(ev: string): void {
+    global steps;
+    if (ev.startsWith("step")) {
+        steps = steps + 1;
+    }
+});
+
+for (ev in ["boot", "step", "step", "hr=72", "step", "low-battery", "step"]) {
+    publish(ev);
+}
+drain();
+println(i"dropped {$ dropped $} oldest event(s), counted {$ steps $} steps");
+@@@END
+
+@@@ROW e03c0e2a-2758-56d1-97ab-de0275a5f8b5
+@@@LOUP_TOPIC single-pass dedup of sorted streams
+@@@CHECK run
+@@@INSTRUCTION
+Our production log shipper receives already-sorted event ids and must drop duplicates before upload. Show an example that removes duplicates in one loop by comparing with the previous id, using no set at all, and compare its memory footprint with a set-based approach.
+@@@EXPLANATION
+When input is sorted, duplicates are adjacent, so a loop only needs the previous value: emit the current id when it differs from the last emitted one. That uses a single extra `int` (well, an `Option[int]` for the first element) instead of a set that grows with the number of distinct ids. The set version is still correct for unsorted input, which is the trade-off to state in review. The program runs both and reports the extra state each needed.
+@@@CODE
+@mode(host.scripted)
+
+let ids = [101, 101, 102, 105, 105, 105, 106, 110, 110, 111];
+
+func dedupSorted(xs: list[int]): list[int] {
+    var out: list[int] = [];
+    var last: Option[int] = None;
+    for (x in xs) {
+        let isRepeat = match last {
+            Some(prev) => prev == x,
+            None => false,
+        };
+        if (not isRepeat) {
+            out.push(x);
+            last = Some(x);
+        }
+    }
+    return out;
+}
+
+func dedupWithSet(xs: list[int]): (list[int], int) {
+    var seen: set[int] = {};
+    var out: list[int] = [];
+    for (x in xs) {
+        if (not seen.contains(x)) {
+            seen.add(x);
+            out.push(x);
+        }
+    }
+    return (out, seen.length());
+}
+
+let (viaSet, setSize) = dedupWithSet(ids);
+println(i"sorted-stream dedup: {$ dedupSorted(ids) $} (extra state: one previous id)");
+println(i"set-based dedup:     {$ viaSet $} (extra state: set of {$ setSize $} ids)");
+@@@END
+
+@@@ROW e233395b-3fa5-57e4-9c4c-4d221f30eaae
+@@@LOUP_TOPIC imperative stock-allocation loops
+@@@CHECK run
+@@@INSTRUCTION
+Here's a warehouse-allocation loop up for review: it walks orders in priority order and decrements stock, but nobody can tell from the output which orders were partially filled. Show a cleaned-up imperative version that manages stock per SKU, fills orders fully or partially, and prints a clear allocation log.
+@@@EXPLANATION
+The loop over orders reads available stock from a `dict`, takes `min(requested, available)`, writes the remainder back, and records whether the order was full, partial or unfilled; that explicit three-way status is what the original lacked. Keeping stock in a `var` dict updated inside the loop is the imperative core, and the log is built as the loop goes. Priority order is established once by sorting a copy before the loop.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    id: string;
+    sku: string;
+    qty: int;
+    priority: int;
+}
+
+var stock: dict[string, int] = {"bolt": 120, "nut": 40, "gear": 0};
+var orders = [
+    Order(id = "o1", sku = "nut", qty = 30, priority = 2),
+    Order(id = "o2", sku = "bolt", qty = 100, priority = 1),
+    Order(id = "o3", sku = "nut", qty = 25, priority = 3),
+    Order(id = "o4", sku = "gear", qty = 5, priority = 1),
+    Order(id = "o5", sku = "bolt", qty = 30, priority = 2),
+];
+orders.sort(func(a: Order, b: Order) => a.priority - b.priority);
+
+for (o in orders) {
+    let available = stock.get(o.sku) ?? 0;
+    let given = if (o.qty < available) { o.qty } else { available };
+    stock[o.sku] = available - given;
+    let status = if (given == o.qty) { "full" } else if (given > 0) { "partial" } else { "unfilled" };
+    println(i"{$ o.id $} (p{$ o.priority $}) {$ o.sku $} x{$ o.qty $}: {$ status $}, allocated {$ given $}");
+}
+println(i"remaining stock: {$ stock $}");
+@@@END
+
+@@@ROW e2b546de-888f-526b-ab96-81be1d593f7a
+@@@LOUP_TOPIC two-phase commit loops with reverse-order rollback
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer asked for proof that our multi-account transfer rolls back correctly. Show a robust two-phase orchestration: a prepare loop across participants that stops at the first refusal, and a rollback loop that undoes the prepared ones in reverse order.
+@@@EXPLANATION
+The prepare loop records each participant that successfully prepared; at the first refusal it `break`s, and if not all prepared, a second loop walks the prepared list backwards (an index loop from the end, since Loup ranges count up only) and aborts each one. Reverse order matters when later steps depend on earlier ones. If every participant prepared, a commit loop finalizes them in order. The program runs a successful transfer and one where the third participant refuses.
+@@@CODE
+@mode(host.scripted)
+
+func transfer(participants: list[string], refusing: string): list[string] {
+    var log: list[string] = [];
+    var prepared: list[string] = [];
+    for (p in participants) {
+        if (p == refusing) {
+            log.push(i"prepare {$ p $}: REFUSED");
+            break;
+        }
+        log.push(i"prepare {$ p $}: ok");
+        prepared.push(p);
+    }
+    if (prepared.length() == participants.length()) {
+        for (p in prepared) {
+            log.push(i"commit {$ p $}");
+        }
+    } else {
+        for (k in 0..prepared.length()) {
+            let p = prepared[prepared.length() - 1 - k];
+            log.push(i"rollback {$ p $}");
+        }
+    }
+    return log;
+}
+
+println(transfer(["ledger", "fx", "fees", "audit"], "").join("\n"));
+println("---");
+println(transfer(["ledger", "fx", "fees", "audit"], "fees").join("\n"));
+@@@END
+
+@@@ROW ec5038fa-3522-53c6-9859-e79c5cdef9a0
+@@@LOUP_TOPIC declarative comprehensions over address ranges in parallel
+@@@CHECK run
+@@@INSTRUCTION
+Toy MMU exercise, declarative style: build its page-table entries: map 64 virtual pages to physical frames with a comprehension (frame = page XOR 0x15, writable for even pages), split across 4 threads, and print the first few entries.
+@@@EXPLANATION
+Each entry is a pure function of its page number, so a comprehension `[entry(p) for p in start..end]` describes a block with no mutable state, and four such blocks can be built on four threads. A comprehension over the handles joins them, and a nested comprehension flattens the blocks in order. The range form keeps each block's bounds exclusive, so blocks cannot overlap. The entry is encoded as frame shifted left by one with the writable flag in bit 0.
+@@@CODE
+@mode(host.scripted)
+
+func entry(page: int): int {
+    let frame = page ^ 0x15;
+    let writable = if (page % 2 == 0) { 1 } else { 0 };
+    return (frame << 1) | writable;
+}
+
+func block(start: int, end: int): list[int] {
+    return [entry(p) for p in start..end];
+}
+
+let PAGES = 64;
+let parts = 4;
+let size = PAGES // parts;
+let handles = [Thread.spawnWith(func() => block(k * size, (k + 1) * size)) for k in 0..parts];
+let table = [e for h in handles for e in h.join()];
+
+for (p in 0..6) {
+    let e = table[p];
+    println(i"page {$ p $} -> frame {$ e >> 1 $} writable={$ (e & 1) == 1 $}");
+}
+println(i"entries: {$ table.length() $}, last maps to frame {$ table[63] >> 1 $}");
+@@@END
+
+@@@ROW efdd7348-04f3-57df-b7f3-d24458720ffb
+@@@LOUP_TOPIC clause order in nested comprehensions
+@@@CHECK run
+@@@INSTRUCTION
+During review we found a comprehension that was supposed to pair each speaker with each later time slot but produced pairs in the wrong grouping. Show the debugging steps: print the nested comprehension, explain clause order, and give the corrected version plus the equivalent explicit loops.
+@@@EXPLANATION
+In a comprehension with several `for` clauses, the leftmost clause is the outer loop (§1-5.2), exactly like the nesting of explicit `for` loops written top to bottom. The buggy version put the slot clause first, so results were grouped by slot rather than by speaker. Writing the equivalent nested loops next to the comprehension is the quickest way to debug which clause is outer. The corrected comprehension also moves the filter onto the inner clause's variable.
+@@@CODE
+@mode(host.scripted)
+
+let speakers = ["Ada", "Bo"];
+let slots = ["09:00", "10:00", "11:00"];
+
+let buggy = [i"{$ s $}@{$ t $}" for t in slots for s in speakers];
+println(i"buggy (grouped by slot):    {$ buggy $}");
+
+let fixed = [i"{$ s $}@{$ t $}" for s in speakers for t in slots if t != "09:00"];
+println(i"fixed (grouped by speaker): {$ fixed $}");
+
+var explicit: list[string] = [];
+for (s in speakers) {
+    for (t in slots) {
+        if (t != "09:00") {
+            explicit.push(i"{$ s $}@{$ t $}");
+        }
+    }
+}
+println(i"explicit loops:             {$ explicit $}");
+println(i"fixed matches loops: {$ fixed.join(",") == explicit.join(",") $}");
+@@@END
+
+@@@ROW f0ed8dd3-06e6-5cfb-a85f-f0cae5828f35
+@@@LOUP_TOPIC wrapping per-thread loops in try/finally
+@@@CHECK run
+@@@INSTRUCTION
+Show how to wrap each worker thread's processing loop so it always reports how many items it finished, even if an item throws midway, and how the main thread safely collects those reports.
+@@@EXPLANATION
+Inside the worker, the loop runs in a `try` whose `finally` builds the report, so the count of finished items is produced on both the normal and the exceptional path (§1-6.9). The worker returns a `(done, error)` tuple rather than letting the exception escape, which keeps the join loop simple and gives the coordinator complete information. All state is local to the worker function, so the threads share nothing.
+@@@CODE
+@mode(host.scripted)
+
+func process(item: int): void {
+    if (item < 0) {
+        throw ValueError(i"negative item {$ item $}");
+    }
+}
+
+func worker(items: list[int]): (int, string) {
+    var done = 0;
+    var error = "";
+    try {
+        for (item in items) {
+            process(item);
+            done = done + 1;
+        }
+    } catch (ValueError as e) {
+        error = e.message;
+    } finally {
+        println(i"  worker with {$ items.length() $} items finished {$ done $}");
+    }
+    return (done, error);
+}
+
+let work = [[1, 2, 3], [4, -5, 6, 7], [8]];
+var handles: list[ThreadHandle[(int, string)]] = [];
+for (w in work) {
+    handles.push(Thread.spawnWith(func() => worker(w)));
+}
+for (i in 0..handles.length()) {
+    let (done, error) = handles[i].join();
+    let status = if (error.length() == 0) { "ok" } else { i"stopped: {$ error $}" };
+    println(i"worker {$ i $}: {$ done $}/{$ work[i].length() $} {$ status $}");
+}
+@@@END
+
+@@@ROW f8f69d3b-b255-5559-a343-bd40191aba38
+@@@LOUP_TOPIC explicit-stack flood fill replacing recursion
+@@@LIB_NAME floodfill
+@@@CHECK run
+@@@INSTRUCTION
+Our robot-vacuum firmware uses a recursive flood fill to find the reachable floor area on a grid map, and on large maps it overflows the stack. Show how to refactor it into a `while` loop with an explicit stack, keeping the same result on a small map.
+@@@EXPLANATION
+Recursion uses the call stack as an implicit work list, and its depth grows with the size of the region. An explicit stack in a fixed `buffer[int, 64]` holds the same pending cells with a known worst case, and a `while (top > 0)` loop pops one cell per pass and pushes its unvisited neighbours. Bounds checks happen before indexing, and cells are marked when pushed so none is pushed twice, which also bounds the stack by the number of cells. The grid, both fills and the visited set are the vacuum's code, a `@mode(portable)` library (§1-2.4.7); the host harness turns a text map into grid cells and compares the recursive and iterative areas.
+@@@LIB
+@mode(portable)
+
+pub let ROWS = 7;
+pub let COLS = 9;
+
+pub unique class Grid {
+    var open: buffer[bool, 63];
+    var seen: buffer[bool, 63];
+
+    new() {}
+
+    pub modifier func setOpen(r: int, c: int): void {
+        this.open[r * COLS + c] = true;
+    }
+
+    pub modifier func clearSeen(): void {
+        for (i in 0..ROWS * COLS) {
+            this.seen[i] = false;
+        }
+    }
+
+    func free(r: int, c: int): bool {
+        return r >= 0 and r < ROWS and c >= 0 and c < COLS and this.open[r * COLS + c] and not this.seen[r * COLS + c];
+    }
+
+    pub modifier func fillRecursive(r: int, c: int): int {
+        if (not this.free(r, c)) {
+            return 0;
+        }
+        this.seen[r * COLS + c] = true;
+        return 1 + this.fillRecursive(r + 1, c) + this.fillRecursive(r - 1, c) + this.fillRecursive(r, c + 1)
+            + this.fillRecursive(r, c - 1);
+    }
+
+    pub modifier func fillIterative(startR: int, startC: int): int {
+        var stack: buffer[int, 64];
+        var top = 0;
+        stack[top] = startR * COLS + startC;
+        top = top + 1;
+        this.seen[startR * COLS + startC] = true;
+        var area = 0;
+        while (top > 0) {
+            top = top - 1;
+            let cell = stack[top];
+            let r = cell // COLS;
+            let c = cell % COLS;
+            area = area + 1;
+            for (d in 0..4) {
+                let nr = if (d == 0) { r + 1 } else if (d == 1) { r - 1 } else { r };
+                let nc = if (d == 2) { c + 1 } else if (d == 3) { c - 1 } else { c };
+                if (this.free(nr, nc)) {
+                    this.seen[nr * COLS + nc] = true;
+                    stack[top] = nr * COLS + nc;
+                    top = top + 1;
+                }
+            }
+        }
+        return area;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from floodfill import (ROWS, COLS, Grid);
+
+let mapText = [
+    "#########",
+    "#...#...#",
+    "#.#.#.#.#",
+    "#.#...#.#",
+    "#####.###",
+    "#.......#",
+    "#########",
+];
+
+let grid = Grid();
+for (r in 0..ROWS) {
+    for (c in 0..COLS) {
+        if (mapText[r].byteAt(c) == 46) {
+            grid.setOpen(r, c);
+        }
+    }
+}
+
+println(i"recursive area: {$ grid.fillRecursive(1, 1) $}");
+grid.clearSeen();
+println(i"iterative area: {$ grid.fillIterative(1, 1) $}");
+@@@END
+
+@@@ROW 233aa7aa-bd17-59a4-a862-931b3b6876e2
+@@@LOUP_TOPIC unit-testing a byte-scanning header loop
+@@@CHECK test
+@@@TEST_NAME headerscan
+@@@INSTRUCTION
+Write `loup test` unit tests for a low-level function our web server uses: `contentLength(raw)` scans request header lines in a loop, returns the `Content-Length` value as an int, returns -1 when the header is absent, and throws `ValueError` on a non-numeric value. Cover case-insensitive names and stopping at the blank line that ends the headers.
+@@@EXPLANATION
+The function loops over lines and stops with `break` at the first empty line, so a `Content-Length` that appears in the body must be ignored; that is the loop behaviour worth pinning down. Each test calls the function on a crafted request and checks the result with `expectEq`, and the error path is checked with `expectThrows`, which returns the exception for further assertions. The digit check is its own loop over characters, because `toInt()` alone returns 0 for non-numeric text.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+func contentLength(raw: string): int {
+    for (line in raw.split("\n")) {
+        if (line.length() == 0) {
+            break;
+        }
+        let parts = line.split(":");
+        if (parts.length() < 2) {
+            continue;
+        }
+        if (parts[0].trim().toLowerCase() == "content-length") {
+            let value = parts[1].trim();
+            for (ch in value.chars()) {
+                if (not "0123456789".contains(ch)) {
+                    throw ValueError(i"bad Content-Length '{$ value $}'");
+                }
+            }
+            return value.toInt();
+        }
+    }
+    return -1;
+}
+
+func test_reads_value(): void {
+    expectEq(contentLength("POST /x HTTP/1.1\nHost: a\nContent-Length: 42\n\nbody"), 42, "plain header");
+}
+
+func test_case_insensitive(): void {
+    expectEq(contentLength("POST / HTTP/1.1\ncontent-LENGTH: 7\n\n"), 7, "mixed case name");
+}
+
+func test_absent_header(): void {
+    expectEq(contentLength("GET / HTTP/1.1\nHost: a\n\n"), -1, "no header");
+}
+
+func test_stops_at_blank_line(): void {
+    expectEq(contentLength("GET / HTTP/1.1\n\nContent-Length: 99"), -1, "header in body is ignored");
+}
+
+func test_rejects_non_numeric(): void {
+    let e = expectThrows(func(): void { contentLength("PUT / HTTP/1.1\nContent-Length: 12a\n\n"); }, "non-numeric");
+    expect(e.message.contains("12a"), "message names the bad value");
+}
+@@@END
+
+@@@ROW 2fc7c692-b802-5ad7-a0f3-64a5846695f8
+@@@LOUP_TOPIC testing a threaded chunked-sum loop against a serial loop
+@@@CHECK test
+@@@TEST_NAME parallelsum
+@@@INSTRUCTION
+Create unit tests for a library function `parallelSum(xs, workers)` that splits a list across threads with loops and sums the parts. The tests should prove it equals a serial loop for several worker counts, including more workers than elements, and for an empty list.
+@@@EXPLANATION
+The property under test is that the chunking loop covers every element exactly once for any worker count, so each test compares `parallelSum` with a plain serial loop. Rounding the chunk size up and relying on clamped slices (§1-5.3) makes chunks past the end empty rather than out of range, which the "more workers than elements" test pins down. Loops inside a test function are fine for checking several worker counts at once; the context string in `expectEq` names the failing case.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func serialSum(xs: list[int]): int {
+    var total = 0;
+    for (x in xs) {
+        total = total + x;
+    }
+    return total;
+}
+
+func parallelSum(xs: list[int], workers: int): int {
+    if (xs.length() == 0) {
+        return 0;
+    }
+    let size = (xs.length() + workers - 1) // workers;
+    var handles: list[ThreadHandle[int]] = [];
+    for (w in 0..workers) {
+        let part = xs[w * size:(w + 1) * size];
+        handles.push(Thread.spawnWith(func() => serialSum(part)));
+    }
+    var total = 0;
+    for (h in handles) {
+        total = total + h.join();
+    }
+    return total;
+}
+
+func test_matches_serial_for_many_worker_counts(): void {
+    let data = [(i * 17) % 23 - 11 for i in 0..101];
+    let expected = serialSum(data);
+    for (workers in 1..9) {
+        expectEq(parallelSum(data, workers), expected, i"workers={$ workers $}");
+    }
+}
+
+func test_more_workers_than_elements(): void {
+    expectEq(parallelSum([5, 6, 7], 10), 18, "10 workers, 3 elements");
+}
+
+func test_empty_list(): void {
+    expectEq(parallelSum([], 4), 0, "empty input");
+}
+@@@END
+
+@@@ROW 547470e6-5059-54fc-a425-51ef9711a42f
+@@@LOUP_TOPIC testing an async validation loop
+@@@CHECK test
+@@@TEST_NAME batchvalidate
+@@@INSTRUCTION
+Write tests for an async function `validateBatch(records)` that loops over sensor records, awaits a lookup for each device id, and returns the list of invalid record indexes. Tests should cover an all-valid batch, unknown devices, out-of-range readings, and that it does not stop at the first error.
+@@@EXPLANATION
+`loup test` runs `async` test functions as well as plain ones, so a test can `await validateBatch(...)` directly. The function's loop collects every bad index instead of returning early, and one test checks exactly that by expecting several indexes. Index lists are compared element by element via `join`, which gives a readable string to compare and to print on failure.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+let KNOWN = ["th-1", "th-2", "hu-9"];
+
+async func deviceExists(id: string): Task[bool] {
+    return KNOWN.contains(id);
+}
+
+async func validateBatch(records: list[(string, int)]): Task[list[int]] {
+    var invalid: list[int] = [];
+    for (i in 0..records.length()) {
+        let (device, reading) = records[i];
+        let known = await deviceExists(device);
+        if (not known or reading < -50 or reading > 150) {
+            invalid.push(i);
+        }
+    }
+    return invalid;
+}
+
+async func test_all_valid(): Task[void] {
+    let bad = await validateBatch([("th-1", 20), ("hu-9", 55)]);
+    expectEq(bad.length(), 0, "no invalid records");
+}
+
+async func test_unknown_device(): Task[void] {
+    let bad = await validateBatch([("th-1", 20), ("zz-0", 20)]);
+    expectEq(bad.join(","), "1", "unknown device flagged");
+}
+
+async func test_out_of_range(): Task[void] {
+    let bad = await validateBatch([("th-2", 151), ("th-2", -51), ("th-2", 150)]);
+    expectEq(bad.join(","), "0,1", "readings outside -50..150");
+}
+
+async func test_collects_every_error(): Task[void] {
+    let bad = await validateBatch([("x", 0), ("th-1", 0), ("y", 0), ("th-1", 999)]);
+    expectEq(bad.join(","), "0,2,3", "loop keeps going after first error");
+    expect(bad.length() == 3, "three invalid records");
+}
+@@@END
+
+@@@ROW 953643bc-a9f4-563a-ab0b-76f7b77127b6
+@@@LOUP_TOPIC testing a fixed-capacity ring buffer loop
+@@@CHECK test
+@@@TEST_NAME ringbuffer
+@@@INSTRUCTION
+I need idiomatic unit tests for a fixed-capacity ring buffer class used on a memory-limited logger: pushing past capacity overwrites the oldest entry, `toList()` loops from oldest to newest, and the backing list never grows. Write them as a `loup test` file.
+@@@EXPLANATION
+The class keeps a pre-sized list plus `head` and `count`, and its `push` is a `modifier` method because it assigns `var` fields, so test code calls it inside `safe { }`. `toList()` is a loop over `0..count` reading `(head + k) % capacity`, which is exactly the wrap-around logic the tests exercise. A test also checks the backing list's length stays equal to the capacity after many pushes, which is the memory guarantee.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class Ring {
+    pub var slots: list[int];
+    pub var head: int = 0;
+    pub var count: int = 0;
+    pub let capacity: int;
+
+    new(capacity: int) {
+        this.capacity = capacity;
+        this.slots = [0 for i in 0..capacity];
+    }
+
+    pub modifier func push(v: int): void {
+        if (this.count < this.capacity) {
+            this.slots[(this.head + this.count) % this.capacity] = v;
+            this.count = this.count + 1;
+        } else {
+            this.slots[this.head] = v;
+            this.head = (this.head + 1) % this.capacity;
+        }
+    }
+
+    pub func toList(): list[int] {
+        return [this.slots[(this.head + k) % this.capacity] for k in 0..this.count];
+    }
+}
+
+func test_keeps_order_below_capacity(): void {
+    let r = Ring(4);
+    safe {
+        r.push(1);
+        r.push(2);
+    }
+    expectEq(r.toList().join(","), "1,2", "two items in order");
+}
+
+func test_overwrites_oldest(): void {
+    let r = Ring(3);
+    safe {
+        for (v in 1..6) {
+            r.push(v);
+        }
+    }
+    expectEq(r.toList().join(","), "3,4,5", "oldest two overwritten");
+}
+
+func test_storage_never_grows(): void {
+    let r = Ring(5);
+    safe {
+        for (v in 0..1000) {
+            r.push(v);
+        }
+    }
+    expectEq(r.slots.length(), 5, "backing list stays at capacity");
+    expect(r.count == 5, "count capped at capacity");
+}
+@@@END
+
+@@@ROW 9fa0e832-60a3-514b-99be-450cd546e691
+@@@LOUP_TOPIC testing declarative split-and-combine checksums
+@@@HOST_SIDE the image checker runs on the release workstation before images are signed and flashed; it is not device code
+@@@CHECK test
+@@@TEST_NAME blockchecksum
+@@@INSTRUCTION
+Write tests for the release workstation's firmware-image checker, which computes a block checksum declaratively (a comprehension of per-block sums, each block summed on its own thread) and must match the serial checksum for images whose length is not a multiple of the block size.
+@@@EXPLANATION
+The checksum is `sum of (blockSum * (index + 1)) % 65521`, so block order matters and the test catches any reordering. The implementation builds one handle per block with a comprehension and joins them with another, then folds in a loop. Tests compare the parallel result with a serial loop for exact-multiple and ragged lengths, plus an empty image. Clamped slice ends make the last short block safe (§1-5.3).
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+let BLOCK = 64;
+
+func blockSum(xs: list[int]): int {
+    return xs.reduce(0, func(acc: int, x: int) => acc + x);
+}
+
+func fold(sums: list[int]): int {
+    var check = 0;
+    for (i in 0..sums.length()) {
+        check = (check + sums[i] * (i + 1)) % 65521;
+    }
+    return check;
+}
+
+func parallelChecksum(image: list[int]): int {
+    let blocks = (image.length() + BLOCK - 1) // BLOCK;
+    let handles = [Thread.spawnWith(func() => blockSum(image[b * BLOCK:(b + 1) * BLOCK])) for b in 0..blocks];
+    return fold([h.join() for h in handles]);
+}
+
+func serialChecksum(image: list[int]): int {
+    var sums: list[int] = [];
+    var start = 0;
+    while (start < image.length()) {
+        var s = 0;
+        for (i in start..start + BLOCK) {
+            if (i < image.length()) {
+                s = s + image[i];
+            }
+        }
+        sums.push(s);
+        start = start + BLOCK;
+    }
+    return fold(sums);
+}
+
+func test_exact_multiple_of_block(): void {
+    let image = [(i * 31) % 256 for i in 0..256];
+    expectEq(parallelChecksum(image), serialChecksum(image), "256 bytes");
+}
+
+func test_ragged_length(): void {
+    let image = [(i * 7) % 256 for i in 0..300];
+    expectEq(parallelChecksum(image), serialChecksum(image), "300 bytes");
+}
+
+func test_empty_image(): void {
+    expectEq(parallelChecksum([]), 0, "empty image");
+}
+@@@END
+
+@@@ROW a1d057c5-2959-5d60-8baf-60e839de1e8a
+@@@LOUP_TOPIC characterization tests for a loop refactor
+@@@CHECK test
+@@@TEST_NAME tieredrate
+@@@INSTRUCTION
+Before refactoring a messy tiered-shipping-rate loop in our pricing library (nested ifs with a manual counter), I want characterization tests that run the old and new implementations over many weights and assert identical results. Write the tests and the cleaned-up loop.
+@@@EXPLANATION
+Characterization tests capture current behaviour before a refactor: a loop over a range of inputs calls both versions and compares, so any behavioural drift fails with the exact weight in the context string. The new version replaces the counter and nested ifs with a `for` loop over a table of `(limit, rate)` tiers, which is easier to maintain. Edge weights at tier boundaries get their own test because off-by-one changes show up there.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func rateOld(grams: int): int {
+    var cents = 0;
+    var i = 0;
+    while (i < 1) {
+        if (grams <= 500) {
+            cents = 350;
+        } else {
+            if (grams <= 2000) {
+                cents = 700;
+            } else {
+                if (grams <= 10000) {
+                    cents = 1500;
+                } else {
+                    cents = 1500 + ((grams - 10000 + 999) // 1000) * 120;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return cents;
+}
+
+let TIERS: list[(int, int)] = [(500, 350), (2000, 700), (10000, 1500)];
+
+func rateNew(grams: int): int {
+    for ((limit, cents) in TIERS) {
+        if (grams <= limit) {
+            return cents;
+        }
+    }
+    let extraKg = (grams - 10000 + 999) // 1000;
+    return 1500 + extraKg * 120;
+}
+
+func test_same_rates_across_range(): void {
+    for (g in 0..300) {
+        let grams = g * 97;
+        expectEq(rateNew(grams), rateOld(grams), i"{$ grams $} g");
+    }
+}
+
+func test_tier_boundaries(): void {
+    for (grams in [500, 501, 2000, 2001, 10000, 10001, 11000, 11001]) {
+        expectEq(rateNew(grams), rateOld(grams), i"boundary {$ grams $} g");
+    }
+}
+@@@END

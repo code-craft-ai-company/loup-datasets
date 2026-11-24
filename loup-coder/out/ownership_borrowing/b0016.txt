@@ -1,0 +1,1646 @@
+@@@ROW 12f12346-4075-597f-b11e-a039f18aa30d
+@@@LOUP_TOPIC thread capture pitfalls: class captures, shared-list assumptions and borrowed captures
+@@@CHECK run
+@@@INSTRUCTION
+I'm parallelizing a log compactor and want to avoid the classic dangling/racy patterns in Loup. Which mistakes do people actually make when spawning threads, and which ones does the compiler catch for me?
+@@@EXPLANATION
+Mistake 1: capturing an ordinary class instance in a thread closure. Loup rejects it (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1), because two threads holding one mutable object could race or outlive its owner's use. Mistake 2: capturing a borrowed parameter; a labelled borrow is `E_BORROW_THREAD_CAPTURE` and an `excl borrow` is `E_EXCL_BORROW_THREAD_CAPTURE`, since the thread may outlive the frame. Mistake 3, the silent one: pushing into a captured list from a thread and expecting the spawner to see it. The specification gives the thread its own copy of a captured collection (§2-1.8.1), so those pushes never reach the spawner's list and the results are lost. The zero-cost, portable pattern is to give each thread its input as a value and return its output through `join()`. The program uses that pattern; the mistakes are in comments.
+@@@CODE
+@mode(host.scripted)
+
+# Mistake 1: Thread.spawn(func() { safe { stats.add(1); } })   -> E_NON_SENDABLE_CAPTURE
+# Mistake 2: capturing `borrow[~a] lines` inside Thread.spawn  -> E_BORROW_THREAD_CAPTURE
+# Mistake 3: Thread.spawn(func() { results.push(x); })  -- the thread pushes into its own copy; return results instead
+
+func compact(lines: list[string]): list[string] {
+    var out: list[string] = [];
+    var last = "";
+    for (l in lines) {
+        if (l != last) {
+            out.push(l);
+        }
+        last = l;
+    }
+    return out;
+}
+
+let segments = [
+    ["boot", "boot", "net up", "net up", "net up"],
+    ["disk ok", "disk ok", "login"],
+    ["shutdown"],
+];
+var handles: list[ThreadHandle[list[string]]] = [];
+for (seg in segments) {
+    handles.push(Thread.spawnWith(func() => compact(seg)));
+}
+var merged: list[string] = [];
+for (h in handles) {
+    for (line in h.join()) {
+        merged.push(line);
+    }
+}
+println(merged);
+@@@END
+@@@ROW 216a8391-6c13-5773-8f4e-4d7e255c6151
+@@@LOUP_TOPIC unwrap, KeyError and IndexError pitfalls in validation code
+@@@CHECK run
+@@@INSTRUCTION
+Our pacemaker-telemetry validator runs on a box with almost no headroom, and three crashes in a week came from the validation code itself: `unwrap()` on a missing field, `fields["hr"]` on a packet without heart rate, and `values[5]` on a short packet. What pitfalls do these represent in Loup and how should I rewrite the validation so it fails safely?
+@@@EXPLANATION
+None of these is a dangling read: Loup checks every access and throws (`UnwrapError`, `KeyError`, `IndexError`) instead of returning garbage, which is why you saw crashes rather than corrupted readings. The pitfall is using the "must be present" accessors on data that may legitimately be absent. `unwrap()` should only appear where `None` is a bug; the subscript `d[k]` is for keys that must exist, while `d.get(k)` returns an `Option`; and list indexing needs an explicit length check when packets can be short. The safe rewrite turns each absence into a validation message, and allocates nothing beyond the message list. The program shows each original crash being caught and the rewritten validator handling the same packets.
+@@@CODE
+@mode(host.scripted)
+
+let packets: list[dict[string, int]] = [
+    {"hr": 72, "batt": 88},
+    {"batt": 90},
+    {"hr": 300, "batt": 5},
+];
+let waveform = [1, 4, 9];
+
+# The original crashes, caught here so they can be shown:
+try {
+    println(packets[1]["hr"]);
+} catch (KeyError as e) {
+    println(i"pitfall subscript: {$ e.message $}");
+}
+try {
+    println(packets[1].get("hr").unwrap());
+} catch (UnwrapError as e) {
+    println(i"pitfall unwrap: {$ e.message $}");
+}
+try {
+    println(waveform[5]);
+} catch (IndexError as e) {
+    println(i"pitfall index: {$ e.message $}");
+}
+
+func validate(p: dict[string, int], wave: list[int]): list[string] {
+    var problems: list[string] = [];
+    match p.get("hr") {
+        Some(hr) => {
+            if (hr < 25 or hr > 250) {
+                problems.push(i"heart rate {$ hr $} out of range");
+            }
+        },
+        None => problems.push("missing heart rate"),
+    }
+    if ((p.get("batt") ?? 0) < 10) {
+        problems.push("battery low");
+    }
+    if (wave.length() < 6) {
+        problems.push(i"waveform too short ({$ wave.length() $} samples)");
+    }
+    return problems;
+}
+
+for (i in 0..packets.length()) {
+    println(i"packet {$ i $}: {$ validate(packets[i], waveform) $}");
+}
+@@@END
+@@@ROW 41e301cd-b306-56ab-8750-9b12539b5a8c
+@@@LOUP_TOPIC Atomic read-then-write races versus single atomic operations
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls should I know about when managing shared counters across threads in a `host.native` Loup service? The compiler forced me to use `Atomic[int]`, so I assumed every use of it is automatically safe.
+@@@EXPLANATION
+The Sendable rule guarantees there is no unsynchronized shared field and no thread reading an object that has been freed (§2-1.8.1), but it cannot make a sequence of atomic operations atomic. Pitfall 1: `let v = a.load(); a.store(v + 1)` looks atomic but two threads can both read the same `v`, losing an update; use `fetchAdd`, or a `compareExchange` retry loop for anything more complex. Pitfall 2: re-entering a `Mutex` from inside its own `withLock` body is a `LifetimeError` trap, not a second acquisition (§2-1.8.2), so keep lock bodies short and never lock the same mutex twice. The program counts with `fetchAdd` and updates a high-water mark with a correct CAS loop.
+@@@CODE
+@mode(host.native)
+
+class Gauges implements Sendable {
+    pub let active: Atomic[int] = Atomic.new(0);
+    pub let peak: Atomic[int] = Atomic.new(0);
+
+    ## Raises the peak to `v` if it is higher, without losing a concurrent update.
+    pub func notePeak(v: int): void {
+        while (true) {
+            let current = this.peak.load();
+            if (v <= current) {
+                return;
+            }
+            let (swapped, seen) = this.peak.compareExchange(current, v);
+            if (swapped) {
+                return;
+            }
+        }
+    }
+}
+
+func main(): void {
+    let g = Gauges();
+    var workers: list[Thread] = [];
+    for (w in 0..4) {
+        workers.push(Thread.spawn(func(): void {
+            for (i in 0..25) {
+                let now = g.active.fetchAdd(1) + 1;
+                g.notePeak(now);
+                g.active.fetchSub(1);
+            }
+        }));
+    }
+    for (t in workers) {
+        t.join();
+    }
+    println(i"active at end: {$ g.active.load() $}");
+    println(i"peak concurrency observed: at least 1 = {$ g.peak.load() >= 1 $}");
+}
+@@@END
+@@@ROW f9a491d4-4b58-570f-b663-bb7336ddc83e
+@@@LOUP_TOPIC optimization pitfalls: retaining borrows, caching positions, trusting weak links
+@@@CHECK run
+@@@INSTRUCTION
+While optimizing a high-traffic API's hot path, my team made three "clever" changes: a cache function takes `borrow req: Request` and stores it, a handler caches list positions of rate-limit buckets, and an observer list uses `weak` fields expecting them to clear themselves. What are the pitfalls with each in Loup, and what's the safe optimization?
+@@@EXPLANATION
+Storing a `borrow` parameter breaks the contract that a plain borrow does not outlive the call; the specification makes it `E_BORROW_ESCAPE`, so declare the parameter `shares` instead. Use `shares` for anything kept: it is equally cheap at the call and makes the retention visible. Caching list positions is fast until a bucket is removed and every later position shifts; key buckets by a stable string in a dict instead, which is still a single lookup. A `weak` observer field does become `None` once nothing else holds the observer (§1-8.6), but when that happens depends on every other holder, so delivery that relies on it is fragile; remove observers explicitly when they unsubscribe. None of these can corrupt memory, since ARC keeps referenced objects alive and indexes are checked, but each gives wrong answers. The program implements the safe versions.
+@@@CODE
+@mode(host.scripted)
+
+class Request {
+    pub let client: string;
+    pub let path: string;
+    new(client: string, path: string) {
+        this.client = client;
+        this.path = path;
+    }
+}
+
+class RecentRequests {
+    var kept: list[Request] = [];
+    pub modifier func remember(shares r: Request): void {
+        this.kept.push(r);
+        if (this.kept.length() > 3) {
+            this.kept.remove(0);
+        }
+    }
+    pub func size(): int {
+        return this.kept.length();
+    }
+}
+
+var buckets: dict[string, int] = {"alice": 5, "bob": 1, "carol": 3};
+
+func allow(client: string): bool {
+    let left = buckets.get(client) ?? 0;
+    if (left == 0) {
+        return false;
+    }
+    buckets[client] = left - 1;
+    return true;
+}
+
+let recent = RecentRequests();
+safe {
+    for (c in ["alice", "bob", "bob", "carol"]) {
+        let req = Request(c, "/api/items");
+        recent.remember(shares: req);
+        println(i"{$ c $}: {$ if (allow(c)) { "200" } else { "429" } $}");
+    }
+}
+buckets.remove("alice");
+println(i"carol after alice's bucket was removed: {$ buckets["carol"] $} tokens");
+println(i"recent requests kept: {$ recent.size() $}");
+@@@END
+@@@ROW 044a69cf-1ccb-58ed-8c9b-0c713e329ea6
+@@@LOUP_TOPIC shares verb and observer lifetimes in a library
+@@@CHECK run
+@@@INSTRUCTION
+Describe how ownership relates to dangling references in Loup, in terms of something I'm implementing right now: an event-bus library where subscribers register handler objects and can unsubscribe. Show the imperative implementation.
+@@@EXPLANATION
+Ownership in Loup decides lifetime, and lifetime decides whether a reference can dangle. When the bus stores a subscriber it must declare `shares` on that parameter, so every caller acknowledges `shares: handler` (§3-2.4.9); the stored reference then counts toward the handler's lifetime (ARC semantics, §1-8.1.1), so the bus can never call a handler that has been freed. Unsubscribing removes the bus's reference, after which the handler lives only as long as the caller keeps it. Delivery uses the default `reads` verb for the event, which borrows it for the call only. The program subscribes two handlers, publishes, unsubscribes one and publishes again.
+@@@CODE
+@mode(host.scripted)
+
+class Handler {
+    pub let name: string;
+    pub var received: int = 0;
+    new(name: string) {
+        this.name = name;
+    }
+    pub modifier func handle(event: string): void {
+        this.received = this.received + 1;
+        println(i"  {$ this.name $} got '{$ event $}'");
+    }
+}
+
+class EventBus {
+    var subscribers: list[Handler] = [];
+
+    pub modifier func subscribe(shares h: Handler): void {
+        this.subscribers.push(h);
+    }
+
+    pub modifier func unsubscribe(name: string): void {
+        var i = 0;
+        while (i < this.subscribers.length()) {
+            if (this.subscribers[i].name == name) {
+                this.subscribers.remove(i);
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+
+    pub func publish(event: string): void {
+        safe {
+            for (h in this.subscribers) {
+                h.handle(event);
+            }
+        }
+    }
+}
+
+let bus = EventBus();
+let audit = Handler("audit");
+let mailer = Handler("mailer");
+safe {
+    bus.subscribe(shares: audit);
+    bus.subscribe(shares: mailer);
+}
+println("publish user.created:");
+bus.publish("user.created");
+safe {
+    bus.unsubscribe("mailer");
+}
+println("publish user.deleted:");
+bus.publish("user.deleted");
+println(i"audit={$ audit.received $}, mailer={$ mailer.received $}");
+@@@END
+@@@ROW 20b36530-34bf-5be3-924b-dfaeed7aeb66
+@@@LOUP_TOPIC uncounted borrows versus counted references
+@@@CHECK run
+@@@INSTRUCTION
+How do ARC ownership and the zero-cost `borrow` keyword fit together in Loup's memory-safety story? I'm validating JSON payload schemas on a busy web server and want the validator to cost nothing in reference counting without giving up any safety.
+@@@EXPLANATION
+ARC is the ownership baseline: every stored reference to a class instance counts, and an object lives while any count remains (§1-8.1.1), which is why references cannot dangle. Counting has a cost, so Loup lets a function declare that it only needs the object during the call: a `borrow` parameter (or a plain `reads` one) passes the caller's reference without retaining it (§3-2.4.1). That is safe because the caller's own counted reference necessarily outlives the call, and because a plain borrow may not be stored or returned. So the validator is zero-cost and the schema object remains owned by whoever registered it. The program validates three payloads against one schema passed by `borrow` at every level.
+@@@CODE
+@mode(host.scripted)
+
+class Schema {
+    pub let required: list[string];
+    pub let maxLength: int;
+    new(required: list[string], maxLength: int) {
+        this.required = required;
+        this.maxLength = maxLength;
+    }
+}
+
+func missingFields(borrow s: Schema, payload: dict[string, string]): list[string] {
+    var missing: list[string] = [];
+    for (field in s.required) {
+        if (not payload.contains(field)) {
+            missing.push(field);
+        }
+    }
+    return missing;
+}
+
+func tooLong(borrow s: Schema, payload: dict[string, string]): list[string] {
+    var long: list[string] = [];
+    for (key in payload.keys()) {
+        if (payload[key].length() > s.maxLength) {
+            long.push(key);
+        }
+    }
+    return long;
+}
+
+func validate(borrow s: Schema, payload: dict[string, string]): string {
+    let missing = missingFields(borrow s, payload);
+    let long = tooLong(borrow s, payload);
+    if (missing.length() == 0 and long.length() == 0) {
+        return "valid";
+    }
+    return i"missing={$ missing $} tooLong={$ long $}";
+}
+
+let signup = Schema(["email", "name"], 20);
+let payloads: list[dict[string, string]] = [
+    {"email": "a@b.io", "name": "Ana"},
+    {"name": "Bo"},
+    {"email": "x@y.io", "name": "A name that is far too long"},
+];
+for (p in payloads) {
+    println(validate(borrow signup, p));
+}
+@@@END
+@@@ROW 244eb966-b2ca-595a-9f65-93735c8c8d80
+@@@LOUP_TOPIC getters returning value copies and modifier methods instead of exposed internals
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a production inventory module that came from C++, where `Warehouse::bins()` returned a reference to an internal vector and callers mutated it. What's the idiomatic Loup refactor, and how does Loup's ownership model remove the risk of callers holding references into storage that the warehouse later replaces?
+@@@EXPLANATION
+In Loup a collection field read through a method comes back as a value: binding the result copies it (§1-10.3), so no caller holds a reference into the warehouse's internal list, and replacing or reallocating that list can never leave a caller pointing at old storage. Writing straight through the getter's result is a compile error (`E_WRITE_THROUGH_TEMPORARY`), which catches the old C++ habit. The idiomatic refactor exposes intent-revealing `modifier` methods (`stock`, `pick`) that callers invoke inside `safe { }`, and read-only queries that return values. The program shows that a caller's copy is independent and that changes go through the methods.
+@@@CODE
+@mode(host.scripted)
+
+class Warehouse {
+    var bins: dict[string, int] = {};
+
+    pub func snapshot(): dict[string, int] {
+        return this.bins;
+    }
+
+    pub modifier func stock(sku: string, qty: int): void {
+        this.bins[sku] = (this.bins.get(sku) ?? 0) + qty;
+    }
+
+    pub modifier func pick(sku: string, qty: int): bool {
+        let have = this.bins.get(sku) ?? 0;
+        if (have < qty) {
+            return false;
+        }
+        this.bins[sku] = have - qty;
+        return true;
+    }
+
+    pub modifier func compact(): void {
+        var fresh: dict[string, int] = {};
+        for (k in this.bins.keys()) {
+            if (this.bins[k] > 0) {
+                fresh[k] = this.bins[k];
+            }
+        }
+        this.bins = fresh;
+    }
+}
+
+let wh = Warehouse();
+safe {
+    wh.stock("bolt-m4", 100);
+    wh.stock("nut-m4", 2);
+}
+var view = wh.snapshot();
+view["bolt-m4"] = 0;
+safe {
+    println(i"pick 2 nuts: {$ wh.pick("nut-m4", 2) $}");
+    wh.compact();
+}
+println(i"caller's old view: {$ view $}");
+println(i"warehouse now: {$ wh.snapshot() $}");
+@@@END
+@@@ROW 2b717ab6-5f06-5c4f-a2c2-7809cab88bdc
+@@@LOUP_TOPIC value collections and object references in a file-scanning CLI
+@@@CHECK run
+@@@INSTRUCTION
+Explain the relationship between Loup's ownership model and the absence of dangling references for a CLI that scans thousands of files: it keeps a list of `FileInfo` objects, groups them into per-extension lists, and later prunes the big list. Will the groups be left pointing at pruned entries?
+@@@EXPLANATION
+The groups and the big list are separate list values, and each element is a reference to a `FileInfo` object. Pruning the big list removes its references, but each object is kept alive by the group that still refers to it (ARC semantics, §1-8.1.1), so nothing is left pointing at freed memory. Because lists are values (§1-10.3), the groups also did not change when the big list was pruned. So the answer is "no dangling, by construction"; what you must decide is whether pruning should also remove entries from the groups, which is a logical choice, not a memory-safety one. The program scans a small set of files, groups them, prunes the main list, and shows the groups intact.
+@@@CODE
+@mode(host.scripted)
+
+class FileInfo {
+    pub let path: string;
+    pub let bytes: int;
+    new(path: string, bytes: int) {
+        this.path = path;
+        this.bytes = bytes;
+    }
+    pub func ext(): string {
+        let dot = this.path.lastIndexOf(".");
+        if (dot < 0) {
+            return "";
+        }
+        return this.path.substring(dot + 1, this.path.length());
+    }
+}
+
+var all = [
+    FileInfo("src/main.lp", 4200),
+    FileInfo("README.md", 900),
+    FileInfo("src/util.lp", 1300),
+    FileInfo("build/out.bin", 900000),
+    FileInfo("docs/guide.md", 12000),
+];
+
+var groups: dict[string, list[FileInfo]] = {};
+for (f in all) {
+    var g = groups.get(f.ext()) ?? [];
+    g.push(f);
+    groups[f.ext()] = g;
+}
+
+var kept: list[FileInfo] = [];
+for (f in all) {
+    if (f.bytes < 100000) {
+        kept.push(f);
+    }
+}
+all = kept;
+println(i"main list after prune: {$ all.length() $} files");
+for (ext in ["lp", "md", "bin"]) {
+    var names: list[string] = [];
+    for (f in groups[ext]) {
+        names.push(i"{$ f.path $} ({$ f.bytes $})");
+    }
+    println(i".{$ ext $}: {$ names.join(", ") $}");
+}
+@@@END
+@@@ROW 2c5386ed-8b5e-5cfb-a058-99c583d18f00
+@@@LOUP_TOPIC unique class peripheral handles released by takes
+@@@LIB_NAME i2cbus
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a firmware driver where the I2C peripheral handle used to be a global that any module could touch, even after `i2c_release()`. How does Loup's ownership model, specifically a `unique class`, relate to preventing that dangling use, and what does the idiomatic refactor look like?
+@@@EXPLANATION
+A `unique class` instance always has exactly one owner and is never reference-counted or aliased (§1-8.11, §3-2.4.7). Ownership moves explicitly: lending it with the default verb or `edits` gives temporary access, and passing it to a `takes` parameter transfers it, after which the old binding is unusable (`E_USE_AFTER_TAKE`). Making `release` a function that takes the handle therefore turns "use after release" into a compile error instead of a run-time fault, and there is no global for other modules to reach. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness initialises the bus, makes two transfers, and releases it; the commented line is the use the compiler rejects.
+@@@LIB
+@mode(portable)
+
+## The peripheral handle: exactly one owner, never aliased.
+pub unique class I2cBus {
+    pub let id: int;
+    pub var transfers: int = 0;
+    pub var lastAddr: int = 0;
+    pub var lastData: int = 0;
+
+    new(id: int) {
+        this.id = id;
+    }
+
+    pub modifier func write(addr: int, data: int): void {
+        this.transfers = this.transfers + 1;
+        this.lastAddr = addr;
+        this.lastData = data;
+    }
+}
+
+pub func setBrightness(edits bus: I2cBus, level: int): void {
+    bus.write(60, level);
+}
+
+## Release consumes the handle; returns the transfer count for the log.
+pub func release(takes bus: I2cBus): int {
+    return bus.transfers;
+}
+@@@CODE
+@mode(host.scripted)
+
+from i2cbus import (I2cBus, setBrightness, release);
+
+unique let bus = I2cBus(1);
+setBrightness(edits: bus, 128);
+bus.write(72, 1);
+println(i"i2c{$ bus.id $}: last address {$ bus.lastAddr $}");
+let n = release(takes: bus);
+# setBrightness(edits: bus, 10);   // E_USE_AFTER_TAKE: the bus was released
+println(i"i2c1: released after {$ n $} transfer(s)");
+@@@END
+@@@ROW 4ea84ee7-5c1f-54ca-a052-484a966c5348
+@@@LOUP_TOPIC del with finalize for releasing a large index early
+@@@CHECK run
+@@@INSTRUCTION
+My `logq` CLI builds a large in-memory search index, answers a query, and then does a long export phase that doesn't need the index. How does Loup's ownership model let me hand the index back early without any risk of later code using it? And is `del` the right tool or just reassigning?
+@@@EXPLANATION
+Memory in Loup is reclaimed when the last reference to an object goes away (ARC semantics, §1-8.1.1), so the index is freed once nothing refers to it. `del index;` makes that point explicit: it calls the object's `finalize()` immediately and leaves the binding uninitialized, so any later use is a compile-time error (`E_USE_AFTER_DEL`, §1-6.11), which is stronger than reassigning a `var`, where the name stays usable. Copy out what the export phase needs (the query result) before the `del`. `del` accepts only a `Finalizable` value (`E_DEL_NOT_FINALIZABLE`), so the index class declares it, and the explicit `del` makes the release point obvious to readers. The program builds an index, queries it, releases it with `del`, and exports the result.
+@@@CODE
+@mode(host.scripted)
+
+class SearchIndex implements Finalizable {
+    var postings: dict[string, list[int]] = {};
+    pub var terms: int = 0;
+
+    pub modifier func add(lineNo: int, line: string): void {
+        for (word in line.split(" ")) {
+            var hits = this.postings.get(word) ?? [];
+            hits.push(lineNo);
+            this.postings[word] = hits;
+        }
+        this.terms = this.postings.length();
+    }
+
+    pub func lookup(word: string): list[int] {
+        return this.postings.get(word) ?? [];
+    }
+
+    pub func finalize(): void {
+        println(i"index released ({$ this.terms $} terms)");
+    }
+}
+
+let lines = ["error disk full", "info started", "error timeout", "warn slow disk"];
+let index = SearchIndex();
+safe {
+    for (i in 0..lines.length()) {
+        index.add(i, lines[i]);
+    }
+}
+let matches = index.lookup("error");
+del index;
+# index.lookup("disk");   // E_USE_AFTER_DEL
+
+println("exporting:");
+for (n in matches) {
+    println(i"  line {$ n $}: {$ lines[n] $}");
+}
+@@@END
+@@@ROW 5549f125-fa6d-5703-b22b-4fedc0cab8a2
+@@@LOUP_TOPIC lifetime-parameterized results in a maintainable parsing library
+@@@CHECK run
+@@@INSTRUCTION
+How does the relationship between ownership and lifetimes in Loup shape the design of a maintainable query-string parsing library? I want `param(url, "page")` to return the value without copying, and future maintainers shouldn't be able to accidentally return a view that outlives the URL.
+@@@EXPLANATION
+Ownership says who keeps a value alive; a lifetime label says how long a borrowed view of it may be used. A library function that returns part of its input declares both: `func param[lifetime ~u](borrow[~u] url: string, key: string): Option[Slice[~u]]`, where `Slice[lifetime ~src]` is a struct holding `borrow[~src] text` plus offsets (§1-10.11, §3-2.4.2). The caller still owns the URL; the result is a view whose validity the compiler checks against it, and the labels are erased at run time. If a maintainer drops the label and lets the struct's lifetime be inferred, returning it becomes `E_INFERRED_LIFETIME_RETURN`, so the design cannot quietly regress. The program extracts three parameters from one URL.
+@@@CODE
+@mode(host.scripted)
+
+struct Slice[lifetime ~src] {
+    borrow[~src] text: string;
+    start: int;
+    end: int;
+    pub func value(): string {
+        return this.text.substring(this.start, this.end);
+    }
+}
+
+func indexFrom(s: string, needle: string, start: int): int {
+    if (start >= s.length()) {
+        return -1;
+    }
+    let rel = s.substring(start, s.length()).indexOf(needle);
+    if (rel < 0) {
+        return -1;
+    }
+    return rel + start;
+}
+
+pub func param[lifetime ~u](borrow[~u] url: string, key: string): Option[Slice[~u]] {
+    let q = url.indexOf("?");
+    if (q < 0) {
+        return None;
+    }
+    var start = q + 1;
+    while (start < url.length()) {
+        var end = indexFrom(url, "&", start);
+        if (end < 0) {
+            end = url.length();
+        }
+        let eq = indexFrom(url, "=", start);
+        if (eq > 0 and eq < end and url.substring(start, eq) == key) {
+            return Some(Slice(text = url, start = eq + 1, end = end));
+        }
+        start = end + 1;
+    }
+    return None;
+}
+
+let url = "https://shop.example/search?q=lamp&page=3&sort=price";
+for (key in ["page", "sort", "lang"]) {
+    match param(url, key) {
+        Some(s) => println(i"{$ key $} = {$ s.value() $} (at {$ s.start $}..{$ s.end $})"),
+        None => println(i"{$ key $} not present"),
+    }
+}
+@@@END
+@@@ROW 9632f643-fee2-5f46-a404-6c3ca4f1c4e0
+@@@LOUP_TOPIC structs that cannot hold class references
+@@@LIB_NAME irrigation
+@@@CHECK run
+@@@INSTRUCTION
+High-level explanation wanted: in our irrigation controller, a `Schedule` struct is copied into each zone's settings. A colleague wanted to put a `Pump` class reference inside that struct and the compiler refused. How does that rule connect ownership to memory safety, and how should the zone settings refer to their pump instead?
+@@@EXPLANATION
+A struct is a value: every copy is fully independent (§1-10.3). If a struct could hold a plain class reference, copies would silently share one mutable `Pump`, and the struct's value semantics, plus guarantees such as `edits` being deeply exclusive, would break; so a class-typed struct field is rejected (`E_STRUCT_CLASS_FIELD`, §1-10.3.1). The settings should name their pump by a value, a pump id, and the controller, which owns the pumps, resolves it. Each pump is a `unique class` with exactly one owner. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness copies one schedule into three zones, waters them, and shows that the base schedule is untouched and an unknown pump id is reported.
+@@@LIB
+@mode(portable)
+
+# Rejected: struct Schedule { var minutes: int; pump: Pump; }   -> E_STRUCT_CLASS_FIELD
+
+pub struct Schedule {
+    pub var minutes: int;
+    pub startHour: int;
+    pub pumpId: int;
+}
+
+## One pump per id; the controller owns it.
+pub unique class Pump {
+    pub let id: int;
+    pub var runMinutes: int = 0;
+
+    new(id: int) {
+        this.id = id;
+    }
+
+    pub modifier func run(minutes: int): void {
+        this.runMinutes = this.runMinutes + minutes;
+    }
+}
+
+## The zone names its pump by value; this only runs it if the ids match.
+pub func water(edits pump: Pump, zone: Schedule): bool {
+    if (pump.id != zone.pumpId) {
+        return false;
+    }
+    pump.run(zone.minutes);
+    return true;
+}
+@@@CODE
+@mode(host.scripted)
+
+from irrigation import (Schedule, Pump, water);
+
+unique let north = Pump(1);
+unique let south = Pump(2);
+
+let base = Schedule(minutes = 15, startHour = 6, pumpId = 1);
+var lawn = base;
+var beds = base with (pumpId = 2);
+lawn.minutes = 25;
+
+for (zone in [lawn, beds, base with (pumpId = 3)]) {
+    if (water(edits: north, zone)) {
+        println(i"north pump: {$ north.runMinutes $} min total");
+    } else if (water(edits: south, zone)) {
+        println(i"south pump: {$ south.runMinutes $} min total");
+    } else {
+        println(i"no pump {$ zone.pumpId $} configured");
+    }
+}
+println(i"base schedule still {$ base.minutes $} min");
+@@@END
+@@@ROW 96c198c1-6ddb-59c0-add6-52ca3a81dbd3
+@@@LOUP_TOPIC Sendable values as the link between ownership and thread safety
+@@@CHECK run
+@@@INSTRUCTION
+Relate Loup's ownership model to dangling-reference safety when parallelizing a memory-tight Monte Carlo pi estimator. Each worker needs its own random stream and returns a hit count. Why is it idiomatic to pass seeds and counts as plain values?
+@@@EXPLANATION
+Ownership decides who may keep or change data; across threads Loup enforces it with the Sendable rule: a thread closure may capture only Sendable values such as numbers, strings and value collections, and not ordinary class instances (§2-1.8.1). Plain values are copied into the thread, so the thread owns everything it reads and nothing it reads can be freed or changed by another thread. Each worker returns its hit count through `join()`, which transfers that value back. This needs no locks and only a few integers of memory per worker. The program runs four workers with a small linear congruential generator each.
+@@@CODE
+@mode(host.scripted)
+
+func hits(seed: int, samples: int): int {
+    var state = seed;
+    var inside = 0;
+    for (i in 0..samples) {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let x = state % 10000;
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let y = state % 10000;
+        if (x * x + y * y < 100000000) {
+            inside = inside + 1;
+        }
+    }
+    return inside;
+}
+
+let samples = 5000;
+var handles: list[ThreadHandle[int]] = [];
+for (seed in [11, 23, 37, 41]) {
+    handles.push(Thread.spawnWith(func() => hits(seed, samples)));
+}
+var inside = 0;
+for (h in handles) {
+    inside = inside + h.join();
+}
+let total = samples * 4;
+let estimate = 4.0 * (inside as float) / (total as float);
+println(i"pi ~ {$ estimate $} from {$ total $} samples");
+@@@END
+@@@ROW a59a944c-8c5b-54a1-aa9b-7bf49a70b434
+@@@LOUP_TOPIC cost of strong, weak and unowned links in native code
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+For a `host.native` production service with millions of small graph nodes, what is the relationship between Loup's ownership options for back links (strong, `weak`, `unowned[~a]`) and both memory safety and runtime cost? Show the low-level version you'd pick for a parse tree that is built and discarded in one function.
+@@@EXPLANATION
+A strong back link counts, so with the forward link it forms a cycle that reference counting never frees: safe from dangling but leaky. A `weak` link does not count and is specified to become `None` when its target is freed, which needs runtime bookkeeping (§1-8.6). An `unowned[~a]` link neither counts nor checks at run time: the compiler proves from scope nesting that the target outlives the holder, rejecting violations with `E_UNOWNED_LIFETIME_MISMATCH` (§3-2.4.3). For a parse tree created and discarded within one function, every node lives in the same scope, so `unowned` gives safety at zero runtime cost. The program builds an expression tree with unowned parent links and computes each leaf's depth.
+@@@CODE
+@mode(host.native)
+
+class ExprNode[lifetime ~tree] {
+    pub let op: string;
+    pub unowned[~tree] var parent: ExprNode[~tree]?;
+    new(op: string, parent: ExprNode[~tree]?) {
+        this.op = op;
+        this.parent = parent;
+    }
+    pub func depth(): int {
+        var d = 0;
+        var cur = this.parent;
+        while (cur != None) {
+            d = d + 1;
+            cur = cur.unwrap().parent;
+        }
+        return d;
+    }
+}
+
+func analyze(): void {
+    let plus = ExprNode("+", None);
+    let times = ExprNode("*", Some(plus));
+    let a = ExprNode("a", Some(times));
+    let b = ExprNode("b", Some(times));
+    let c = ExprNode("c", Some(plus));
+    for (leaf in [a, b, c]) {
+        println(i"leaf {$ leaf.op $} at depth {$ leaf.depth() $}");
+    }
+}
+
+func main(): void {
+    analyze();
+    println("tree discarded with its scope");
+}
+@@@END
+@@@ROW a840b98b-94d7-56d4-ba78-1b19d0d3b2dd
+@@@LOUP_TOPIC checked indexing and clamped slices on sensor windows
+@@@LIB_NAME vibwin
+@@@CHECK run
+@@@INSTRUCTION
+I'm validating windows of samples from a vibration sensor on many embedded nodes. Explain the relationship between Loup's ownership/value model and safe access here: why can a window slice never alias or dangle from the source buffer, and how do clamped slices differ from checked indexing when the requested window runs off the end?
+@@@EXPLANATION
+On the node, a window is a value of its own, a start and a size, and the samples stay in one fixed buffer; a window refers to positions, not to memory, so it cannot dangle when the buffer is refilled, and reading through it is always bounds-checked (§1-10.3). Host-side list slices `samples[a:b]` return new lists and clamp out-of-range bounds, so a window that runs off the end silently comes back shorter (§1-5.3); direct indexing, in contrast, is checked and fails with `IndexError`. The validation code therefore checks the window against the capacity up front and returns `None` instead of a short window. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness validates an in-range and an overrunning window and shows the checked index failing.
+@@@LIB
+@mode(portable)
+
+pub const CAPACITY: int = 8;
+
+## A window is a value: a start and a size, checked against the buffer before use.
+pub struct Window {
+    pub start: int;
+    pub size: int;
+}
+
+pub unique class Samples {
+    var data: buffer[int, 8];
+
+    pub func at(i: int): int {
+        return this.data[i];
+    }
+
+    pub modifier func set(i: int, v: int): void {
+        this.data[i] = v;
+    }
+}
+
+## Never clamps silently: a window that runs off the end is None.
+pub func window(start: int, size: int): Option[Window] {
+    if (start < 0 or size <= 0 or start + size > CAPACITY) {
+        return None;
+    }
+    return Some(Window(start = start, size = size));
+}
+
+pub func peak(borrow s: Samples, w: Window): int {
+    var p = s.at(w.start);
+    for (i in w.start..w.start + w.size) {
+        if (s.at(i) > p) {
+            p = s.at(i);
+        }
+    }
+    return p;
+}
+@@@CODE
+@mode(host.scripted)
+
+from vibwin import (Samples, window, peak);
+
+unique let s = Samples();
+let raw = [3, 8, 2, 9, 4, 7, 1, 6];
+for (i in 0..raw.length()) {
+    s.set(i, raw[i]);
+}
+
+match window(0, 4) {
+    Some(w) => println(i"window 0..4: peak {$ peak(borrow s, w) $}"),
+    None => println("window 0..4 rejected"),
+}
+match window(6, 4) {
+    Some(w) => println(i"window 6..10: peak {$ peak(borrow s, w) $}"),
+    None => println(i"window at 6 rejected; a host list slice would have clamped to {$ raw[6:10].length() $} samples"),
+}
+try {
+    println(s.at(9));
+} catch (IndexError as e) {
+    println(i"direct index: {$ e.message $}");
+}
+@@@END
+@@@ROW d34a1a81-6014-5ca8-824d-e90b5c904320
+@@@LOUP_TOPIC noescape callbacks that cannot outlive the call
+@@@CHECK run
+@@@INSTRUCTION
+In a collections library, `forEachRow(table, visitor)` calls the visitor for each row. How does marking the parameter `noescape fn` relate ownership to safety — specifically, how does it stop a visitor (or anything it captured) from being kept around and used after the table is gone, at zero cost?
+@@@EXPLANATION
+A `noescape fn` parameter may only be called during the call it was passed to: storing it in a field, returning it, capturing it in another closure, or handing it to a thread is `E_NOESCAPE_ESCAPE` (§3-2.4.1). So the library cannot keep the visitor, and whatever the visitor captured is only used while the caller's frame, which owns those captures, is still running. Because the closure cannot escape, a native build need not heap-allocate or retain it, so the guarantee costs nothing. The program sums a column and collects names through two visitors.
+@@@CODE
+@mode(host.scripted)
+
+struct Row {
+    name: string;
+    score: int;
+}
+
+pub func forEachRow(table: list[Row], visitor: noescape fn(Row): void): int {
+    var n = 0;
+    for (r in table) {
+        visitor(r);
+        n = n + 1;
+    }
+    return n;
+}
+
+let table = [Row(name = "ada", score = 91), Row(name = "bo", score = 78), Row(name = "cy", score = 85)];
+
+var total = 0;
+var names: list[string] = [];
+let visited = forEachRow(table, func(r: Row): void {
+    global total;
+    total = total + r.score;
+});
+forEachRow(table, func(r: Row): void {
+    if (r.score > 80) {
+        names.push(r.name);
+    }
+});
+println(i"visited {$ visited $} rows, total score {$ total $}");
+println(i"above 80: {$ names $}");
+@@@END
+@@@ROW e81c57c1-6b64-5661-b3a5-243e9543bbde
+@@@LOUP_TOPIC value snapshots serialized across await points
+@@@CHECK run
+@@@INSTRUCTION
+In an async backup agent, I serialize a `Profile` object to JSON, await an upload, then log what was uploaded. Describe how Loup's ownership model keeps that maintainable and memory-safe, given that other code may modify the profile while the upload is in flight.
+@@@EXPLANATION
+The profile object itself cannot dangle across the `await`, because the task's binding keeps it alive (ARC semantics, §1-8.1.1). The maintainability issue is consistency: if the task re-read the live profile after the upload, it could log something different from what it sent. Taking a value snapshot (a struct copied from the object's fields) before serializing fixes that: the struct is independent of the object (§1-10.3), and passing it into the upload with `takes` makes the hand-off explicit. The log line comes from the same snapshot. The program changes the live profile while the upload is suspended and logs the snapshot's version.
+@@@CODE
+@mode(host.scripted)
+
+class Profile {
+    pub let user: string;
+    pub var email: string;
+    pub var version: int = 1;
+    new(user: string, email: string) {
+        this.user = user;
+        this.email = email;
+    }
+}
+
+struct ProfileSnapshot {
+    user: string;
+    email: string;
+    version: int;
+}
+
+let live = Profile("kai", "kai@old.example");
+
+async func upload(takes s: ProfileSnapshot): Task[int] {
+    safe {
+        live.email = "kai@new.example";
+        live.version = live.version + 1;
+    }
+    return s.user.length() + s.email.length();
+}
+
+async func backup(p: Profile): Task[void] {
+    let snap = ProfileSnapshot(user = p.user, email = p.email, version = p.version);
+    let logLine = i"uploaded {$ snap.user $} v{$ snap.version $} <{$ snap.email $}>";
+    let bytes = await upload(takes: snap);
+    println(i"{$ logLine $} ({$ bytes $} bytes)");
+    println(i"live profile is now v{$ p.version $} <{$ p.email $}>");
+}
+
+await backup(live);
+@@@END
+@@@ROW 0b11b6af-95a9-5415-8030-9917176cee3c
+@@@LOUP_TOPIC one thread per sensor bus with value inputs
+@@@LIB_NAME busdecode
+@@@CHECK run
+@@@INSTRUCTION
+Show me an example of polling three sensor buses in parallel (I2C temperature, SPI pressure, UART GPS) in a Loup simulation of our embedded gateway, written imperatively, where each thread works only on its own data and the main loop merges readings without any shared mutable state.
+@@@EXPLANATION
+Each bus's raw frames are a list of numbers, which is Sendable, so each `Thread.spawnWith` closure captures its own frames and owns them for the thread's lifetime (§2-1.8.1). Each worker returns a `Reading` struct, a value, through `join()`, and the main loop merges the readings after joining, so there is no shared mutable object, no lock, and no thread can be left reading memory the main loop has moved on from. The decoders are a `@mode(portable)` library, the code the gateway firmware runs per frame: each keeps its state in a small struct passed `edits` and never sees a thread (§1-2.4.7). The threads belong to the host simulation, which is what the question asks for.
+@@@LIB
+@mode(portable)
+
+pub enum Bus { I2cTemp, SpiPressure, UartGps }
+
+pub struct Reading {
+    pub bus: Bus;
+    pub value: int;
+    pub frames: int;
+}
+
+## Running decoder state for one bus: plain integers, owned by whoever runs it.
+pub struct Decoder {
+    pub bus: Bus;
+    pub var sum: int;
+    pub var maxV: int;
+    pub var last: int;
+    pub var frames: int;
+}
+
+pub func start(bus: Bus): Decoder {
+    return Decoder(bus = bus, sum = 0, maxV = 0, last = 0, frames = 0);
+}
+
+pub func feed(edits d: Decoder, frame: int): void {
+    d.sum = d.sum + frame;
+    if (frame > d.maxV) {
+        d.maxV = frame;
+    }
+    d.last = frame;
+    d.frames = d.frames + 1;
+}
+
+pub func finish(d: Decoder): Reading {
+    let value = match d.bus {
+        Bus.I2cTemp => d.sum / d.frames,
+        Bus.SpiPressure => d.maxV,
+        Bus.UartGps => d.last,
+    };
+    return Reading(bus = d.bus, value = value, frames = d.frames);
+}
+@@@CODE
+@mode(host.scripted)
+
+from busdecode import (Bus, Reading, start, feed, finish);
+
+func decode(bus: Bus, frames: list[int]): Reading {
+    var d = start(bus);
+    for (f in frames) {
+        feed(edits: d, f);
+    }
+    return finish(d);
+}
+
+func name(b: Bus): string {
+    return match b {
+        Bus.I2cTemp => "i2c-temp",
+        Bus.SpiPressure => "spi-pressure",
+        Bus.UartGps => "uart-gps",
+    };
+}
+
+let i2cFrames = [21, 22, 22, 23];
+let spiFrames = [1012, 1013, 1011];
+let uartFrames = [4, 5, 7, 9, 12];
+
+let t1 = Thread.spawnWith(func() => decode(Bus.I2cTemp, i2cFrames));
+let t2 = Thread.spawnWith(func() => decode(Bus.SpiPressure, spiFrames));
+let t3 = Thread.spawnWith(func() => decode(Bus.UartGps, uartFrames));
+
+for (r in [t1.join(), t2.join(), t3.join()]) {
+    println(i"{$ name(r.bus) $}: {$ r.value $} ({$ r.frames $} frames)");
+}
+@@@END
+@@@ROW 0e2fd70b-0ac4-53dd-9926-6064a0bd5cb8
+@@@LOUP_TOPIC configuring under unique ownership, then consume to share
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Show an example in `host.native` Loup of managing a network interface object that must be configured by exactly one owner (no one else may see it half-configured) and only afterwards be shared with the routing and stats subsystems.
+@@@EXPLANATION
+Start with a `unique let` binding: while it is unique there is exactly one reference, so configuration through `edits` cannot be observed by anyone else, and the compiler tracks that no alias exists (§3-2.4.7). When configuration is complete, `consume` converts the unique binding into an ordinary reference-counted reference; from then on it can be shared freely, and ARC keeps it alive for every holder (§1-8.1.1). The conversion is one-way, and `consume` is available in `host.native` and `host.dual` only (`E_CONSUME_NOT_AVAILABLE` elsewhere). The program configures `eth0`, then shares it with two subsystems.
+@@@CODE
+@mode(host.native)
+
+class NetIf {
+    pub let name: string;
+    pub var mtu: int = 0;
+    pub var address: string = "";
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+safe func configure(edits nic: NetIf, address: string, mtu: int): void {
+    nic.address = address;
+    nic.mtu = mtu;
+}
+
+class Routing {
+    pub var interfaces: list[NetIf] = [];
+}
+
+func describe(n: NetIf): string {
+    return i"{$ n.name $} {$ n.address $} mtu={$ n.mtu $}";
+}
+
+func main(): void {
+    unique let eth0 = NetIf("eth0");
+    configure(edits: eth0, "192.168.10.2/24", 9000);
+    let shared0: NetIf = consume eth0;
+
+    let routing = Routing();
+    safe {
+        routing.interfaces.push(shared0);
+    }
+    let statsView = shared0;
+    println(i"routing: {$ describe(routing.interfaces[0]) $}");
+    println(i"stats:   {$ describe(statsView) $}");
+}
+@@@END
+@@@ROW 12b6a558-c7f3-5c72-8634-12a499f44140
+@@@LOUP_TOPIC zero-copy validation through lifetime-labelled views over bytes
+@@@CHECK run
+@@@INSTRUCTION
+Can you show an example of a zero-copy validator in a Loup library: given a byte buffer holding a length-prefixed record list (`len, payload...`), return a list of views on the valid records and reject the buffer if any length runs past the end?
+@@@EXPLANATION
+Each record view is a struct that borrows the buffer under a lifetime label, `struct Rec[lifetime ~b] { borrow[~b] data: list[int]; start: int; len: int; }` (§1-10.11). The validator takes the buffer as `borrow[~b]` and returns `Option[list[Rec[~b]]]`, so the views are tied to the buffer and nothing is copied. Length fields are checked against the buffer size before a view is created; even if a check were missed, reading through the view uses checked indexing, so a lying length throws `IndexError` rather than reading foreign memory. The program validates one good and one truncated buffer.
+@@@CODE
+@mode(host.scripted)
+
+struct Rec[lifetime ~b] {
+    borrow[~b] data: list[int];
+    start: int;
+    len: int;
+    pub func sum(): int {
+        var s = 0;
+        for (i in this.start..this.start + this.len) {
+            s = s + this.data[i];
+        }
+        return s;
+    }
+}
+
+pub func records[lifetime ~b](borrow[~b] data: list[int]): Option[list[Rec[~b]]] {
+    var out: list[Rec[~b]] = [];
+    var pos = 0;
+    while (pos < data.length()) {
+        let len = data[pos];
+        if (pos + 1 + len > data.length()) {
+            return None;
+        }
+        out.push(Rec(data = data, start = pos + 1, len = len));
+        pos = pos + 1 + len;
+    }
+    return Some(out);
+}
+
+let good = [2, 10, 20, 3, 1, 2, 3, 0];
+let bad = [2, 10, 20, 5, 1, 2];
+for (buf in [good, bad]) {
+    match records(buf) {
+        Some(rs) => {
+            var sums: list[int] = [];
+            for (r in rs) {
+                sums.push(r.sum());
+            }
+            println(i"valid: {$ rs.length() $} records, sums {$ sums $}");
+        },
+        None => println(i"rejected buffer of {$ buf.length() $} bytes: length runs past the end"),
+    }
+}
+@@@END
+@@@ROW 2c12149d-8692-5b81-90b5-7584b393dbce
+@@@LOUP_TOPIC declarative handler tables whose closures keep their captures alive
+@@@LIB_NAME alarmrules
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of refactoring an imperative `if/else` chain of sensor-alarm checks into a declarative table of rules (closures) in Loup, where some rules capture a `Thresholds` object. I want to see why the table can safely outlive the function that built it.
+@@@EXPLANATION
+Each rule is a function value, and a closure owns what it captures: here `limits` is a struct, so each rule holds its own copy of the thresholds, and the table returned by `buildRules` stays valid after the function that built it has returned (§1-10.3). Nothing in the table points back into the builder's frame, so it cannot dangle. Retuning builds a new table instead of mutating a shared object, and the old table keeps working with its old limits, which makes "which thresholds fired this alarm?" a question about one value. The rules are a `@mode(portable)` library for the sensor firmware, using a struct of function values and an `Alarm` enum instead of strings (§1-2.4.7); the harness formats the alarms.
+@@@LIB
+@mode(portable)
+
+pub struct Thresholds {
+    pub maxTemp: int;
+    pub minHumidity: int;
+}
+
+pub struct Reading {
+    pub temp: int;
+    pub humidity: int;
+}
+
+pub enum Alarm { TooHot(int), TooDry(int) }
+
+## The rule table: two function values, each capturing its own copy of the thresholds.
+pub struct Rules {
+    pub temp: fn(Reading): Option[Alarm];
+    pub humidity: fn(Reading): Option[Alarm];
+}
+
+pub func buildRules(maxTemp: int, minHumidity: int): Rules {
+    let limits = Thresholds(maxTemp = maxTemp, minHumidity = minHumidity);
+    return Rules(
+        temp = func(r: Reading): Option[Alarm] {
+            if (r.temp > limits.maxTemp) {
+                return Some(Alarm.TooHot(r.temp));
+            }
+            return None;
+        },
+        humidity = func(r: Reading): Option[Alarm] {
+            if (r.humidity < limits.minHumidity) {
+                return Some(Alarm.TooDry(r.humidity));
+            }
+            return None;
+        },
+    );
+}
+@@@CODE
+@mode(host.scripted)
+
+from alarmrules import (Reading, Alarm, Rules, buildRules);
+
+func show(a: Option[Alarm]): string {
+    return match a {
+        Some(Alarm.TooHot(t)) => i"temperature {$ t $} too high",
+        Some(Alarm.TooDry(h)) => i"humidity {$ h $}% too low",
+        None => "ok",
+    };
+}
+
+func check(rules: Rules, r: Reading): void {
+    let t = rules.temp;
+    let h = rules.humidity;
+    println(i"temp: {$ show(t(r)) $}; humidity: {$ show(h(r)) $}");
+}
+
+let reading = Reading(temp = 38, humidity = 25);
+let summer = buildRules(40, 30);
+check(summer, reading);
+let tightened = buildRules(35, 30);
+check(tightened, reading);
+check(summer, reading);
+@@@END
+@@@ROW 2c45f6b8-3b22-51a1-93cf-06ab5b10dba9
+@@@LOUP_TOPIC releasing a lock file with try/finally on every exit path
+@@@CHECK run
+@@@INSTRUCTION
+Our production cron job writes a lock file, runs its step, and removes the lock on the last line of the function. We discovered stale lock files piling up after failed runs. Walk me through what's going on and refactor it into a correct imperative version in Loup.
+@@@EXPLANATION
+When the step throws, control leaves the function before the last line runs, so the removal is skipped and the next run sees a stale lock, a file-system cousin of a dangling reference. The correct version puts the release in a `finally` block, which runs whether the body finishes, returns or throws (§1-6.9); a `with` block over a `Closeable` lock object is the alternative. The lock is checked before acquiring so two runs cannot overlap. The program runs the job twice, once failing, and shows that no lock file is left behind either time.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+# Before (skips the removal whenever step() throws):
+#   writeText(lockPath, "locked");
+#   step();
+#   remove(lockPath);
+
+func runJob(lockPath: string, step: fn(): void): void {
+    if (exists(lockPath)) {
+        throw RuntimeError(i"{$ lockPath $} exists: previous run still active or crashed");
+    }
+    writeText(lockPath, "pid 4242\n");
+    try {
+        step();
+    } finally {
+        remove(lockPath);
+    }
+}
+
+runJob("nightly.lock", func(): void {
+    println("rotating logs");
+});
+println(i"lock left after success: {$ exists("nightly.lock") $}");
+
+try {
+    runJob("nightly.lock", func(): void {
+        throw RuntimeError("disk full while compressing");
+    });
+} catch (RuntimeError as e) {
+    println(i"job failed: {$ e.message $}");
+}
+println(i"lock left after failure: {$ exists("nightly.lock") $}");
+@@@END
+@@@ROW 2fdf87b6-37e6-5ca5-ae69-079cf093b793
+@@@LOUP_TOPIC a synchronized cache shared by worker threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of a thread-safe memoization cache in `host.native` Loup that several worker threads share while computing Collatz sequence lengths, with the cache object guaranteed to stay valid for all of them.
+@@@EXPLANATION
+A `synchronized class` runs each `modifier` method under the instance's lock, and declaring it `implements Sendable` lets threads capture it (§3-2.4.13, §2-1.8.1). The cache stays valid for every worker because each captured reference counts toward its lifetime (ARC semantics); nothing can free it while a thread still holds it. Reads of its `var` fields happen in `modifier` methods too, so they are taken under the lock. Each worker returns its own results through `join()`; only the memo table is shared. The program has three workers compute lengths for overlapping ranges and reports the cache size.
+@@@CODE
+@mode(host.native)
+
+synchronized class Memo implements Sendable {
+    var known: dict[int, int] = {};
+    var hits: int = 0;
+
+    pub modifier func lookup(n: int): Option[int] {
+        let found = this.known.get(n);
+        if (found.is_some()) {
+            this.hits = this.hits + 1;
+        }
+        return found;
+    }
+
+    pub modifier func store(n: int, len: int): void {
+        this.known[n] = len;
+    }
+
+    pub modifier func stats(): string {
+        return i"{$ this.known.length() $} cached, {$ this.hits $} hits";
+    }
+}
+
+func collatzLen(n: int, memo: Memo): int {
+    match memo.lookup(n) {
+        Some(cached) => return cached,
+        None => {},
+    }
+    var steps = 0;
+    var x = n;
+    while (x != 1) {
+        if (x % 2 == 0) {
+            x = x / 2;
+        } else {
+            x = 3 * x + 1;
+        }
+        steps = steps + 1;
+    }
+    memo.store(n, steps);
+    return steps;
+}
+
+func main(): void {
+    let memo = Memo();
+    var handles: list[ThreadHandle[int]] = [];
+    for (start in [1, 5, 9]) {
+        handles.push(Thread.spawnWith(func(): int {
+            var best = 0;
+            for (n in start..start + 8) {
+                let l = collatzLen(n, memo);
+                if (l > best) {
+                    best = l;
+                }
+            }
+            return best;
+        }));
+    }
+    var longest = 0;
+    for (h in handles) {
+        let l = h.join();
+        if (l > longest) {
+            longest = l;
+        }
+    }
+    println(i"longest sequence: {$ longest $} steps");
+    println(memo.stats());
+}
+@@@END
+@@@ROW 33bc0700-f4bb-5018-b276-fb2f8538c5a0
+@@@LOUP_TOPIC Scoped request contexts that exist only inside a with block
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of wrapping per-request state in a high-throughput web server so it can't leak out of the request: a `RequestScope` that hands the handler a context, records timing, and tears down afterwards, using Loup's `with` and `Scoped[T]`.
+@@@EXPLANATION
+A class that implements `Scoped[T]` provides `scope_enter()`, whose return value is what the `with` block binds, and `scope_exit(error)`, which runs on every way out of the block, receiving the exception if there was one (§1-11.2). The context struct bound by `with` exists only inside the block, so handler code after it cannot reach a torn-down context by that name, and the teardown is in one place. Returning `false` from `scope_exit` lets an exception keep propagating after cleanup. The program serves two requests, one of which fails, and shows teardown for both.
+@@@CODE
+@mode(host.scripted)
+
+struct RequestCtx {
+    id: int;
+    path: string;
+}
+
+class RequestScope implements Scoped[RequestCtx] {
+    let id: int;
+    let path: string;
+    new(id: int, path: string) {
+        this.id = id;
+        this.path = path;
+    }
+    pub func scope_enter(): RequestCtx {
+        println(i"[{$ this.id $}] begin {$ this.path $}");
+        return RequestCtx(id = this.id, path = this.path);
+    }
+    pub func scope_exit(error: Option[Any]): bool {
+        let outcome = if (error.is_some()) { "error" } else { "ok" };
+        println(i"[{$ this.id $}] end ({$ outcome $})");
+        return false;
+    }
+}
+
+func serve(id: int, path: string): void {
+    with (ctx = RequestScope(id, path)) {
+        if (ctx.path == "/boom") {
+            throw RuntimeError("handler crashed");
+        }
+        println(i"[{$ ctx.id $}] 200 {$ ctx.path $}");
+    }
+}
+
+serve(1, "/health");
+try {
+    serve(2, "/boom");
+} catch (RuntimeError as e) {
+    println(i"server logged: {$ e.message $}");
+}
+@@@END
+@@@ROW 476752a8-aac6-51d9-ba68-d9ab46874e3d
+@@@LOUP_TOPIC buffer compaction with offsets relative to a moving base
+@@@CHECK run
+@@@INSTRUCTION
+Show an example from a `tail -f`-like CLI: the reader keeps a text buffer and remembers where each line starts, then compacts the buffer by dropping consumed text. My first version reused old offsets after compaction and printed garbage slices. Refactor it in Loup at a low level so offsets stay valid.
+@@@EXPLANATION
+An offset into a buffer is a number with no link to the buffer, so after compaction it points at the wrong text; Loup cannot catch that by itself, though it guarantees an out-of-range offset throws rather than reading stray memory. The low-level fix is to store offsets as absolute stream positions and keep a `base` (how many characters were dropped); converting with `pos - base` gives the current index, and a line whose start is below `base` is detectably gone. The buffer and base live in a struct updated through an `edits` function, so compaction and the base change together. The program appends text, compacts, and prints lines by absolute position.
+@@@CODE
+@mode(host.scripted)
+
+struct Tail {
+    var text: string;
+    var base: int;
+    var lineStarts: list[int];
+}
+
+func append(edits t: Tail, chunk: string): void {
+    let startPos = t.base + t.text.length();
+    for (i in 0..chunk.length()) {
+        if (chunk[i] == "\n") {
+            t.lineStarts.push(startPos + i + 1);
+        }
+    }
+    t.text = t.text + chunk;
+}
+
+func compact(edits t: Tail, keepFrom: int): void {
+    let cut = keepFrom - t.base;
+    t.text = t.text.substring(cut, t.text.length());
+    t.base = keepFrom;
+}
+
+func lineAt(t: Tail, absStart: int): string {
+    if (absStart < t.base) {
+        return "<compacted away>";
+    }
+    let start = absStart - t.base;
+    var end = start;
+    while (end < t.text.length() and t.text[end] != "\n") {
+        end = end + 1;
+    }
+    return t.text.substring(start, end);
+}
+
+var tail = Tail(text = "", base = 0, lineStarts = [0]);
+append(edits: tail, "boot ok\nnet up\n");
+append(edits: tail, "disk warn\nuser login\n");
+println(i"line starts: {$ tail.lineStarts $}");
+compact(edits: tail, tail.lineStarts[2]);
+for (s in tail.lineStarts) {
+    if (s < tail.base + tail.text.length()) {
+        println(i"@{$ s $}: {$ lineAt(tail, s) $}");
+    }
+}
+@@@END
+@@@ROW 4a0ee342-5042-5c75-9700-c504c7c6b7ae
+@@@LOUP_TOPIC spawnBlocking offload with captured values per request
+@@@CHECK run
+@@@INSTRUCTION
+Show an example, in a declarative style, of a web server endpoint that offloads password hashing for a batch of sign-ups to `spawnBlocking`, so the async request loop stays responsive and the offloaded work can't touch request objects.
+@@@EXPLANATION
+`spawnBlocking(body)` hands a synchronous closure to a worker pool and returns a `Task` for its result. Everything it captures must be Sendable; capturing a class instance such as the `SignUp` request is `E_BLOCKING_CAPTURE` (§2-1.9.3), so the closure only sees the plain strings it needs, which it owns. The request objects therefore cannot be modified or outlived by the offloaded work. Declaratively, the endpoint maps each sign-up to a `Task[int]` and awaits them. The capture rules hold however the closure is scheduled. The program hashes three passwords with a toy iterated hash.
+@@@CODE
+@mode(host.scripted)
+
+class SignUp {
+    pub let email: string;
+    pub let password: string;
+    new(email: string, password: string) {
+        this.email = email;
+        this.password = password;
+    }
+}
+
+let SYMBOLS = "abcdefghijklmnopqrstuvwxyz0123456789!@#";
+
+func slowHash(secret: string, rounds: int): int {
+    var h = 7;
+    for (r in 0..rounds) {
+        for (i in 0..secret.length()) {
+            h = (h * 31 + SYMBOLS.indexOf(secret[i]) + r) % 1000000007;
+        }
+    }
+    return h;
+}
+
+async func register(batch: list[SignUp]): Task[list[string]] {
+    var out: list[string] = [];
+    for (s in batch) {
+        let pw = s.password;
+        let digest = await spawnBlocking(func() => slowHash(pw, 200));
+        out.push(i"{$ s.email $} -> {$ digest $}");
+    }
+    return out;
+}
+
+let batch = [SignUp("ana@x.io", "hunter2"), SignUp("bo@x.io", "correct!horse"), SignUp("cy@x.io", "pa55word")];
+for (line in await register(batch)) {
+    println(line);
+}
+@@@END
+@@@ROW 53de6721-e6a1-5518-8a4f-8921c7a3fdc9
+@@@LOUP_TOPIC name-keyed task graphs resolved through Option lookups
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of orchestrating a small build pipeline in Loup where tasks depend on each other by name (`link` needs `compile-a` and `compile-b`). I want a missing dependency to be reported, not to crash with a dangling task reference, and tasks to run in dependency order.
+@@@EXPLANATION
+Tasks refer to their dependencies by name, a value, rather than by object reference, and are resolved through a dict lookup that returns an `Option`; a typo or a removed task therefore shows up as `None` and is reported, instead of becoming a reference to nothing. The task objects live in the registry dict, and the runner's local references keep each one alive while it runs (ARC semantics). Running in dependency order is a depth-first walk that marks finished tasks through a `modifier` method. The program runs a pipeline with one deliberately missing dependency.
+@@@CODE
+@mode(host.scripted)
+
+class BuildTask {
+    pub let name: string;
+    pub let deps: list[string];
+    var done: bool = false;
+    new(name: string, deps: list[string]) {
+        this.name = name;
+        this.deps = deps;
+    }
+    pub modifier func finish(): void {
+        this.done = true;
+    }
+    pub func isDone(): bool {
+        return this.done;
+    }
+}
+
+var tasks: dict[string, BuildTask] = {};
+for (t in [
+    BuildTask("compile-a", []),
+    BuildTask("compile-b", ["codegen"]),
+    BuildTask("link", ["compile-a", "compile-b"]),
+    BuildTask("package", ["link", "docs"]),
+]) {
+    tasks[t.name] = t;
+}
+
+func run(name: string): bool {
+    match tasks.get(name) {
+        Some(t) => {
+            if (t.isDone()) {
+                return true;
+            }
+            for (d in t.deps) {
+                if (not run(d)) {
+                    println(i"skip {$ t.name $}: dependency {$ d $} failed");
+                    return false;
+                }
+            }
+            println(i"run {$ t.name $}");
+            safe {
+                t.finish();
+            }
+            return true;
+        },
+        None => {
+            println(i"missing task '{$ name $}'");
+            return false;
+        },
+    }
+}
+
+tasks["compile-b"] = BuildTask("compile-b", []);
+run("package");
+@@@END
+@@@ROW 573f0ae8-e456-57ae-9aa9-a7d3df7cc208
+@@@LOUP_TOPIC streaming serialization through a bounded edits buffer
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of serializing 1,000 meter readings to CSV on a device with only a 256-character output buffer: the encoder must flush whenever the buffer would overflow, reuse the same buffer, and never keep references to readings after writing them.
+@@@EXPLANATION
+The readings are passed with the default `reads` verb, so the encoder borrows them for the call and keeps nothing afterwards. The output buffer is a struct owned by the caller and passed `edits`, so appends and flushes act on the caller's buffer in place (§3-2.4.9); the flush callback is a `noescape fn`, which the encoder can call but not retain (§3-2.4.1). Strings are values, so a flushed chunk is independent of the buffer that is then cleared. The program writes 1,000 readings and reports how many flushes were needed and the largest chunk.
+@@@CODE
+@mode(host.scripted)
+
+struct OutBuf {
+    capacity: int;
+    var text: string;
+}
+
+func flush(edits b: OutBuf, sink: noescape fn(string): void): void {
+    if (b.text.length() > 0) {
+        sink(b.text);
+        b.text = "";
+    }
+}
+
+func writeCsv(readings: list[int], edits b: OutBuf, sink: noescape fn(string): void): void {
+    for (i in 0..readings.length()) {
+        let line = i"{$ i $},{$ readings[i] $}" + "\n";
+        if (b.text.length() + line.length() > b.capacity) {
+            flush(edits: b, sink);
+        }
+        b.text = b.text + line;
+    }
+    flush(edits: b, sink);
+}
+
+var readings: list[int] = [];
+for (i in 0..1000) {
+    readings.push(2000 + (i * 17) % 300);
+}
+
+var buf = OutBuf(capacity = 256, text = "");
+var flushes = 0;
+var largest = 0;
+var bytes = 0;
+writeCsv(readings, edits: buf, func(chunk: string): void {
+    global flushes;
+    global largest;
+    global bytes;
+    flushes = flushes + 1;
+    bytes = bytes + chunk.length();
+    if (chunk.length() > largest) {
+        largest = chunk.length();
+    }
+});
+println(i"{$ flushes $} flushes, {$ bytes $} bytes total, largest chunk {$ largest $}");
+@@@END
+@@@ROW 5d7f34d6-4fdb-53f8-9991-212b8dbf1d43
+@@@LOUP_TOPIC atomic regions for check-then-act on shared async state
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of designing a seat-reservation flow for an async ticketing service in Loup: check seat availability, await a payment, then commit the seat. Two buyers may race for the same seat, and the design must be thread-safe and never commit against stale state.
+@@@EXPLANATION
+The seat map is shared state that tasks read across `await` points. Objects never dangle there (ARC keeps them alive), but a check made before an `await` may be stale after it. The design does the slow part (payment) outside any critical section, then re-checks and commits inside `atomic { }`, a region the compiler guarantees contains no suspension point (`E_ATOMIC_AWAIT` if you try, §2-1.7). A buyer who loses the race gets a refund path instead of a double booking. To make the race reproducible, the program simulates the competing buyer inside the payment step and shows the re-check working.
+@@@CODE
+@mode(host.scripted)
+
+var seats: dict[string, string] = {"A1": "", "A2": ""};
+
+async func charge(buyer: string, seat: string): Task[bool] {
+    if (buyer == "kim" and seat == "A1") {
+        atomic {
+            seats["A1"] = "lee";
+        }
+    }
+    return true;
+}
+
+async func reserve(buyer: string, seat: string): Task[string] {
+    if ((seats.get(seat) ?? "x") != "") {
+        return i"{$ buyer $}: {$ seat $} unavailable";
+    }
+    let paid = await charge(buyer, seat);
+    if (not paid) {
+        return i"{$ buyer $}: payment declined";
+    }
+    atomic {
+        if (seats[seat] != "") {
+            return i"{$ buyer $}: lost {$ seat $} to {$ seats[seat] $} while paying, refunding";
+        }
+        seats[seat] = buyer;
+    }
+    return i"{$ buyer $}: booked {$ seat $}";
+}
+
+println(await reserve("kim", "A1"));
+println(await reserve("kim", "A2"));
+println(await reserve("max", "A2"));
+println(i"final map: {$ seats $}");
+@@@END
+@@@ROW 7e17c835-a75e-5f68-bc29-0b729dcf5a8d
+@@@LOUP_TOPIC tuples of offsets over one source string instead of many substrings
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of refactoring a memory-hungry word-index builder that stores every word as its own substring into a declarative version that stores `(start, end)` tuples over one shared source string, and explain why the tuples can't dangle.
+@@@EXPLANATION
+Tuples are values (§1-10.3), so a `(start, end)` pair is just two integers; it does not hold a reference into the string and therefore cannot dangle in the memory sense. The source text is a string value owned by the index, so it lives as long as the index does. The design rule that keeps the offsets meaningful is that the index owns both the text and the offsets and never mutates the text; words are materialised on demand with `substring`, and an out-of-range pair would throw rather than read stray memory. The program builds the index declaratively, then answers two queries.
+@@@CODE
+@mode(host.scripted)
+
+class WordIndex {
+    let source: string;
+    var spans: list[(int, int)] = [];
+
+    new(source: string) {
+        this.source = source;
+    }
+
+    pub modifier func build(): void {
+        var start = -1;
+        for (i in 0..this.source.length() + 1) {
+            let atEnd = i == this.source.length();
+            let isSpace = atEnd or this.source[i] == " ";
+            if (isSpace and start >= 0) {
+                this.spans.push((start, i));
+                start = -1;
+            } else if (not isSpace and start < 0) {
+                start = i;
+            }
+        }
+    }
+
+    pub func word(n: int): string {
+        let (a, b) = this.spans[n];
+        return this.source.substring(a, b);
+    }
+
+    pub func count(): int {
+        return this.spans.length();
+    }
+
+    pub func longest(): string {
+        var best = 0;
+        for (i in 0..this.spans.length()) {
+            let (a, b) = this.spans[i];
+            let (ba, bb) = this.spans[best];
+            if (b - a > bb - ba) {
+                best = i;
+            }
+        }
+        return this.word(best);
+    }
+}
+
+let idx = WordIndex("the  quick brown fox jumps over the lazy dog");
+safe {
+    idx.build();
+}
+println(i"{$ idx.count() $} words; third is '{$ idx.word(2) $}'; longest is '{$ idx.longest() $}'");
+@@@END

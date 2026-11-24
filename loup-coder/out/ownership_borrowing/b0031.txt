@@ -1,0 +1,1254 @@
+@@@ROW 617791d9-146b-5149-b0c1-90c1d330903f
+@@@LOUP_TOPIC a takes call that throws still consumes the argument
+@@@CHECK run
+@@@INSTRUCTION
+Code-review question about moves and error handling: our payment-capture code calls `capture(takes: charge)` inside a `try`, and on failure the catch block tries `capture(takes: charge)` again, which doesn't compile. Explain the concept and show the safe retry structure.
+@@@EXPLANATION
+Passing a value to a `takes` parameter transfers it at the call, whether or not the callee later throws: from the caller's point of view the binding is consumed, so using it again, even in a `catch`, is `E_USE_AFTER_TAKE` (§3-2.4.9). The compiler takes the conservative view because the callee may already have stored or destroyed the value before throwing. The safe structure keeps the *data* needed to rebuild a charge, and creates a fresh `Charge` value for each attempt inside the loop; each attempt then has its own value to hand over. The program retries a capture that fails once.
+@@@CODE
+@mode(host.scripted)
+
+class Charge {
+    pub let id: string;
+    pub let cents: int;
+    new(id: string, cents: int) {
+        this.id = id;
+        this.cents = cents;
+    }
+}
+
+var gatewayFailures = 1;
+
+func capture(takes c: Charge): string {
+    if (gatewayFailures > 0) {
+        gatewayFailures = gatewayFailures - 1;
+        throw RuntimeError(i"gateway timeout capturing {$ c.id $}");
+    }
+    return i"captured {$ c.cents $}c for {$ c.id $}";
+}
+
+# Rejected: try { capture(takes: charge); } catch (...) { capture(takes: charge); }  -> E_USE_AFTER_TAKE
+
+let chargeId = "ch_8Kq2";
+let amount = 4250;
+for (tryNo in 1..4) {
+    let charge = Charge(chargeId, amount);
+    try {
+        println(capture(takes: charge));
+        break;
+    } catch (RuntimeError as e) {
+        println(i"try {$ tryNo $}: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 679706ac-a904-5e1b-9f3c-87ecab570f18
+@@@LOUP_TOPIC handing jobs to an extensible dispatcher with takes
+@@@CHECK run
+@@@INSTRUCTION
+Explain move semantics as they apply to a parallel render farm we're reviewing: a dispatcher receives `RenderJob`s from producers and spreads them over worker threads. Why should `submit` take ownership, and how does that keep the dispatcher extensible?
+@@@EXPLANATION
+When `submit` declares `takes job: RenderJob`, each producer gives up its job at the call; afterwards the producer cannot tweak or resubmit it (`E_USE_AFTER_TAKE`, §3-2.4.9), so the dispatcher can schedule it however it likes. That is what makes the dispatcher extensible: new scheduling strategies (batching, priority, thread-per-job) can be added inside it without any producer depending on when the job actually runs. The jobs are value structs, which threads can receive as captured copies (§2-1.8.1). The program submits three jobs and renders them on threads.
+@@@CODE
+@mode(host.scripted)
+
+struct RenderJob {
+    scene: string;
+    frames: int;
+}
+
+class Dispatcher {
+    var pending: list[RenderJob] = [];
+    pub modifier func submit(takes job: RenderJob): void {
+        this.pending.push(job);
+    }
+    pub modifier func runAll(): list[string] {
+        var handles: list[ThreadHandle[string]] = [];
+        for (j in this.pending) {
+            handles.push(Thread.spawnWith(func() => i"{$ j.scene $}: {$ j.frames $} frames rendered"));
+        }
+        this.pending.clear();
+        var out: list[string] = [];
+        for (h in handles) {
+            out.push(h.join());
+        }
+        return out;
+    }
+}
+
+let farm = Dispatcher();
+safe {
+    for (scene in ["intro", "chase", "credits"]) {
+        var job = RenderJob(scene = scene, frames = scene.length() * 24);
+        farm.submit(takes: job);
+    }
+    for (line in farm.runAll()) {
+        println(line);
+    }
+}
+@@@END
+@@@ROW 77c7ad98-0940-543d-81ad-a5b962d3e244
+@@@LOUP_TOPIC wrapping an owned resource through a takes constructor parameter
+@@@CHECK run
+@@@INSTRUCTION
+Teach me how to wrap an existing object inside another one so ownership is clear: in our production service, a `PooledConnection` should wrap a raw `Connection`, and once wrapped, nothing else should keep using the raw connection directly.
+@@@EXPLANATION
+Constructor parameters take verbs like any other parameter, so the wrapper can declare `new(takes conn: Connection)` and callers write `PooledConnection(takes: raw, ...)` (§3-2.4.9). After that call the raw binding is consumed and any direct use is `E_USE_AFTER_TAKE`, so the wrapper is the only path to the connection, which is exactly the robustness the design needs. The wrapper stores it in a field and exposes the operations it wants to allow. The program wraps two connections and uses them through the pool.
+@@@CODE
+@mode(host.scripted)
+
+class Connection {
+    pub let dsn: string;
+    var queries: int = 0;
+
+    new(dsn: string) {
+        this.dsn = dsn;
+    }
+
+    pub modifier func query(sql: string): string {
+        this.queries = this.queries + 1;
+        return i"[{$ this.dsn $}#{$ this.queries $}] {$ sql $}";
+    }
+}
+
+class PooledConnection {
+    var conn: Connection;
+    pub let slot: int;
+
+    new(takes conn: Connection, slot: int) {
+        this.conn = conn;
+        this.slot = slot;
+    }
+
+    pub safe func run(sql: string): string {
+        return this.conn.query(sql);
+    }
+}
+
+let raw1 = Connection("pg://primary");
+let raw2 = Connection("pg://replica");
+let pool = [PooledConnection(takes: raw1, 0), PooledConnection(takes: raw2, 1)];
+# raw1.query("DROP TABLE x");   // E_USE_AFTER_TAKE: the pool owns raw1 now
+safe {
+    println(pool[0].run("SELECT 1"));
+    println(pool[1].run("SELECT count(*) FROM orders"));
+    println(pool[0].run("SELECT now()"));
+}
+@@@END
+@@@ROW 78656d32-0b83-510a-9222-1749028af245
+@@@LOUP_TOPIC moving a large list into a wrapper instead of copying it
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our sequencing pipeline, `ReadBatch(reads = reads)` is called with a 2-million-entry list that the caller never uses again. Explain whether that copies the list in Loup and how to wrap it memory-efficiently.
+@@@EXPLANATION
+Yes: collections are values, and storing one into a field of a constructed value copies it, so `ReadBatch(reads = reads)` leaves two lists alive until the caller's goes out of scope (§1-10.3). Declaring a constructor that `takes` the list moves it instead: a `takes` parameter is the callee's own value, so storing it into a field moves rather than copies (§1-10.3, §3-2.4.9), and the caller's binding is consumed. The program wraps a batch of reads by move and reports its contents.
+@@@CODE
+@mode(host.scripted)
+
+class ReadBatch {
+    pub let seqs: list[string];
+    pub let lane: int;
+    new(takes seqs: list[string], lane: int) {
+        this.seqs = seqs;
+        this.lane = lane;
+    }
+    pub func gcPercent(): int {
+        var gc = 0;
+        var total = 0;
+        for (r in this.seqs) {
+            for (c in r.chars()) {
+                total = total + 1;
+                if (c.toString() == "G" or c.toString() == "C") {
+                    gc = gc + 1;
+                }
+            }
+        }
+        return gc * 100 / total;
+    }
+}
+
+var seqs = ["ACGTGGCA", "TTGACCGA", "GGGCCATA"];
+let batch = ReadBatch(takes: seqs, 3);
+# seqs.push("NNNN");   // E_USE_AFTER_TAKE: the batch owns the list
+println(i"lane {$ batch.lane $}: {$ batch.seqs.length() $} seqs, GC {$ batch.gcPercent() $}%");
+@@@END
+@@@ROW 815b1264-52ee-5ef5-a3a7-1703f7e45b58
+@@@LOUP_TOPIC request objects that own their payload for async senders
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to wrap an outgoing SMS batch in a request object that the async sender owns, so the hot path never copies the message list and the caller can't mutate it while the send is in flight.
+@@@EXPLANATION
+Build an `SmsRequest` whose constructor `takes` the message list, then pass the request to `async func send(takes req: SmsRequest)`. Each step moves ownership rather than copying (§3-2.4.9, §1-10.3), and the caller's bindings are consumed, so nothing can change the messages while the task awaits the gateway. Async signatures cannot carry lifetime-labelled borrows (`E_BORROW_ASYNC`), so owning the payload is also the natural fit. The program sends two batches.
+@@@CODE
+@mode(host.scripted)
+
+class SmsRequest {
+    pub let sender: string;
+    pub let messages: list[string];
+    new(sender: string, takes messages: list[string]) {
+        this.sender = sender;
+        this.messages = messages;
+    }
+}
+
+async func gateway(to: string, text: string): Task[bool] {
+    return to.startsWith("+");
+}
+
+async func send(takes req: SmsRequest): Task[int] {
+    var ok = 0;
+    for (m in req.messages) {
+        let to = m.substring(0, m.indexOf(":"));
+        if (await gateway(to, m)) {
+            ok = ok + 1;
+        }
+    }
+    println(i"{$ req.sender $}: {$ ok $}/{$ req.messages.length() $} delivered");
+    return ok;
+}
+
+for (batch in [["+15550100:Your code is 1234", "+15550101:Your code is 9876"], ["5550:bad number"]]) {
+    var msgs = batch;
+    let req = SmsRequest("OTP-SVC", takes: msgs);
+    await send(takes: req);
+}
+@@@END
+@@@ROW 8c0f5979-d78c-5837-824a-bb6cef4acb78
+@@@LOUP_TOPIC moving a session from the login handler into the session store
+@@@CHECK run
+@@@INSTRUCTION
+Explain move semantics using a web login flow: the login handler creates a `Session`, and the session store must become its sole manager. How does `takes` express that declaratively, and what stops the handler from mutating the session after storing it?
+@@@EXPLANATION
+The store's `adopt` method declares `takes s: Session`, so the handler writes `store.adopt(takes: session)` and the session's management moves to the store; the handler's binding is consumed and any later use is `E_USE_AFTER_TAKE` (§3-2.4.9). That one keyword states the ownership rule declaratively at both ends, without comments or conventions. Later code gets sessions back only through the store's lookup. The program logs in two users and expires one.
+@@@CODE
+@mode(host.scripted)
+
+class Session {
+    pub let token: string;
+    pub let user: string;
+    pub var expired: bool = false;
+    new(token: string, user: string) {
+        this.token = token;
+        this.user = user;
+    }
+}
+
+class SessionStore {
+    var byToken: dict[string, Session] = {};
+    pub modifier func adopt(takes s: Session): void {
+        this.byToken[s.token] = s;
+    }
+    pub safe func expire(token: string): void {
+        match this.byToken.get(token) {
+            Some(s) => { s.expired = true; },
+            None => {},
+        }
+    }
+    pub func describe(token: string): string {
+        return match this.byToken.get(token) {
+            Some(s) => i"{$ s.user $} expired={$ s.expired $}",
+            None => "unknown",
+        };
+    }
+}
+
+safe func login(edits store: SessionStore, user: string, token: string): void {
+    let session = Session(token, user);
+    store.adopt(takes: session);
+    # session.expired = true;   // E_USE_AFTER_TAKE: the store manages it
+}
+
+let store = SessionStore();
+safe {
+    login(edits: store, "amira", "t-1");
+    login(edits: store, "bo", "t-2");
+    store.expire("t-2");
+}
+println(store.describe("t-1"));
+println(store.describe("t-2"));
+@@@END
+@@@ROW 8ed7fb3f-7e84-538f-88d8-a5c3034908a2
+@@@LOUP_TOPIC results moved back out of threads through join
+@@@CHECK run
+@@@INSTRUCTION
+In brief: how do serialized results get from worker threads back to the main thread in Loup, and is anything copied on the way?
+@@@EXPLANATION
+A thread created with `Thread.spawnWith` returns its closure's value, and `join()` hands that value to the caller, who then owns it; the worker's own result is moved out like any function result (§1-10.3). The threads never share the output buffer, so no lock is needed. The program serializes two tables on two threads.
+@@@CODE
+@mode(host.scripted)
+
+func serialize(rows: list[list[int]]): string {
+    var lines: list[string] = [];
+    for (r in rows) {
+        lines.push(r.join("\t"));
+    }
+    return lines.join("\n");
+}
+
+let a = Thread.spawnWith(func() => serialize([[1, 2], [3, 4]]));
+let b = Thread.spawnWith(func() => serialize([[9, 8, 7]]));
+let out = a.join() + "\n" + b.join();
+println(out);
+@@@END
+@@@ROW 8fa4e694-5968-57b7-a62d-f84d7885a3d9
+@@@LOUP_TOPIC per-thread state captured as value copies, not moved class objects
+@@@CHECK run
+@@@INSTRUCTION
+Concise explanation: when I wrap per-thread configuration for workers, can I move a class instance into a thread? If not, what do I wrap it in?
+@@@EXPLANATION
+No: thread closures may capture only Sendable values, and a class is not Sendable unless it declares `implements Sendable` with its `var` fields protected by `Atomic`, `Mutex` or `RwLock` (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). Wrap per-thread configuration in a value struct instead; each closure captures its own copy, so nothing is shared. The program gives three workers their own settings.
+@@@CODE
+@mode(host.scripted)
+
+struct WorkerCfg {
+    id: int;
+    batch: int;
+}
+
+func runWorker(cfg: WorkerCfg): string {
+    return i"worker {$ cfg.id $} processed {$ cfg.batch * 10 $} items";
+}
+
+var handles: list[ThreadHandle[string]] = [];
+for (i in 1..4) {
+    let cfg = WorkerCfg(id = i, batch = i * 2);
+    handles.push(Thread.spawnWith(func() => runWorker(cfg)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+@@@ROW 93c98e77-5c2f-5b15-8ddd-5294ad13b642
+@@@LOUP_TOPIC consuming and returning a document in a library refactor
+@@@CHECK run
+@@@INSTRUCTION
+I maintain a document-assembly library. Explain, with a refactor of `appendSection`, the idiomatic Loup choice between `appendSection(edits doc, ...)` and `appendSection(takes doc, ...): Doc`, and when the consuming form reads better.
+@@@EXPLANATION
+`edits` borrows the caller's document mutably for the call; the caller keeps its binding and sees the change, which reads best for a sequence of in-place updates (§3-2.4.9). `takes ... : Doc` consumes the document and returns it, moving rather than copying (§1-10.3), which reads best in expression chains where each step produces "the next version" and the previous name should become unusable. Both are zero-copy; the choice is about how call sites read. The program builds a report both ways.
+@@@CODE
+@mode(host.scripted)
+
+struct Doc {
+    title: string;
+    sections: list[string];
+}
+
+func appendInPlace(edits d: Doc, heading: string): void {
+    d.sections.push(heading);
+}
+
+func appendSection(takes d: Doc, heading: string): Doc {
+    d.sections.push(heading);
+    return d;
+}
+
+var report = Doc(title = "Q3", sections = []);
+appendInPlace(edits: report, "Summary");
+appendInPlace(edits: report, "Revenue");
+println(i"{$ report.title $}: {$ report.sections $}");
+
+var draft = Doc(title = "Q4", sections = []);
+var withSummary = appendSection(takes: draft, "Summary");
+let finished = appendSection(takes: withSummary, "Outlook");
+println(i"{$ finished.title $}: {$ finished.sections $}");
+@@@END
+@@@ROW 950ad395-9b41-520d-b9c4-5c31e70c0e2b
+@@@LOUP_TOPIC ownership transfer in an async producer/consumer queue
+@@@CHECK run
+@@@INSTRUCTION
+At a high level, how does move semantics shape the design of an async producer/consumer pipeline in Loup? Use an order-ingest service where a producer task pushes orders into a queue and a consumer task processes them.
+@@@EXPLANATION
+The queue is the hand-off point: `push` declares `takes`, so a producer gives up each order as it enqueues it, and the consumer receives orders by `pop`, which moves them out to it. At any moment each order has exactly one owner, either the producer, the queue or the consumer, which removes the need for copies or locks between tasks (§3-2.4.9). The tasks themselves hold owned values across `await` points, as async functions must. The program produces three orders and consumes them.
+@@@CODE
+@mode(host.scripted)
+
+struct OrderMsg {
+    id: int;
+    sku: string;
+}
+
+class Queue {
+    var items: list[OrderMsg] = [];
+
+    pub modifier func push(takes o: OrderMsg): void {
+        this.items.push(o);
+    }
+
+    pub modifier func pop(): Option[OrderMsg] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        return Some(this.items.remove(0));
+    }
+}
+
+async func produce(edits q: Queue): Task[int] {
+    var n = 0;
+    for (sku in ["kettle", "toaster", "lamp"]) {
+        n = n + 1;
+        var o = OrderMsg(id = n, sku = sku);
+        q.push(takes: o);
+    }
+    return n;
+}
+
+async func drain(edits q: Queue): Task[int] {
+    var done = 0;
+    while (true) {
+        match q.pop() {
+            Some(o) => {
+                println(i"processing order {$ o.id $} ({$ o.sku $})");
+                done = done + 1;
+            },
+            None => break,
+        }
+    }
+    return done;
+}
+
+let q = Queue();
+var producing: Task[int];
+safe {
+    producing = produce(edits: q);
+}
+
+let made = await producing;
+var draining: Task[int];
+safe {
+    draining = drain(edits: q);
+}
+
+let handled = await draining;
+println(i"produced {$ made $}, consumed {$ handled $}");
+@@@END
+@@@ROW 9fe9e0c0-806c-5942-8743-81d11e243170
+@@@LOUP_TOPIC who owns what when threads return results
+@@@CHECK run
+@@@INSTRUCTION
+High-level explanation wanted: in a multi-threaded image-tagging tool, who owns the input images, the per-thread results, and the merged result at each stage, and how does Loup keep those ownership boundaries clean?
+@@@EXPLANATION
+The main thread owns the input list. Each worker receives its own copy of the items it captures, because thread closures capture Sendable values by copy and cannot hold the main thread's objects (§2-1.8.1). Each worker owns its result until the thread ends, and `join()` moves that result to the main thread, which then owns it and merges it into a new list it owns. No stage ever holds a reference into another stage's data. The program tags four images on two threads and merges the tags.
+@@@CODE
+@mode(host.scripted)
+
+func tag(names: list[string]): list[string] {
+    var tags: list[string] = [];
+    for (n in names) {
+        let kind = if (n.contains("beach")) { "sea" } else if (n.contains("peak")) { "mountain" } else { "other" };
+        tags.push(i"{$ n $}:{$ kind $}");
+    }
+    return tags;
+}
+
+let images = ["beach_01.jpg", "peak_02.jpg", "city_03.jpg", "beach_04.jpg"];
+let first = images[0:2];
+let second = images[2:];
+let t1 = Thread.spawnWith(func() => tag(first));
+let t2 = Thread.spawnWith(func() => tag(second));
+var merged: list[string] = [];
+for (part in [t1.join(), t2.join()]) {
+    for (t in part) {
+        merged.push(t);
+    }
+}
+println(merged);
+@@@END
+@@@ROW afb984c8-1314-55c8-a8ab-228ff2038228
+@@@LOUP_TOPIC serializing into a unique transmit buffer, then moving it to the radio (portable firmware code)
+@@@LIB_NAME txbuf
+@@@CHECK run
+@@@INSTRUCTION
+Explain move semantics for safe serialization on a wireless sensor: readings are serialized into a transmit buffer object, and once the buffer is handed to the radio driver, the application must not write into it any more.
+@@@EXPLANATION
+Make the buffer a `unique class TxBuffer`: it always has exactly one owner, its `modifier` methods need no `safe` block, and passing it to `transmit(takes buf)` moves it to the driver (§1-8.11, §3-2.4.9). Any later write through the application's binding is `E_USE_AFTER_TAKE` at compile time, so a buffer can never be modified while it is on the air. The capacity is enforced by `putU16`, which refuses a reading that does not fit. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness fills two frames, one of which overflows, and transmits them.
+@@@LIB
+@mode(portable)
+
+pub unique class TxBuffer {
+    pub let capacity: int;
+    pub var size: int = 0;
+    var bytes: buffer[int, 8];
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func putU16(v: int): bool {
+        if (this.size + 2 > this.capacity) {
+            return false;
+        }
+        this.bytes[this.size] = v / 256;
+        this.bytes[this.size + 1] = v % 256;
+        this.size = this.size + 2;
+        return true;
+    }
+}
+
+## The radio takes the buffer; returns the number of bytes put on air.
+pub func transmit(takes buf: TxBuffer): int {
+    return buf.size;
+}
+@@@CODE
+@mode(host.scripted)
+
+from txbuf import (TxBuffer, transmit);
+
+let readings = [[2150, 4012], [2161, 3990, 1200, 77, 5]];
+for (f in 0..readings.length()) {
+    unique let buf = TxBuffer(8);
+    for (r in readings[f]) {
+        if (not buf.putU16(r)) {
+            println("buffer full, dropping reading");
+        }
+    }
+    let sent = transmit(takes: buf);
+    # buf.putU16(0);   // E_USE_AFTER_TAKE: the radio owns the buffer
+    println(i"radio: frame {$ f $}, {$ sent $} bytes on air");
+}
+@@@END
+@@@ROW b5949782-bfe0-5bc9-a8e9-d93d000ecb75
+@@@LOUP_TOPIC unique fields require a unique class wrapper (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Explain why a plain class can't hold a `unique` field in `host.native` Loup. I tried to wrap a `unique class SerialPort` inside a `class PortManager` with `unique var port: SerialPort` and got two errors. What is the thread-safe, single-owner way to wrap it?
+@@@EXPLANATION
+A plain class instance is reference-counted and may be aliased, so if it held a single-owner field, two aliases of the manager would both reach the "unique" port; the compiler rejects this with `E_UNIQUE_CLASS_FIELD` and `E_UNIQUE_FIELD_IN_COPYABLE` (§3-2.4.7, §1-8.11). The fix is to make the wrapper itself a `unique class`, or to put the field in a struct, which then becomes move-only. A unique wrapper inherits the guarantee: it has one owner and moves on hand-off, so no other thread or alias can reach the port. The program builds a unique manager and moves it to the component that uses it.
+@@@CODE
+@mode(host.native)
+
+unique class SerialPort {
+    pub let device: string;
+
+    new(device: string) {
+        this.device = device;
+    }
+}
+
+# class PortManager { unique var port: SerialPort; ... }
+#   E_UNIQUE_CLASS_FIELD / E_UNIQUE_FIELD_IN_COPYABLE: declare the class `unique class`
+unique class PortManager {
+    unique var port: SerialPort;
+    var writes: int = 0;
+
+    new(device: string) {
+        this.port = SerialPort(device);
+    }
+
+    pub modifier func write(line: string): void {
+        this.writes = this.writes + 1;
+        println(i"{$ this.port.device $} <- {$ line $}");
+    }
+
+    pub func count(): int {
+        return this.writes;
+    }
+}
+
+func runConsole(takes m: PortManager): int {
+    m.write("AT+RESET");
+    m.write("AT+VERSION?");
+    return m.count();
+}
+
+func main(): void {
+    unique let manager = PortManager("/dev/ttyUSB0");
+    let sent = runConsole(takes: manager);
+    println(i"{$ sent $} commands written");
+}
+@@@END
+@@@ROW c210dfe5-3a1d-5d4c-8e87-5e18d8917991
+@@@LOUP_TOPIC configuring exclusively, then sharing with consume (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Explain `consume` with a production example: a rate-limiter configuration object is built and tuned by exactly one setup routine, and then many components need to share it read-only. How do I wrap that transition in `host.native` Loup without copying the object?
+@@@EXPLANATION
+Bind the object with `unique let` during setup, so it has exactly one owner and can be tuned through `edits` with no aliasing; then `consume` converts the unique binding into an ordinary reference-counted reference, after which it can be shared freely (§3-2.4.7). The conversion is one-way and copies nothing: the same object is now ARC-managed. `consume` is only available in `host.native` and `host.dual`. The program tunes a limiter and then shares it with two components.
+@@@CODE
+@mode(host.native)
+
+class LimiterConfig {
+    pub let name: string;
+    pub var perSecond: int = 10;
+    pub var burst: int = 20;
+
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+safe func tune(edits c: LimiterConfig, rps: int): void {
+    c.perSecond = rps;
+    c.burst = rps * 2;
+}
+
+class Component {
+    pub let label: string;
+    pub let cfg: LimiterConfig;
+
+    new(label: string, cfg: LimiterConfig) {
+        this.label = label;
+        this.cfg = cfg;
+    }
+}
+
+func main(): void {
+    unique let cfg = LimiterConfig("public-api");
+    tune(edits: cfg, 250);
+    let sharedCfg: LimiterConfig = consume cfg;
+    let gateway = Component("gateway", sharedCfg);
+    let worker = Component("worker", sharedCfg);
+    for (c in [gateway, worker]) {
+        println(i"{$ c.label $}: {$ c.cfg.name $} at {$ c.cfg.perSecond $} rps (burst {$ c.cfg.burst $})");
+    }
+}
+@@@END
+@@@ROW d8aa86b3-f890-5004-ac0a-0060f710b8e6
+@@@LOUP_TOPIC taking shards before validation threads start
+@@@CHECK run
+@@@INSTRUCTION
+Explain how moving data into a validation helper scales a multi-threaded CSV validator: the main loop reads shards and hands each to `validateShard`, which runs it on a thread. Why is `takes` worth adding there?
+@@@EXPLANATION
+With `takes`, the main loop gives up each shard as it submits it (`E_USE_AFTER_TAKE` if it touches it again, §3-2.4.9), so the program never has two live versions of a shard in the main thread, and a loop that accidentally submits the same shard twice is rejected. The helper captures its owned shard in the thread closure, and each thread returns its error count through `join()`. Adding shards adds threads without any shared state. The program validates three shards.
+@@@CODE
+@mode(host.scripted)
+
+func countBad(rows: list[string]): int {
+    var bad = 0;
+    for (r in rows) {
+        if (r.split(",").length() != 3) {
+            bad = bad + 1;
+        }
+    }
+    return bad;
+}
+
+func validateShard(takes rows: list[string]): ThreadHandle[int] {
+    return Thread.spawnWith(func() => countBad(rows));
+}
+
+let file = ["a,1,x", "b,2", "c,3,z", "d,4,w,extra", "e,5,v", "f,6,u"];
+var handles: list[ThreadHandle[int]] = [];
+var start = 0;
+while (start < file.length()) {
+    var shard = file[start:start + 2];
+    handles.push(validateShard(takes: shard));
+    start = start + 2;
+}
+var bad = 0;
+for (h in handles) {
+    bad = bad + h.join();
+}
+println(i"{$ handles.length() $} shards validated, {$ bad $} bad rows");
+@@@END
+@@@ROW e6482751-a464-5702-b350-313c327bed59
+@@@LOUP_TOPIC E_USE_AFTER_TAKE inside an async retry loop
+@@@CHECK run
+@@@INSTRUCTION
+Debugging an async notification sender: `for (n in 1..4) { await deliver(takes: note); }` fails with "consumed by a `takes` parameter in a previous iteration of the loop". Explain the concept at a high level and fix the loop.
+@@@EXPLANATION
+The first iteration hands `note` to `deliver`, which then owns it; the second iteration would hand over a value the loop no longer has, so the compiler rejects the loop body with `E_USE_AFTER_TAKE` and says which iteration consumed it (§3-2.4.9). The fix depends on intent: if each attempt needs its own notification, build it inside the loop; if `deliver` only reads it, drop the `takes` and pass it plainly. Here retries need a fresh value per attempt, so the notification is rebuilt from owned fields each time. The program delivers after one failed attempt.
+@@@CODE
+@mode(host.scripted)
+
+struct Note {
+    to: string;
+    text: string;
+}
+
+var flaky = 1;
+
+async func deliver(takes n: Note, attemptNo: int): Task[bool] {
+    if (flaky > 0) {
+        flaky = flaky - 1;
+        println(i"attempt {$ attemptNo $}: push service unavailable");
+        return false;
+    }
+    println(i"attempt {$ attemptNo $}: delivered '{$ n.text $}' to {$ n.to $}");
+    return true;
+}
+
+# Broken: let note = Note(...); for (k in 1..4) { await deliver(takes: note, k); }
+let to = "device-9f2";
+let text = "Your order shipped";
+for (k in 1..4) {
+    var note = Note(to = to, text = text);
+    if (await deliver(takes: note, k)) {
+        break;
+    }
+}
+@@@END
+@@@ROW f15bd566-1b26-5658-ba59-6ccdcbd25788
+@@@LOUP_TOPIC returning a takes parameter moves it out without a copy
+@@@CHECK run
+@@@INSTRUCTION
+Explain how move semantics lets a JSON-patch library apply patches to large documents without copying them: `apply(takes doc, patch): Doc` modifies and returns the same document. Why doesn't the return copy it?
+@@@EXPLANATION
+A `takes` parameter is the callee's own value, and returning it (or storing it) moves it out instead of copying it (§1-10.3, returns rule; §3-2.4.9). So `apply` can modify the document in place and hand the very same value back; the caller's old binding is consumed and the result binding is the new owner. This scales to large documents because no stage of a patch sequence duplicates them. The program applies three patch operations to a configuration document.
+@@@CODE
+@mode(host.scripted)
+
+struct Op {
+    kind: string;
+    key: string;
+    value: string;
+}
+
+func apply(takes doc: dict[string, string], op: Op): dict[string, string] {
+    match op.kind {
+        "add" => { doc[op.key] = op.value; },
+        "replace" => {
+            if (doc.contains(op.key)) {
+                doc[op.key] = op.value;
+            }
+        },
+        "remove" => { doc.remove(op.key); },
+        _ => {},
+    }
+    return doc;
+}
+
+var doc: dict[string, string] = {"name": "svc", "replicas": "2", "debug": "true"};
+var v1 = apply(takes: doc, Op(kind = "replace", key = "replicas", value = "5"));
+var v2 = apply(takes: v1, Op(kind = "remove", key = "debug", value = ""));
+let patched = apply(takes: v2, Op(kind = "add", key = "region", value = "eu-west-1"));
+# Re-assigning `doc = apply(takes: doc, op)` inside a loop is rejected: the loop would reuse a consumed binding.
+for (k in ["name", "replicas", "region", "debug"]) {
+    println(i"{$ k $} = {$ patched.get(k) ?? "(absent)" $}");
+}
+@@@END
+@@@ROW f9d93b8e-e6c4-5298-88af-87392f001129
+@@@LOUP_TOPIC unique resources and thread capture in a review
+@@@CHECK run
+@@@INSTRUCTION
+During review of a backup tool, someone proposes "moving" an `Archive` class instance into a background thread to finish writing it. Explain why Loup rejects that capture and how to handle the hand-off safely instead.
+@@@EXPLANATION
+A closure passed to `Thread.spawn` or `Thread.spawnWith` may capture only Sendable values; classes are never implicitly Sendable, so capturing the archive object is `E_NON_SENDABLE_CAPTURE` (§2-1.8.1). The safe hand-off is to move the *data* the thread needs, here the list of file entries, into the closure as a value, and let the thread return what it produced; the main thread then updates its `Archive` object with the result. The thread never touches the object, so no race is possible. The program finishes an archive's checksum on a thread.
+@@@CODE
+@mode(host.scripted)
+
+class Archive {
+    pub let name: string;
+    pub var entries: list[string] = [];
+    pub var checksum: int = 0;
+
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+func checksumOf(entries: list[string]): int {
+    var h = 17;
+    for (e in entries) {
+        h = (h * 31 + e.length()) % 1000003;
+    }
+    return h;
+}
+
+let archive = Archive("backup-2026-11-18.tar");
+safe {
+    archive.entries.push("etc/hosts");
+    archive.entries.push("home/ana/notes.md");
+}
+
+# Thread.spawnWith(func() => checksumOf(archive.entries))   // captures `archive`: E_NON_SENDABLE_CAPTURE
+let entries = archive.entries;
+let worker = Thread.spawnWith(func() => checksumOf(entries));
+let sum = worker.join();
+safe {
+    archive.checksum = sum;
+}
+
+println(i"{$ archive.name $}: {$ archive.entries.length() $} entries, checksum {$ archive.checksum $}");
+@@@END
+@@@ROW 03d86574-264a-5da7-9994-68f60b114322
+@@@LOUP_TOPIC filtering an owned list in place after taking it
+@@@CHECK run
+@@@INSTRUCTION
+How does move semantics contribute to performance in a CLI that deduplicates and validates a huge list of email addresses? Compare taking the list and filtering it in place with keeping the input and building a filtered copy.
+@@@EXPLANATION
+If the function `takes` the list, it owns it outright and can compact it in place, returning it as a move; peak memory is one list (§3-2.4.9, §1-10.3). Keeping the input and building a filtered copy holds two lists at the same time, which doubles memory for large inputs. Ownership transfer is what makes the in-place version legal: the caller has given the list up, so modifying it cannot surprise anyone. The program validates and deduplicates a small list with the in-place version.
+@@@CODE
+@mode(host.scripted)
+
+func validUnique(takes emails: list[string]): list[string] {
+    var seen: dict[string, bool] = {};
+    var write = 0;
+    for (read in 0..emails.length()) {
+        let e = emails[read].trim().toLowerCase();
+        if (e.contains("@") and not seen.contains(e)) {
+            seen[e] = true;
+            emails[write] = e;
+            write = write + 1;
+        }
+    }
+    while (emails.length() > write) {
+        emails.pop();
+    }
+    return emails;
+}
+
+var input = ["Ana@example.com", "bad-address", "ana@example.com ", "lee@example.org", "LEE@example.org"];
+let clean = validUnique(takes: input);
+println(i"{$ clean.length() $} valid unique addresses: {$ clean $}");
+@@@END
+@@@ROW 09a51dd2-ccf9-5b68-b130-f2e96f041645
+@@@LOUP_TOPIC giving up each chunk as it is dispatched to a thread
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's move semantics help keep memory in check when a large dataset is split across worker threads? My sensor-archive compactor builds a chunk, starts a thread on it, and moves on to the next chunk.
+@@@EXPLANATION
+A thread closure always gets its own copy of the values it captures (§2-1.8.1), so the risk is the spawning loop also keeping every chunk alive in its own variables. Building each chunk inside the loop iteration and passing it to the spawning helper with `takes` means the loop holds no binding to a chunk after dispatching it (`E_USE_AFTER_TAKE` if it tries, §3-2.4.9), so the main thread does not accumulate references to chunks it no longer needs. Only the small results come back through `join()`. The program compacts three chunks.
+@@@CODE
+@mode(host.scripted)
+
+func compact(samples: list[int]): int {
+    var kept = 0;
+    var last = -1;
+    for (s in samples) {
+        if (s != last) {
+            kept = kept + 1;
+            last = s;
+        }
+    }
+    return kept;
+}
+
+func dispatch(takes chunk: list[int]): ThreadHandle[int] {
+    return Thread.spawnWith(func() => compact(chunk));
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (c in 0..3) {
+    var chunk: list[int] = [];
+    for (i in 0..12) {
+        chunk.push((i / 3 + c) % 4);
+    }
+    handles.push(dispatch(takes: chunk));
+}
+for (i in 0..handles.length()) {
+    println(i"chunk {$ i $}: 12 samples -> {$ handles[i].join() $} after compaction");
+}
+@@@END
+@@@ROW 144b898e-c13c-54f8-adb2-288cc5fa9717
+@@@LOUP_TOPIC consuming rotation methods for certificate lifecycle management
+@@@CHECK run
+@@@INSTRUCTION
+For maintainability of our production TLS setup: certificate rotation should make the old certificate object unusable so no code path keeps serving it. How do move semantics in Loup contribute here, compared with a boolean `retired` flag?
+@@@EXPLANATION
+A `takes` receiver turns rotation into an ownership transfer: `oldCert.rotate(newPem)` consumes `oldCert` and returns the replacement, so every later use of `oldCert` in that code is `E_USE_AFTER_TAKE` at compile time (§3-2.4.9). A boolean flag only fails at run time, and only if every method remembers to check it. Maintainers reading the code see the rotation in the types: one binding before, a different one after. The program rotates a certificate twice.
+@@@CODE
+@mode(host.scripted)
+
+class Cert {
+    pub let serial: int;
+    pub let notAfter: string;
+    new(serial: int, notAfter: string) {
+        this.serial = serial;
+        this.notAfter = notAfter;
+    }
+    pub takes func rotate(nextNotAfter: string): Cert {
+        println(i"retiring serial {$ this.serial $}");
+        return Cert(this.serial + 1, nextNotAfter);
+    }
+    pub func describe(): string {
+        return i"serial {$ this.serial $}, valid until {$ this.notAfter $}";
+    }
+}
+
+let c1 = Cert(1001, "2026-12-01");
+println(c1.describe());
+let c2 = c1.rotate("2027-03-01");
+# println(c1.describe());   // E_USE_AFTER_TAKE: c1 was rotated away
+let c3 = c2.rotate("2027-06-01");
+println(c3.describe());
+@@@END
+@@@ROW 16077dd7-5951-570a-8022-bc3a48f8596e
+@@@LOUP_TOPIC loop-level move checks preventing double dispatch
+@@@CHECK run
+@@@INSTRUCTION
+In an imperative production batch scheduler that dispatches jobs to worker threads inside a loop, how do Loup's move checks contribute to correctness, specifically around a job being dispatched twice by accident?
+@@@EXPLANATION
+The compiler tracks moves across loop iterations: if a job created outside a loop is passed with `takes` inside it, the second iteration would reuse a consumed value, which is rejected with "consumed by a `takes` parameter in a previous iteration of the loop" (`E_USE_AFTER_TAKE`, §3-2.4.9). So the imperative pattern that compiles is the correct one: create each job inside the iteration and dispatch it once. Results come back through `join()`. The program dispatches four jobs, each exactly once.
+@@@CODE
+@mode(host.scripted)
+
+struct Job {
+    id: int;
+    cost: int;
+}
+
+func runJob(j: Job): string {
+    return i"job {$ j.id $} done in {$ j.cost * 10 $}ms";
+}
+
+func dispatch(takes j: Job): ThreadHandle[string] {
+    return Thread.spawnWith(func() => runJob(j));
+}
+
+# Rejected: let job = Job(id = 1, cost = 3); for (k in 0..4) { dispatch(takes: job); }
+var handles: list[ThreadHandle[string]] = [];
+for (k in 0..4) {
+    var job = Job(id = k + 1, cost = (k * 7) % 5 + 1);
+    handles.push(dispatch(takes: job));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+@@@ROW 1a9db39f-076f-525d-afba-8d3928aaf3e4
+@@@LOUP_TOPIC moving sessions into a synchronized registry from many threads (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do move semantics and thread safety work together in a `host.native` web server where connection threads hand newly authenticated sessions to a shared registry? I want each thread to give the session up completely once registered.
+@@@EXPLANATION
+The registry is a `synchronized class implements Sendable`, so threads can capture it and every `modifier` method runs under its lock (§3-2.4.13). Its `register` method `takes` the session, a value struct, so the calling thread's binding is consumed and it cannot keep editing a session that other threads may now look up (`E_USE_AFTER_TAKE`, §3-2.4.9). Ownership transfer handles the "who may change it" question at compile time; the lock handles concurrent access at run time. The program registers sessions from three threads.
+@@@CODE
+@mode(host.native)
+
+struct SessionInfo {
+    user: string;
+    ip: string;
+}
+
+synchronized class Registry implements Sendable {
+    var sessions: list[SessionInfo] = [];
+    pub modifier func register(takes s: SessionInfo): void {
+        this.sessions.push(s);
+    }
+    pub modifier func users(): string {
+        var names: list[string] = [];
+        for (s in this.sessions) {
+            names.push(s.user);
+        }
+        names.sort(func(a: string, b: string) => a.compareTo(b));
+        return names.join(", ");
+    }
+}
+
+func main(): void {
+    let reg = Registry();
+    var threads: list[Thread] = [];
+    for (u in ["ines", "omar", "yuki"]) {
+        threads.push(Thread.spawn(func(): void {
+            var s = SessionInfo(user = u, ip = i"10.0.0.{$ u.length() $}");
+            reg.register(takes: s);
+        }));
+    }
+    for (t in threads) {
+        t.join();
+    }
+    println(i"registered: {$ reg.users() $}");
+}
+@@@END
+@@@ROW 1b513965-314e-5436-8f86-af89dc241d96
+@@@LOUP_TOPIC refactoring use-after-close into a compile error with takes
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI's report writer has had two bugs where code wrote to a `ReportFile` after `close()` and silently produced truncated files. How do move semantics make this safer, and what does the refactor look like?
+@@@EXPLANATION
+Declare `close` with a `takes` receiver: `pub takes func close(): int`. Calling it consumes the object, so any later `write` on the same binding is rejected at compile time with `E_USE_AFTER_TAKE`, turning the silent truncation bug into a build failure (§3-2.4.9). Writes remain ordinary `modifier` methods in `safe` blocks. The program writes and closes a report; the line that used to cause the bug is shown in a comment.
+@@@CODE
+@mode(host.scripted)
+
+class ReportFile {
+    pub let path: string;
+    var lines: list[string] = [];
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub modifier func write(line: string): void {
+        this.lines.push(line);
+    }
+    pub takes func close(): int {
+        println(i"flushing {$ this.lines.length() $} lines to {$ this.path $}");
+        return this.lines.length();
+    }
+}
+
+let report = ReportFile("weekly.txt");
+safe {
+    report.write("orders: 1204");
+    report.write("refunds: 17");
+}
+
+let written = report.close();
+# safe { report.write("late line"); }   // E_USE_AFTER_TAKE: report was closed
+println(i"{$ written $} lines written");
+@@@END
+@@@ROW 25831215-0962-54c9-bbba-413de245b875
+@@@LOUP_TOPIC single-owner peripheral wrappers that threads cannot capture (host.native)
+@@@LIB_NAME pwmcore
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+On a dual-core motor controller whose second core runs a `host.native` planning program, how does wrapping the PWM peripheral in a `unique class` contribute to thread safety? What happens if a second core's thread tries to use it?
+@@@EXPLANATION
+A `unique class` instance has exactly one owner and is not Sendable, so a thread closure that tries to capture it is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1); the peripheral can only be driven from the code that owns it. Other threads contribute by sending values, here duty cycles computed by the pure `dutyFor`, back to the owner through `join()`. The peripheral wrapper and the duty computation are a `@mode(portable)` library compiled into the motor firmware (§1-2.4.7); the thread lives in the `host.native` program on the second core, because threads are outside the portable subset. The program computes three duty cycles on a worker thread and applies them on the owning thread.
+@@@LIB
+@mode(portable)
+
+## The PWM peripheral: one owner, never shared between cores.
+pub unique class Pwm {
+    pub let channel: int;
+    pub var duty: int = 0;
+
+    new(channel: int) {
+        this.channel = channel;
+    }
+
+    pub modifier func setDuty(percent: int): void {
+        this.duty = percent;
+    }
+}
+
+## Pure computation other threads may run: no peripheral involved.
+pub func dutyFor(rpmTarget: int): int {
+    let d = rpmTarget / 60;
+    return if (d > 100) { 100 } else { d };
+}
+@@@CODE
+@mode(host.native)
+
+from pwmcore import (Pwm, dutyFor);
+
+func main(): void {
+    unique let pwm = Pwm(1);
+    let targets = [1200, 3600, 7200];
+    # Thread.spawn(func(): void { pwm.setDuty(10); })   // E_NON_SENDABLE_CAPTURE: Pwm is not Sendable
+    let worker = Thread.spawnWith(func(): list[int] {
+        var out: list[int] = [];
+        for (t in targets) {
+            out.push(dutyFor(t));
+        }
+        return out;
+    });
+    for (d in worker.join()) {
+        pwm.setDuty(d);
+        println(i"PWM{$ pwm.channel $} duty = {$ pwm.duty $}%");
+    }
+}
+@@@END
+@@@ROW 25bdf722-4f5b-53aa-80d7-4542c6ba72ee
+@@@LOUP_TOPIC returning upload buffers to a pool with edits and takes
+@@@CHECK run
+@@@INSTRUCTION
+How do move semantics help a high-traffic upload endpoint manage memory? Each request borrows a buffer from a pool, fills it, and gives it back; I want to be sure a request can't keep using a buffer after returning it.
+@@@EXPLANATION
+The pool lends a buffer by moving it out (`acquire` removes it from the free list and returns it), the request fills it, and `release(takes buf)` moves it back. After `release`, the request's binding is consumed, so any later write is `E_USE_AFTER_TAKE` (§3-2.4.9) and a returned buffer can never be scribbled on by a finished request. Buffers are reused instead of reallocated, which keeps memory flat under load. The program serves three uploads by reusing one pooled buffer.
+@@@CODE
+@mode(host.scripted)
+
+class BufferPool {
+    var free: list[list[int]] = [];
+    var created: int = 0;
+    pub modifier func acquire(): list[int] {
+        if (this.free.length() > 0) {
+            return this.free.pop();
+        }
+        this.created = this.created + 1;
+        return [];
+    }
+    pub modifier func release(takes buf: list[int]): void {
+        buf.clear();
+        this.free.push(buf);
+    }
+    pub func stats(): string {
+        return i"{$ this.created $} buffers created, {$ this.free.length() $} free";
+    }
+}
+
+let pool = BufferPool();
+safe {
+    for (upload in [[1, 2, 3], [4, 5], [6]]) {
+        var buf = pool.acquire();
+        for (b in upload) {
+            buf.push(b);
+        }
+        println(i"stored upload of {$ buf.length() $} bytes");
+        pool.release(takes: buf);
+        # buf.push(0);   // E_USE_AFTER_TAKE: the buffer went back to the pool
+    }
+}
+println(pool.stats());
+@@@END
+@@@ROW 2d60bc06-19c5-5b1c-a841-52a1c2ca2253
+@@@LOUP_TOPIC unique ownership versus reference counting at the thread boundary
+@@@CHECK run
+@@@INSTRUCTION
+Explain how move semantics contributes to zero-cost validation when several threads validate parts of a dataset: where does Loup avoid reference counting entirely, and where does it still copy?
+@@@EXPLANATION
+Within one thread, moving a value with `takes`, or holding a `unique` binding, involves no reference counting: ownership is tracked by the compiler and the value is simply handed over (§3-2.4.7, §3-2.4.9). At a thread boundary the rule is different: a closure captures Sendable values by copy, so each validator gets its own data (§2-1.8.1). The zero-cost path is therefore to split the data once, hand each part over by move, and keep everything else value-based. The program validates three partitions of a ledger on threads, moving each partition through a `takes` helper.
+@@@CODE
+@mode(host.scripted)
+
+func balanced(entries: list[int]): bool {
+    var sum = 0;
+    for (e in entries) {
+        sum = sum + e;
+    }
+    return sum == 0;
+}
+
+func check(takes part: list[int]): ThreadHandle[bool] {
+    return Thread.spawnWith(func() => balanced(part));
+}
+
+let ledger = [[100, -100], [250, -200, -50], [75, -70]];
+var handles: list[ThreadHandle[bool]] = [];
+for (p in ledger) {
+    var part = p;
+    handles.push(check(takes: part));
+}
+for (i in 0..handles.length()) {
+    println(i"partition {$ i $}: balanced = {$ handles[i].join() $}");
+}
+@@@END
+@@@ROW 33aef854-f878-5886-bce2-a3efa1ebc99d
+@@@LOUP_TOPIC a declarative chain of consuming transforms
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a production ETL step into small declarative transforms (trim, drop empty, normalise case, sort). How does move semantics let us write it as a nested chain without paying for a copy at each stage?
+@@@EXPLANATION
+Each transform `takes` the list and returns it; inside, it mutates its own value and returns it as a move, so a chain like `sorted(takes: lowered(takes: ...))` passes one list through every stage (§1-10.3, §3-2.4.9). The temporaries between stages have no names, so nothing can accidentally use an intermediate version. The result reads as a single declarative expression. The program cleans a list of tags.
+@@@CODE
+@mode(host.scripted)
+
+func trimmed(takes xs: list[string]): list[string] {
+    for (i in 0..xs.length()) {
+        xs[i] = xs[i].trim();
+    }
+    return xs;
+}
+
+func nonEmpty(takes xs: list[string]): list[string] {
+    var out: list[string] = [];
+    for (s in xs) {
+        if (s.length() > 0) {
+            out.push(s);
+        }
+    }
+    return out;
+}
+
+func lowered(takes xs: list[string]): list[string] {
+    for (i in 0..xs.length()) {
+        xs[i] = xs[i].toLowerCase();
+    }
+    return xs;
+}
+
+func sorted(takes xs: list[string]): list[string] {
+    xs.sort(func(a: string, b: string) => a.compareTo(b));
+    return xs;
+}
+
+var raw = ["  Urgent", "", "billing ", "API", "   "];
+let clean = sorted(takes: lowered(takes: nonEmpty(takes: trimmed(takes: raw))));
+println(clean);
+@@@END
+@@@ROW 3faec788-930a-59ea-883c-682fff2ce20f
+@@@LOUP_TOPIC moving items through an async work queue
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's move semantics help an async image-processing queue scale? Producers enqueue large image payloads, and a pool of async consumers processes them; I want to avoid both copies and double-processing.
+@@@EXPLANATION
+Enqueuing with a `takes` parameter moves each payload into the queue, and dequeuing with `remove(0)` moves it out to exactly one consumer, so each payload exists once and is processed once (§3-2.4.9). Async consumers hold their payload as an owned value across awaits, which is what async functions require anyway (`E_BORROW_ASYNC` forbids labelled borrows). Adding consumers changes how fast the queue drains, not who owns what. The program enqueues four payloads and drains them with two consumers taking turns.
+@@@CODE
+@mode(host.scripted)
+
+struct Image {
+    name: string;
+    pixels: list[int];
+}
+
+class WorkQueue {
+    var items: list[Image] = [];
+
+    pub modifier func enqueue(takes img: Image): void {
+        this.items.push(img);
+    }
+
+    pub modifier func next(): Option[Image] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        return Some(this.items.remove(0));
+    }
+}
+
+async func process(consumer: string, takes img: Image): Task[string] {
+    var sum = 0;
+    for (p in img.pixels) {
+        sum = sum + p;
+    }
+    return i"{$ consumer $} processed {$ img.name $} (mean {$ sum / img.pixels.length() $})";
+}
+
+let q = WorkQueue();
+safe {
+    for (n in 0..4) {
+        var img = Image(name = i"img-{$ n $}.png", pixels = [n * 10, n * 20, n * 30]);
+        q.enqueue(takes: img);
+    }
+}
+
+var turn = 0;
+while (true) {
+    var item: Option[Image] = None;
+    safe {
+        item = q.next();
+    }
+    match item {
+        Some(img) => {
+            var owned = img;
+            println(await process(if (turn % 2 == 0) {
+                "consumer-A"
+            } else {
+                "consumer-B"
+            }, takes: owned));
+        },
+        None => break,
+    }
+    turn = turn + 1;
+}
+@@@END
+@@@ROW 49b29679-3ab6-5a40-80d0-3bbec170440a
+@@@LOUP_TOPIC deterministic release of a moved resource in async code
+@@@CHECK run
+@@@INSTRUCTION
+What's the idiomatic way to manage a temporary resource across an async workflow in Loup: a `TempUpload` is created, handed to an async scanner that owns it, and must be cleaned up at a known point rather than "eventually"?
+@@@EXPLANATION
+Hand the resource to the async function with `takes`, so the scanner owns it for the duration of its awaits, and have the scanner end its life explicitly with `del`, which runs the class's `finalize()` immediately (§3-2.4.9, §1-6.11). An explicit `del` puts the cleanup at a point you can read in the code; `del` accepts only a `Finalizable` value, so the class declares it (`E_DEL_NOT_FINALIZABLE`). The caller cannot touch the upload after the hand-off. The program scans two uploads and cleans each up.
+@@@CODE
+@mode(host.scripted)
+
+class TempUpload implements Finalizable {
+    pub let path: string;
+    pub let bytes: int;
+    new(path: string, bytes: int) {
+        this.path = path;
+        this.bytes = bytes;
+        println(i"created {$ path $}");
+    }
+    pub func finalize(): void {
+        println(i"removed {$ this.path $}");
+    }
+}
+
+async func scan(takes up: TempUpload): Task[bool] {
+    let clean = up.bytes < 1000000;
+    println(i"scanned {$ up.path $}: {$ if (clean) { "clean" } else { "too large" } $}");
+    del up;
+    return clean;
+}
+
+for (spec in [["/tmp/up-1.bin", "2048"], ["/tmp/up-2.bin", "5000000"]]) {
+    let up = TempUpload(spec[0], spec[1].toInt());
+    let ok = await scan(takes: up);
+    println(i"accepted: {$ ok $}");
+}
+@@@END

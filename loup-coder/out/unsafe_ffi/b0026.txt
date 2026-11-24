@@ -1,0 +1,1650 @@
+@@@ROW 9d28caba-bf69-5233-b08f-20b10677dfbe
+@@@LOUP_TOPIC sharing mutable state with threads: synchronized vs atomic fields vs sendable opt-out
+@@@CHECK run
+@@@INSTRUCTION
+Compare three ways to implement a metrics registry that request threads update: a `synchronized class`, a class whose only mutable state is `Atomic` fields held in `let`s (structurally `Sendable`), and a class with plain `var` counters marked `@unsafe("sendable: …")`. Which ones are actually correct under concurrent updates?
+@@@EXPLANATION
+A `synchronized class` serializes every `modifier` method under its instance lock, so any combination of fields stays consistent. A class whose state is `Atomic` values in `let` fields passes the structural `Sendable` check (§2-1.8.1) and each counter update is indivisible, but two counters are not updated together. `@unsafe("sendable: …")` only silences the check: plain `var` counters updated from several threads would race, so the claim would be false; it is meant for state that is not mutated while shared. The program implements the first two, which agree under concurrent updates, and keeps the third as a reviewed counterexample in a comment.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class SyncMetrics implements Sendable {
+    var requests: int = 0;
+    var errors: int = 0;
+
+    pub modifier func record(ok: bool): void {
+        this.requests = this.requests + 1;
+        if (not ok) {
+            this.errors = this.errors + 1;
+        }
+    }
+
+    pub modifier func snapshot(): string {
+        return i"{$ this.requests $} requests, {$ this.errors $} errors";
+    }
+}
+
+class AtomicMetrics implements Sendable {
+    let requests: Atomic[int] = Atomic.new(0);
+    let errors: Atomic[int] = Atomic.new(0);
+
+    pub func record(ok: bool): void {
+        this.requests.fetchAdd(1);
+        if (not ok) {
+            this.errors.fetchAdd(1);
+        }
+    }
+
+    pub func snapshot(): string {
+        return i"{$ this.requests.load() $} requests, {$ this.errors.load() $} errors";
+    }
+}
+
+# Rejected in review: the claim below is false, because record() mutates while threads share the object.
+# @unsafe("sendable: counters are only touched by one thread")   <- not true for a request registry
+# class LooseMetrics implements Sendable { pub var requests: int = 0; ... }
+func serve(s: SyncMetrics, a: AtomicMetrics, n: int): int {
+    for (i in 0..n) {
+        let ok = i % 5 != 0;
+        safe {
+            s.record(ok);
+        }
+        a.record(ok);
+    }
+    return n;
+}
+
+let s = SyncMetrics();
+let a = AtomicMetrics();
+var hs: list[ThreadHandle[int]] = [];
+for (t in 0..4) {
+    hs.push(Thread.spawnWith(func() => serve(s, a, 25)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+safe {
+    println(i"synchronized: {$ s.snapshot() $}");
+}
+
+println(i"atomic fields: {$ a.snapshot() $}");
+@@@END
+
+@@@ROW a5fdf9eb-532d-5818-b8b6-cb426c93df92
+@@@LOUP_TOPIC unsafe assertions vs runtime checks vs Result APIs
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a ring buffer for systems code and want to compare three idiomatic designs for the index logic: wrap the slot access in an `unsafe("…")` region that asserts the index is in range, rely on Loup's built-in bounds checks (`IndexError`), or return `Result` from a checked `push`/`pop` API. What does each actually guarantee?
+@@@EXPLANATION
+An `unsafe("reason") { }` region outside a `synchronized` modifier has no runtime effect: it records a claim for reviewers and does not disable checks (§3-2.4.6). Loup's buffer and list indexing is always bounds-checked, so an out-of-range access throws `IndexError` whether or not it sits in a region. A `Result`-returning API turns the expected failure modes (full, empty) into values the caller must handle, which is the right design for conditions that happen in normal operation. The program shows an out-of-range index caught as `IndexError` even inside a region, then the `Result` API reporting full and empty.
+@@@CODE
+@mode(host.scripted)
+
+class Ring {
+    var slots: list[int] = [0, 0, 0, 0];
+    var head: int = 0;
+    var count: int = 0;
+
+    pub modifier func push(v: int): Result[int, string] {
+        if (this.count == 4) {
+            return Err("full");
+        }
+        let at = (this.head + this.count) % 4;
+        unsafe("index: at is reduced modulo the capacity") {
+            this.slots[at] = v;
+        }
+        this.count = this.count + 1;
+        return Ok(this.count);
+    }
+
+    pub modifier func pop(): Result[int, string] {
+        if (this.count == 0) {
+            return Err("empty");
+        }
+        let v = this.slots[this.head];
+        this.head = (this.head + 1) % 4;
+        this.count = this.count - 1;
+        return Ok(v);
+    }
+}
+
+var raw: list[int] = [1, 2, 3, 4];
+try {
+    unsafe("index: claimed in range, but nothing is disabled") {
+        raw[9] = 1;
+    }
+} catch (IndexError as e) {
+    println("out-of-range write inside a region still throws IndexError");
+}
+
+let r = Ring();
+safe {
+    for (v in [10, 20, 30, 40, 50]) {
+        match r.push(v) {
+            Ok(n) => {
+                println(i"push {$ v $}: {$ n $} stored");
+            }
+            Err(e) => {
+                println(i"push {$ v $}: {$ e $}");
+            }
+        }
+    }
+    for (k in 0..5) {
+        match r.pop() {
+            Ok(v) => {
+                println(i"pop: {$ v $}");
+            }
+            Err(e) => {
+                println(i"pop: {$ e $}");
+            }
+        }
+    }
+}
+@@@END
+
+@@@ROW cdc675b8-65b1-5cee-8066-88b600c3d1f8
+@@@LOUP_TOPIC holding the lock vs lock-release regions vs precomputing outside
+@@@CHECK run
+@@@INSTRUCTION
+For a production feature-flag service built as a `synchronized class`, compare three high-level ways to optimize a method that must parse a large rule string on a cache miss: parse while holding the lock, release the lock for the parse with an `unsafe("…")` region, or parse in the caller before calling the class at all.
+@@@EXPLANATION
+Parsing under the lock is simplest but makes every other caller wait for each miss. An `unsafe("reason") { }` region inside the modifier releases the instance lock for the parse and reacquires it afterwards (§3-2.4.14); the method must then re-check the cache because another caller may have filled it. Parsing in the caller needs no region at all: the class receives a finished value and its critical section shrinks to a dictionary update, which is the best option when callers can do the work. The program runs all three variants on the same input and shows identical results and parse counts.
+@@@CODE
+@mode(host.scripted)
+
+func parseRules(src: string): int {
+    var enabled = 0;
+    for (part in src.split(";")) {
+        if (part.endsWith("=on")) {
+            enabled = enabled + 1;
+        }
+    }
+    return enabled;
+}
+
+synchronized class Flags implements Sendable {
+    var cache: dict[string, int] = {};
+    var parses: int = 0;
+
+    pub modifier func lockedParse(key: string, src: string): int {
+        match this.cache.get(key) {
+            Some(hit) => {
+                return hit;
+            }
+            None => {}
+        }
+        let v = parseRules(src); # every other caller waits here
+        this.parses = this.parses + 1;
+        this.cache[key] = v;
+        return v;
+    }
+
+    pub modifier func releasedParse(key: string, src: string): int {
+        match this.cache.get(key) {
+            Some(hit) => {
+                return hit;
+            }
+            None => {}
+        }
+        var v = 0;
+        unsafe("parseRules reads only its argument; no fields while the lock is released") {
+            v = parseRules(src);
+        }
+        match this.cache.get(key) {
+            # another caller may have filled it meanwhile
+            Some(raced) => {
+                return raced;
+            }
+            None => {}
+        }
+        this.parses = this.parses + 1;
+        this.cache[key] = v;
+        return v;
+    }
+
+    pub modifier func storeParsed(key: string, v: int): int {
+        if (not this.cache.contains(key)) {
+            this.cache[key] = v;
+            this.parses = this.parses + 1;
+        }
+        return this.cache[key];
+    }
+
+    pub modifier func parseCount(): int {
+        return this.parses;
+    }
+}
+
+let src = "checkout=on;search=off;dark=on;beta=on";
+let a = Flags();
+let b = Flags();
+let c = Flags();
+safe {
+    for (k in 0..3) {
+        a.lockedParse("web", src);
+        b.releasedParse("web", src);
+        let pre = parseRules(src); # caller does the work, outside any lock
+        c.storeParsed("web", pre);
+    }
+    println(i"locked: {$ a.lockedParse("web", src) $} on ({$ a.parseCount() $} parse)");
+    println(i"lock-release region: {$ b.releasedParse("web", src) $} on ({$ b.parseCount() $} parse)");
+    println(i"precomputed: {$ c.storeParsed("web", 0) $} on ({$ c.parseCount() $} stored)");
+}
+@@@END
+
+@@@ROW e29bc797-43ba-5cb0-8949-cbc8781dc812
+@@@LOUP_TOPIC inline asm in unsafe regions vs portable Loup code
+@@@CHECK run
+@@@INSTRUCTION
+On an embedded board, a colleague wants to count leading zeros of a 32-bit status word with inline assembly (`clz`) inside an `unsafe("asm: …")` region. Compare that with a portable Loup implementation, and show how the Loup version is validated on the host against known answers.
+@@@EXPLANATION
+`unsafe("asm: reason") asm { … }` places an inline-assembly statement inside an asserted-safe region (§3-2.4.6, §3-3.7): the compiler cannot check the instructions, they are tied to one architecture, and no host interpreter executes them. A portable Loup function computes the same result with shifts, runs everywhere, and can be checked imperatively against a table of known values before it is trusted; on targets where speed matters, the asm version can be added later and compared against it. The program's `main`, run on the host as the compile check, validates the portable version; the asm variant is declared in a function that compiles but is not called on the host.
+@@@CODE
+@mode(freestanding)
+
+func clzAsm(x: uint32): int {
+    var r: uint32 = 0u32
+    unsafe("asm: CLZ on ARMv7-M; operands are bound through the constraints") asm {
+        "clz $0, $1"
+        out: r = "=r"
+        in: "r" = x
+        clobbers: []
+    }
+    return r as int
+}
+
+func clzPortable(x: uint32): int {
+    if (x == 0u32) { return 32 }
+    var n = 0
+    var v = x
+    while ((v & 0x80000000u32) == 0u32) {
+        v = v << 1u32
+        n = n + 1
+    }
+    return n
+}
+
+func main(): void {
+    onstack var inputs: buffer[uint32, 5];
+    onstack var expected: buffer[int, 5];
+    inputs[0] = 0u32
+    expected[0] = 32
+    inputs[1] = 1u32
+    expected[1] = 31
+    inputs[2] = 0x80000000u32
+    expected[2] = 0
+    inputs[3] = 0x00F00000u32
+    expected[3] = 8
+    inputs[4] = 0x0000FFFFu32
+    expected[4] = 16
+    var failures = 0
+    for (i in 0..5) {
+        if (clzPortable(inputs[i]) != expected[i]) { failures = failures + 1 }
+    }
+    println(failures)
+}
+@@@END
+
+@@@ROW 0e1196d6-16d2-515d-a22b-1d7485af1e85
+@@@LOUP_TOPIC reasons in @unsafe as maintainable documentation
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup and maintain a compression library with a few `@unsafe("…")` annotations. Explain the concept: what does the reason string have to say to be useful to the next maintainer, and how should errors be handled in the functions those annotations mark?
+@@@EXPLANATION
+`@unsafe(reason)` records a claim the compiler cannot verify, and the reason is mandatory (§3-2.4.6); a useful one names the category (`threadSafe:`, `escapingBorrow:`, `sendable:`, …), the exact invariant, and where it comes from (a documentation section, a check a few lines above). Vague reasons such as "fast path" or "trust me" tell a maintainer nothing to re-verify after a change. The annotated function should still handle errors normally: validate inputs, turn failure codes into Loup errors, and never let the claim cover a condition it could check. The program checks a few reason strings against those rules, and shows a function whose one region cites the check it relies on, handling a bad input.
+@@@CODE
+@mode(host.scripted)
+
+class CompressError : Exception {}
+
+func reasonProblems(reason: string): list[string] {
+    var problems: list[string] = [];
+    let parts = reason.split(":");
+    if (parts.length() < 2) {
+        problems.push("no category prefix");
+    }
+    if (reason.length() < 30) {
+        problems.push("too short to state an invariant");
+    }
+    let lower = reason.toLowerCase();
+    if (lower.contains("trust") or lower.contains("fast path")) {
+        problems.push("justifies by speed or trust, not by an invariant");
+    }
+    return problems;
+}
+
+func compressBlock(data: list[int], level: int): list[int] {
+    if (level < 1 or level > 9) {
+        throw CompressError(i"level {$ level $} outside 1..9");
+    }
+    if (data.length() == 0) {
+        return [];
+    }
+    var out: list[int] = [data[0]];
+    for (i in 1..data.length()) {
+        unsafe("index: i >= 1 and out was seeded with data[0] above, so both reads are in range") {
+            if (data[i] != out[out.length() - 1]) {
+                out.push(data[i]);
+            }
+        }
+    }
+    return out;
+}
+
+for (r in ["trust me", "fast path", "threadSafe: zx_crc32 is reentrant per zx docs section 3.2 (no globals)"]) {
+    println(i"'{$ r $}': {$ reasonProblems(r) $}");
+}
+
+println(compressBlock([1, 1, 2, 2, 2, 3], 6));
+try {
+    compressBlock([1], 12);
+} catch (CompressError as e) {
+    println(i"handled: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 0ed5d26a-7bf5-5359-87ce-0ea3c4207f0b
+@@@LOUP_TOPIC check-then-assert ordering around unsafe regions
+@@@CHECK run
+@@@INSTRUCTION
+Explain "check, then assert" for unsafe regions in a maintainable way, using a toy page-table update in a systems kernel: the code validates the virtual page number and frame number first, and only then enters an `unsafe("…")` region whose reason cites those checks.
+@@@EXPLANATION
+An unsafe region is only as good as the invariant it claims, so the invariant should be established immediately before it, in plain code that throws or returns an error when it does not hold. Then the region's reason can cite the check ("vpn < 512 and frame < MAX_FRAME were checked above"), and a reviewer verifies the claim by reading the few lines above it. If the checks are moved or weakened later, the reason visibly no longer matches. The program makes four mapping requests: two succeed, one is rejected for an invalid frame number and one because the page is already mapped.
+@@@CODE
+@mode(host.scripted)
+
+class MapError : Exception {}
+const PAGES = 512;
+const MAX_FRAME = 4096;
+var pageTable: list[int] = [];
+
+func initTable(): void {
+    for (i in 0..PAGES) {
+        pageTable.push(-1);
+    }
+}
+
+func mapPage(vpn: int, frame: int): void {
+    if (vpn < 0 or vpn >= PAGES) {
+        throw MapError(i"vpn {$ vpn $} outside 0..{$ PAGES - 1 $}");
+    }
+    if (frame < 0 or frame >= MAX_FRAME) {
+        throw MapError(i"frame {$ frame $} outside 0..{$ MAX_FRAME - 1 $}");
+    }
+    if (pageTable[vpn] != -1) {
+        throw MapError(i"vpn {$ vpn $} already mapped to frame {$ pageTable[vpn] $}");
+    }
+    unsafe("pte: vpn < PAGES, frame < MAX_FRAME and the entry is unmapped, all checked above") {
+        pageTable[vpn] = frame;
+    }
+}
+
+initTable();
+for (m in [(3, 100), (4, 9000), (3, 101), (7, 4095)]) {
+    try {
+        mapPage(m.0, m.1);
+        println(i"mapped vpn {$ m.0 $} -> frame {$ m.1 $}");
+    } catch (MapError as e) {
+        println(i"refused: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW 1243098b-bb63-54f3-b9b9-3ee04622ba0b
+@@@LOUP_TOPIC zero-cost unsafe regions around arena offsets
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, with a memory-efficient example, what an `unsafe("…")` region costs at run time. Use a bump allocator for a systems service that hands out offsets into one preallocated 4 KB arena, with the region marking the code that relies on "offset + size fits in the arena".
+@@@EXPLANATION
+Outside a `synchronized` modifier, an `unsafe("reason") { }` region has no runtime semantics: it neither checks nor disables anything and generates no extra code, so it costs nothing (§3-2.4.6). Its value is the record it leaves: the bump allocator's one assumption, that an allocation stays inside the arena, is written down exactly where it is relied on, after the code that enforces it. One arena with offsets avoids an allocation per object and makes "free everything" a single reset. The program allocates until the arena is full, then resets.
+@@@CODE
+@mode(host.scripted)
+
+class Arena {
+    pub let size: int;
+    pub var used: int = 0;
+    var mem: list[int] = [];
+
+    new(size: int) {
+        this.size = size;
+        for (i in 0..size) {
+            this.mem.push(0);
+        }
+    }
+
+    pub modifier func alloc(n: int, fill: int): Option[int] {
+        let aligned = (n + 7) / 8 * 8;
+        if (this.used + aligned > this.size) {
+            return None;
+        }
+        let off = this.used;
+        unsafe("arena: off + aligned <= size was checked above") {
+            for (i in off..(off + n)) {
+                this.mem[i] = fill;
+            }
+        }
+        this.used = this.used + aligned;
+        return Some(off);
+    }
+
+    pub modifier func reset(): void {
+        this.used = 0;
+    }
+}
+
+let a = Arena(4096);
+var offsets: list[int] = [];
+var failed = 0;
+safe {
+    for (k in 0..12) {
+        match a.alloc(500, k) {
+            Some(off) => {
+                offsets.push(off);
+            }
+            None => {
+                failed = failed + 1;
+            }
+        }
+    }
+    println(i"offsets {$ offsets $}, refused {$ failed $}, used {$ a.used $} of {$ a.size $}");
+    a.reset();
+    println(i"after reset: next offset {$ a.alloc(16, 1) $}");
+}
+@@@END
+
+@@@ROW 142d89ba-668c-535a-bee9-f8041588d5dd
+@@@LOUP_TOPIC releasing a synchronized lock for parallel filtering
+@@@CHECK run
+@@@HOST_SIDE The sensor hub software is a hosted Linux service with two worker threads.
+@@@INSTRUCTION
+Explain, at a high level, how a sensor hub's Linux service (two worker threads) can share one `synchronized class` sample store while the expensive filtering of each batch runs in parallel, by releasing the store's lock with an `unsafe("…")` region.
+@@@EXPLANATION
+Every `modifier` of a `synchronized class` runs under the instance lock, which would serialize the two workers completely if the filtering happened inside the method. An `unsafe("reason") { }` block in the modifier releases the lock for its scope and reacquires it on exit (§3-2.4.14), so both workers can filter at the same time; the block may use parameters and locals but not fields (`E_SELF_ACCESS_UNSAFE`). The filtered result is stored after the block, under the lock again. The program has two workers submit batches and prints the stored averages.
+@@@CODE
+@mode(host.scripted)
+
+func median3(a: int, b: int, c: int): int {
+    if ((a >= b and a <= c) or (a <= b and a >= c)) {
+        return a;
+    }
+    if ((b >= a and b <= c) or (b <= a and b >= c)) {
+        return b;
+    }
+    return c;
+}
+
+synchronized class SampleStore implements Sendable {
+    var averages: list[int] = [];
+
+    pub modifier func submit(batch: list[int]): int {
+        var avg = 0;
+        unsafe("filtering reads only the batch parameter; no fields while unlocked") {
+            var sum = 0;
+            for (i in 1..(batch.length() - 1)) {
+                sum = sum + median3(batch[i - 1], batch[i], batch[i + 1]);
+            }
+            avg = sum / (batch.length() - 2);
+        }
+        this.averages.push(avg);
+        return avg;
+    }
+
+    pub modifier func count(): int {
+        return this.averages.length();
+    }
+}
+
+func worker(s: SampleStore, base: int): int {
+    var last = 0;
+    for (k in 0..3) {
+        let batch = [base, base + 2, base + 900, base + 1, base + 3, base]; # one spike
+        safe {
+            last = s.submit(batch);
+        }
+    }
+    return last;
+}
+
+let store = SampleStore();
+let t1 = Thread.spawnWith(func() => worker(store, 100));
+let t2 = Thread.spawnWith(func() => worker(store, 200));
+println(i"worker 1 last average {$ t1.join() $}, worker 2 last average {$ t2.join() $}");
+safe {
+    println(i"batches stored: {$ store.count() $}");
+}
+@@@END
+
+@@@ROW 1a84257c-41d9-57e5-a005-30146ad6ba6a
+@@@LOUP_TOPIC what lock-release regions forbid: E_SELF_ACCESS_UNSAFE
+@@@CHECK run
+@@@INSTRUCTION
+Explain what code is allowed inside a lock-release `unsafe("…")` region of a `synchronized` modifier, using an async signup-validation service: why can't the validation inside the region read `this.blockedDomains`, and how should the method be structured instead?
+@@@EXPLANATION
+While the region runs the instance lock is released, so another thread may be changing the fields at the same time; the compiler therefore rejects any field access or method call on `self` inside it with `E_SELF_ACCESS_UNSAFE` (§3-2.4.14). The structure that works copies what the slow work needs into locals before the region, does the work on locals and parameters inside it, and writes results back after the lock is reacquired. Calls to other objects and free functions are allowed inside. The program validates signups awaited from async code through such a method; the rejected form is kept as a comment.
+@@@CODE
+@mode(host.scripted)
+
+func slowCheck(email: string, blocked: list[string]): string {
+    let at = email.indexOf("@");
+    if (at < 1) {
+        return "invalid address";
+    }
+    let domain = email.substring(at + 1, email.length());
+    for (b in blocked) {
+        if (domain == b) {
+            return i"domain {$ domain $} is blocked";
+        }
+    }
+    return "ok";
+}
+
+synchronized class SignupValidator implements Sendable {
+    var blockedDomains: list[string] = ["spam.test", "throwaway.test"];
+    var accepted: int = 0;
+
+    pub modifier func validate(email: string): string {
+        let blocked = this.blockedDomains; # copy what the region needs while locked
+        var verdict = "";
+        unsafe("slowCheck uses only parameters and locals; fields are not touched while unlocked") {
+            verdict = slowCheck(email, blocked);
+            # verdict = slowCheck(email, this.blockedDomains);   // E_SELF_ACCESS_UNSAFE
+        }
+        if (verdict == "ok") {
+            this.accepted = this.accepted + 1;
+        }
+        return verdict;
+    }
+
+    pub modifier func acceptedCount(): int {
+        return this.accepted;
+    }
+}
+
+func check(v: SignupValidator, email: string): string {
+    var r = "";
+    safe {
+        r = v.validate(email);
+    }
+    return i"{$ email $}: {$ r $}";
+}
+
+let v = SignupValidator();
+var jobs: list[Task[string]] = [];
+for (e in ["ana@shop.test", "bot@spam.test", "no-at-sign", "bo@mail.test"]) {
+    jobs.push(spawnBlocking(func() => check(v, e)));
+}
+
+for (j in jobs) {
+    println(await j);
+}
+
+safe {
+    println(i"accepted: {$ v.acceptedCount() $}");
+}
+@@@END
+
+@@@ROW 2608913f-e002-5c09-bbc0-582d2f4e0b6e
+@@@LOUP_TOPIC thread-safety assertions on C functions with checked return codes
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Teach me how a performance-sensitive checksum library declares a C function as safe to call from several threads, and how its wrapper handles the C function's negative error codes, without the assertion hiding any checks.
+@@@EXPLANATION
+`@unsafe("threadSafe: …")` on an `extern native` declaration is the programmer's assertion that the C function may be called concurrently, citing its documentation (§2-3.5, §3-2.4.6); without it, calls from several threads are not permitted. The assertion covers thread safety only: the wrapper still checks the return code, mapping negative values to a Loup error that names the code, and still validates arguments. A single wrapper keeps those checks in one place for every caller. A fake stands in for the C function so the program runs under `loup run`.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: xxh_crc32 keeps no global state (libxxh manual, section Threading)")
+extern native "xxh" func xxh_crc32(data: bytes, len: int32, seed: uint32): int64;
+class ChecksumError : Exception {}
+
+func fakeCrc(data: bytes, seed: int): int {
+    if (data.length() == 0) {
+        return -22;
+    } # EINVAL from the C side
+    var c = seed;
+    for (i in 0..data.length()) {
+        c = ((c << 5) + c + (data[i] as int)) & 0xFFFFFFFF;
+    }
+    return c;
+}
+
+func crc32(data: bytes, seed: int): int {
+    if (seed < 0 or seed > 0xFFFFFFFF) {
+        throw ChecksumError(i"seed {$ seed $} is not a uint32");
+    }
+    let rc = fakeCrc(data, seed); # native: xxh_crc32(data, data.length() as int32, seed as uint32)
+    if (rc < 0) {
+        throw ChecksumError(i"xxh_crc32 failed with code {$ -rc $}");
+    }
+    return rc;
+}
+
+func main(): void {
+    println(i"crc of 'hello': {$ crc32(bytesFromInts([104, 101, 108, 108, 111]), 0) $}");
+    for (bad in [(bytesFromInts([]), 0), (bytesFromInts([1]), -1)]) {
+        try {
+            crc32(bad.0, bad.1);
+        } catch (ChecksumError as e) {
+            println(i"handled: {$ e.message $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 28d87343-2718-556b-8cb4-3c13580bac87
+@@@LOUP_TOPIC injecting buffers so overlay code can be debugged on the host
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to debug freestanding code that processes a memory-mapped receive buffer, when the `@unsafe("overlay: …")` view only exists on the device: structure it so the processing function takes the buffer as a parameter, and debug it on the host with a stack buffer standing in for the hardware.
+@@@EXPLANATION
+An overlay is a typed view of a fixed address that only exists on the target, so code that reads it directly can only be debugged on hardware. Passing the buffer as a parameter separates the two concerns: one tiny function, carrying the overlay and its reason, hands the device memory to the processing code; on the host the same processing code receives an `onstack` buffer filled with a captured frame. The parameter is a fixed-size `buffer`, so this costs nothing compared with reading the overlay directly. The program's `main`, run on the host as the compile check, debugs the frame parser against a captured frame that contains a wrong length byte.
+@@@CODE
+@mode(freestanding)
+
+const RX_BUF_ADDR: uint = 0x2000_1000
+
+func parseFrame(rx: buffer[uint8, 8]): int {
+    if ((rx[0] as int) != 0x7E) { return -1 }
+    let len = rx[1] as int
+    if (len > 5) { return -2 }
+    var sum = 0
+    for (i in 0..len) { sum = sum + (rx[2 + i] as int) }
+    return sum
+}
+
+@unsafe("overlay: called only on the device, after the UART DMA transfer completes")
+func parseHardwareFrame(): int {
+    var result = 0
+    unsafe("overlay: 8-byte receive buffer at RX_BUF_ADDR (board manual 6.1)") {
+        var rx: buffer[uint8, 8] = RX_BUF_ADDR
+        result = parseFrame(rx)
+    }
+    return result
+}
+
+func main(): void {
+    onstack var captured: buffer[uint8, 8];
+    captured[0] = 0x7Eu8
+    captured[1] = 9u8              # bad length byte seen in the field
+    captured[2] = 1u8
+    println(parseFrame(captured))
+    captured[1] = 3u8
+    captured[3] = 2u8
+    captured[4] = 3u8
+    println(parseFrame(captured))
+}
+@@@END
+
+@@@ROW 5eacf526-2033-5fe0-99cf-836c702c0edb
+@@@LOUP_TOPIC what a reviewer checks in an unsafe region
+@@@CHECK run
+@@@INSTRUCTION
+Concisely explain what a code reviewer should validate when a pull request adds an `unsafe("…")` region, and show a region that passes the review next to the version that was sent back.
+@@@EXPLANATION
+A reviewer checks three things: the reason names a precise invariant ("index < count, checked above"), the code just before the region establishes that invariant, and the region contains nothing beyond the statements that rely on it. The rejected version wrapped the whole loop with the reason "safe", so neither the claim nor its coverage could be verified. Because regions have no runtime effect outside `synchronized` modifiers, the review is the only thing that makes them meaningful. The program runs the approved version.
+@@@CODE
+@mode(host.scripted)
+
+# Sent back in review:
+# unsafe("safe") {
+#     for (i in 0..n) { total = total + prices[i] * qty[i]; }
+# }
+func orderTotal(prices: list[int], qty: list[int]): int {
+    if (prices.length() != qty.length()) {
+        throw ValueError("prices and quantities differ in length");
+    }
+    let n = prices.length();
+    var total = 0;
+    for (i in 0..n) {
+        unsafe("index: i < n == prices.length() == qty.length(), checked above") {
+            total = total + prices[i] * qty[i];
+        }
+    }
+    return total;
+}
+
+println(i"total: {$ orderTotal([499, 1299, 250], [2, 1, 4]) $} cents");
+try {
+    orderTotal([1, 2], [1]);
+} catch (ValueError as e) {
+    println(i"rejected: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 63ddb960-eb70-5394-91d7-20b65cbef23d
+@@@LOUP_TOPIC validating DMA descriptor tables before an mmio handoff
+@@@CHECK run
+@@@INSTRUCTION
+Explain the concept of validating everything before an `@unsafe("mmio: …")` handoff, for a freestanding audio board that queues up to 8 DMA descriptors (address, length): the validation must scale to the full table and reject any descriptor outside the sound buffer before the hardware sees it.
+@@@EXPLANATION
+The hardware will read whatever memory a descriptor names, so the descriptors are the unchecked input of the `mmio` step; validating each one (inside the buffer, non-zero length, aligned) before the handoff is what makes the `@unsafe("mmio: …")` claim true. The validation is a plain loop over a stack buffer, testable on the host, and it returns the index of the first bad descriptor so the error is precise. The handoff function itself only writes registers and is not called off-device. The program's `main`, run on the host as the compile check, validates a good table (-1: no bad descriptor) and one whose last descriptor runs past the buffer.
+@@@CODE
+@mode(freestanding)
+
+const SOUND_BASE = 0x2001_0000
+const SOUND_SIZE = 0x4000
+const DMA_CTRL: uint = 0x4002_6000
+
+func validate(addrs: buffer[int, 8], lens: buffer[int, 8], n: int): int {
+    for (i in 0..n) {
+        let a = addrs[i]
+        let l = lens[i]
+        if (l <= 0 or (a & 3) != 0) { return i }
+        if (a < SOUND_BASE or a + l > SOUND_BASE + SOUND_SIZE) { return i }
+    }
+    return -1
+}
+
+@unsafe("mmio: descriptors were validated by validate() to lie inside the sound buffer")
+func startDma(n: int): void {
+    unsafe("overlay: DMA control block at DMA_CTRL") {
+        var ctrl: buffer[uint32, 4] = DMA_CTRL
+        ctrl[0] = n as uint32
+    }
+}
+
+func main(): void {
+    onstack var addrs: buffer[int, 8];
+    onstack var lens: buffer[int, 8];
+    for (i in 0..8) {
+        addrs[i] = SOUND_BASE + i * 0x800
+        lens[i] = 0x800
+    }
+    println(validate(addrs, lens, 8))
+    lens[7] = 0x1000                 # would run past the end of the sound buffer
+    println(validate(addrs, lens, 8))
+}
+@@@END
+
+@@@ROW 6a01b914-dd3c-5717-a6fc-5b64749aa074
+@@@LOUP_TOPIC restoring terminal state through an owning wrapper
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+Explain, at a low level, how a CLI text editor should handle a C terminal library's raw mode (`term_raw_enter(fd)` returns a handle to saved settings; `term_raw_exit(handle)` must be called exactly once), so the user's terminal is restored even when the editor throws.
+@@@EXPLANATION
+The saved-settings handle is a `NativeHandle`, an opaque value that Loup cannot forge or inspect, so the only safe way to use it is to own it: a class holds the handle, `close()` (for `with` blocks) and `finalize()` both call the restore function, and a flag makes the restore happen exactly once whichever runs first. A `with` block calls `close()` on every exit path, including exceptions, so a crash in the editor still leaves the terminal usable. The C functions are declared but replaced by a recorded fake so the program runs under `loup run`.
+@@@CODE
+@mode(host.native)
+
+extern native "term" func term_raw_enter(fd: int32): NativeHandle;
+extern native "term" func term_raw_exit(saved: NativeHandle): int32;
+var log: list[string] = [];
+
+class RawMode implements Closeable {
+    var active: bool = true;
+
+    new(fd: int) {
+        log.push(i"raw mode on for fd {$ fd $}");
+    } # native: this.saved = term_raw_enter(fd as int32)
+
+    pub modifier func close(): void {
+        if (not this.active) {
+            return;
+        }
+        this.active = false;
+        log.push("terminal restored"); # native: term_raw_exit(this.saved)
+    }
+
+    modifier func finalize(): void {
+        this.close();
+    }
+}
+
+func editLoop(crash: bool): void {
+    with (raw = RawMode(0)) {
+        log.push("editing");
+        if (crash) {
+            throw ValueError("render failed");
+        }
+    }
+}
+
+func main(): void {
+    editLoop(false);
+    try {
+        editLoop(true);
+    } catch (ValueError as e) {
+        log.push(i"caught: {$ e.message $}");
+    }
+    for (l in log) {
+        println(l);
+    }
+}
+@@@END
+
+@@@ROW 70c44bb5-d292-5737-b5a4-b9c4222abde9
+@@@LOUP_TOPIC declaring Sendable for wrappers of immutable C data
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a geocoding library should declare that its `Gazetteer` wrapper (built once from a C-loaded data file, read-only afterwards) can be shared by threads, using `@unsafe("sendable: …")` declaratively rather than locks, and what the wrapper must guarantee for that claim to be true.
+@@@EXPLANATION
+`implements Sendable` normally requires every mutable field to be a synchronization type; `@unsafe("sendable: reason")` on the class declares that sharing is safe anyway (§3-2.4.6), which is legitimate when the state is fixed after construction. The wrapper makes the claim true by construction: all fields are filled in the constructor, nothing public mutates them, and lookups only read. Then threads can share one instance with no locks. The program loads a small table and resolves place names from three threads.
+@@@CODE
+@mode(host.scripted)
+
+@unsafe("sendable: all fields are set in the constructor from the loaded file and never modified afterwards")
+class Gazetteer implements Sendable {
+    var names: dict[string, string] = {};
+
+    new(rows: list[string]) {
+        for (r in rows) {
+            let f = r.split(",");
+            this.names[f[0]] = i"{$ f[1] $},{$ f[2] $}";
+        }
+    }
+
+    pub func resolve(place: string): string {
+        return this.names.get(place) ?? "unknown";
+    }
+}
+
+let g = Gazetteer(["Oslo,59.91,10.75", "Bergen,60.39,5.32", "Tromso,69.65,18.96"]);
+var hs: list[ThreadHandle[string]] = [];
+for (p in ["Bergen", "Oslo", "Narvik"]) {
+    hs.push(Thread.spawnWith(func() => i"{$ p $} -> {$ g.resolve(p) $}"));
+}
+
+for (h in hs) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 7fb53c16-f6f0-52a5-9f94-0cec9ced7d2a
+@@@LOUP_TOPIC safe blocks vs unsafe regions: two different ideas
+@@@CHECK run
+@@@INSTRUCTION
+In a code review a newcomer assumed `safe { … }` is the opposite of `unsafe("…") { … }`. Explain the concept behind each and design a small inventory class that uses both correctly.
+@@@EXPLANATION
+They answer different questions. `safe { }` is the context in which `modifier` methods may be called on an ARC-managed receiver (`E_SAFE_CONTEXT_REQUIRED` otherwise): it marks where shared objects are mutated. `unsafe("reason") { }` records a claim the compiler cannot check (§3-2.4.6); inside a `synchronized` modifier it also releases the instance lock (§3-2.4.14). So an ordinary program uses `safe` blocks often and `unsafe` regions rarely, and a single function may contain both. The program calls modifiers inside `safe` and uses one documented `unsafe` region inside the class.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Inventory implements Sendable {
+    var stock: dict[string, int] = {};
+
+    pub modifier func receive(sku: string, n: int): void {
+        this.stock[sku] = (this.stock.get(sku) ?? 0) + n;
+    }
+
+    pub modifier func reorderPlan(skus: list[string], minimum: int): list[string] {
+        var levels: list[int] = [];
+        for (s in skus) {
+            levels.push(this.stock.get(s) ?? 0);
+        }
+        var plan: list[string] = [];
+        unsafe("plan building uses only local copies; the lock is released meanwhile") {
+            for (i in 0..skus.length()) {
+                if (levels[i] < minimum) {
+                    plan.push(i"{$ skus[i] $} +{$ minimum * 2 - levels[i] $}");
+                }
+            }
+        }
+        return plan;
+    }
+}
+
+let inv = Inventory();
+safe {
+    # modifier calls on a shared object
+    inv.receive("bolt", 40);
+    inv.receive("nut", 3);
+    println(inv.reorderPlan(["bolt", "nut", "washer"], 10));
+}
+@@@END
+
+@@@ROW 805b696a-9fc9-524f-be13-a34282589645
+@@@LOUP_TOPIC confining unsafe code to one backend behind an interface
+@@@CHECK run
+@@@INSTRUCTION
+Explain how an extensible image-decoding library keeps unsafe code manageable when it has several backends: a C-backed decoder that needs `@unsafe` assertions and pure-Loup decoders that need none, all behind one interface so new backends can be added freely.
+@@@EXPLANATION
+Putting backends behind an interface means only the C-backed implementation contains `extern native` declarations and `@unsafe("…")` claims; the pure-Loup decoders and every caller are ordinary safe code. The registry picks a backend by format, so adding one is a class plus a registry entry, and an audit of unsafe code only has to read the C backend. A fallback order lets the library prefer a pure-Loup decoder where one exists. The program registers the two pure decoders and, since libjpeg is not linked here, a stand-in where `JpegCDecoder` would go (the C-backed class still compiles), and decodes three images.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: jpeg_dims keeps no global state (libjpeg-lite manual, Threading)")
+extern native "jpeg" func jpeg_dims(data: bytes): int64;
+
+interface Decoder {
+    func name(): string;
+    func decode(data: list[int]): string;
+}
+
+class PpmDecoder implements Decoder {
+    pub func name(): string {
+        return "ppm (pure Loup)";
+    }
+
+    pub func decode(data: list[int]): string {
+        return i"{$ data[0] $}x{$ data[1] $} pixels";
+    }
+}
+
+class QoiDecoder implements Decoder {
+    pub func name(): string {
+        return "qoi (pure Loup)";
+    }
+
+    pub func decode(data: list[int]): string {
+        return i"{$ data.length() - 2 $} chunks";
+    }
+}
+
+# The only class that calls C, and so the only code an unsafe audit has to read.
+class JpegCDecoder implements Decoder {
+    pub func name(): string {
+        return "jpeg (C backend)";
+    }
+
+    pub func decode(data: list[int]): string {
+        let packed = jpeg_dims(bytesFromInts(data)) as int;
+        return i"{$ packed >> 16 $}x{$ packed & 0xFFFF $} via libjpeg";
+    }
+}
+
+# Registered in place of JpegCDecoder where libjpeg is not linked.
+class JpegStandIn implements Decoder {
+    pub func name(): string {
+        return "jpeg (stand-in for the C backend)";
+    }
+
+    pub func decode(data: list[int]): string {
+        return i"{$ data[0] * 16 $}x{$ data[1] * 16 $}";
+    }
+}
+
+func main(): void {
+    var registry: dict[string, Decoder] = {};
+    registry["ppm"] = PpmDecoder();
+    registry["qoi"] = QoiDecoder();
+    registry["jpg"] = JpegStandIn();
+    for (img in [("ppm", [64, 48]), ("jpg", [40, 30]), ("qoi", [8, 8, 1, 2, 3])]) {
+        let d = registry[img.0];
+        println(i"{$ img.0 $}: {$ d.name() $} -> {$ d.decode(img.1) $}");
+    }
+}
+@@@END
+
+@@@ROW 84c3d145-6ea7-59ff-b94a-71c6365d3b3e
+@@@LOUP_TOPIC entry checks that make a region's claim debuggable
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to debug a CLI archive extractor where the bug turned out to be inside an `unsafe("…")` region that assumed "entry offsets are sorted". Show the high-level technique of turning the region's claim into a checked precondition while debugging.
+@@@EXPLANATION
+A region does not change behaviour, so a bug inside one means its stated invariant was false for some input. The reason string tells you exactly what to check: add a precondition that verifies the claim at the region's entry (behind `if const` on a `DEBUG_CHECKS` constant, §1-6.3) and throw with the offending values when it fails. Running the failing archive then points at the first violation instead of producing silently wrong output. Once the root cause is fixed (here, sorting the entries when reading the index), the check can stay or be compiled out by the constant. The program extracts an archive whose index is unsorted.
+@@@CODE
+@mode(host.scripted)
+
+const DEBUG_CHECKS: bool = true;
+
+class InvariantViolated : Exception {}
+
+func sizes(offsets: list[int], total: int): list[int] {
+    if const (DEBUG_CHECKS) {
+        for (i in 1..offsets.length()) {
+            if (offsets[i] < offsets[i - 1]) {
+                let prev = offsets[i - 1];
+                throw InvariantViolated(i"offsets not sorted at entry {$ i $}: {$ prev $} then {$ offsets[i] $}");
+            }
+        }
+    }
+    var out: list[int] = [];
+    unsafe("index: offsets are sorted ascending and all below total") {
+        for (i in 0..offsets.length()) {
+            let next = if (i + 1 < offsets.length()) { offsets[i + 1] } else { total };
+            out.push(next - offsets[i]);
+        }
+    }
+    return out;
+}
+
+var offsets = [0, 4096, 1024, 9000];
+try {
+    println(sizes(offsets, 12000));
+} catch (InvariantViolated as e) {
+    println(i"debug check: {$ e.message $}");
+}
+offsets.sort(func(a: int, b: int) => a - b);
+println(i"after sorting the index: sizes {$ sizes(offsets, 12000) $}");
+@@@END
+
+@@@ROW 8c99c8fc-252d-548b-ba90-12803f8a82da
+@@@LOUP_TOPIC statement-level @unsafe for one-time startup calls
+@@@CHECK run
+@@@INSTRUCTION
+Explain statement-level `@unsafe("…")` with an imperative CLI example: a tool that must load its plugin table exactly once at startup, before any worker thread exists, and handles a broken plugin entry with a clear error.
+@@@EXPLANATION
+`@unsafe("reason")` placed on a single statement is shorthand for a one-statement `unsafe("reason") { … }` region (§3-2.4.6), so it attaches the claim to exactly the call that depends on it, here "runs once, before workers start". The loader itself is ordinary code: it validates each entry and throws on a malformed one, and `startup` reports the error with a failure message. Keeping the loader call at the top of `startup` makes the "before any worker" part of the claim easy to verify. The program loads a valid table, then a table with a broken entry.
+@@@CODE
+@mode(host.scripted)
+
+class PluginError : Exception {}
+
+var plugins: dict[string, string] = {};
+
+func loadPlugins(lines: list[string]): int {
+    for (l in lines) {
+        let kv = l.split("=");
+        if (kv.length() != 2 or kv[1].length() == 0) {
+            throw PluginError(i"bad plugin entry '{$ l $}'");
+        }
+        plugins[kv[0]] = kv[1];
+    }
+    return plugins.length();
+}
+
+func startup(lines: list[string]): void {
+    plugins = {};
+    try {
+        @unsafe("init: called once at startup, before any worker thread is created")
+        loadPlugins(lines);
+        println(i"loaded {$ plugins.length() $} plugins: {$ plugins.keys() $}");
+    } catch (PluginError as e) {
+        println(i"startup failed: {$ e.message $}");
+    }
+}
+
+startup(["gzip=builtin:gzip", "zstd=lib:zstd"]);
+startup(["gzip=builtin:gzip", "brotli="]);
+@@@END
+
+@@@ROW 9e384d36-0779-5682-b999-247bc9b3f035
+@@@LOUP_TOPIC checked operations that make unsafe code unnecessary
+@@@CHECK run
+@@@INSTRUCTION
+I'm porting a C command-line tool and keep looking for where Loup's "unsafe" escape hatch is needed. Explain the concept: which C hazards are already handled safely by Loup's ordinary operations, and implement the tool's parsing with no unsafe code at all.
+@@@EXPLANATION
+Most C hazards have checked counterparts in Loup: indexing past the end throws `IndexError`, narrowing with `as` throws `NumericOverflowError` instead of truncating, absent values are `Option` rather than null pointers, and ARC frees objects only when nothing refers to them, so there is no use-after-free. None of these needs an unsafe region; `@unsafe` and `unsafe("…")` are reserved for claims the compiler cannot check, such as C thread safety or memory-mapped addresses. The program parses arguments and triggers each check once, catching it.
+@@@CODE
+@mode(host.scripted)
+
+func argOr(args: list[string], i: int): Option[string] {
+    if (i < args.length()) {
+        return Some(args[i]);
+    }
+    return None;
+}
+
+let args = ["--port", "70000", "--name"];
+try {
+    println(args[5]);
+} catch (IndexError as e) {
+    println("index past the end: IndexError, not a stray read");
+}
+
+let port = args[1].toInt();
+try {
+    let p16 = port as uint16;
+    println(p16);
+} catch (NumericOverflowError as e) {
+    println(i"port {$ port $} does not fit uint16: NumericOverflowError, not silent truncation");
+}
+
+let name = argOr(args, 3) ?? "default";
+println(i"missing --name value falls back to '{$ name $}' through Option, not a null pointer");
+@@@END
+
+@@@ROW a81a3944-df63-5ef7-94f5-729775788713
+@@@LOUP_TOPIC unlocked token verification inside a session store
+@@@CHECK run
+@@@INSTRUCTION
+Explain how a high-concurrency web server's session store, written as a `synchronized class`, can verify request signatures in parallel: the HMAC-style verification is pure and slow, so it runs in an `unsafe("…")` lock-release region while lookups and updates stay under the lock.
+@@@EXPLANATION
+The store keeps sessions in fields that must only be touched under the instance lock, which every `modifier` holds by default. Verification depends only on the token and a key copied into a local, so it can run with the lock released, and request threads verify in parallel instead of queuing behind each other (§3-2.4.14). After the region, the method re-acquires the lock automatically and records the result. The program verifies six tokens from six threads.
+@@@CODE
+@mode(host.scripted)
+
+func sign(payload: string, key: int): int {
+    var h = key;
+    for (i in 0..payload.byteLength()) {
+        h = (h * 131 + payload.byteAt(i)) % 1000000007;
+    }
+    return h;
+}
+
+synchronized class SessionStore implements Sendable {
+    var key: int = 424242;
+    var active: dict[string, string] = {};
+
+    pub modifier func login(token: string): string {
+        let parts = token.split(".");
+        let k = this.key;
+        var valid = false;
+        unsafe("verification uses only the token and a local copy of the key") {
+            valid = parts.length() == 2 and sign(parts[0], k) == parts[1].toInt();
+        }
+        if (not valid) {
+            return i"{$ parts[0] $}: rejected";
+        }
+        this.active[parts[0]] = "logged-in";
+        return i"{$ parts[0] $}: session {$ this.active.length() $}";
+    }
+}
+
+func loginVia(s: SessionStore, t: string): string {
+    var r = "";
+    safe {
+        r = s.login(t);
+    }
+    return r;
+}
+
+let store = SessionStore();
+var tokens: list[string] = [];
+for (u in ["ana", "bo", "cy", "di"]) {
+    tokens.push(i"{$ u $}.{$ sign(u, 424242) $}");
+}
+
+tokens.push("mallory.12345");
+tokens.push("eve");
+var hs: list[ThreadHandle[string]] = [];
+for (t in tokens) {
+    hs.push(Thread.spawnWith(func() => loginVia(store, t)));
+}
+
+var accepted = 0;
+for (h in hs) {
+    let r = h.join();
+    let user = r.split(":")[0];
+    if (r.contains("rejected")) {
+        println(i"{$ user $}: rejected");
+    } else {
+        accepted = accepted + 1;
+        println(i"{$ user $}: accepted");
+    }
+}
+
+println(i"{$ accepted $} of {$ tokens.length() $} accepted");
+@@@END
+
+@@@ROW ae498f8f-82ba-501b-8fb8-ed0a83854f37
+@@@LOUP_TOPIC offloading thread-safe C calls from async code
+@@@CHECK run
+@@@INSTRUCTION
+Explain, at a high level, how an async thumbnail service parallelizes calls into a C image library: which functions may be offloaded concurrently with `spawnBlocking`, what the `@unsafe("threadSafe: …")` assertion on their declarations means, and what happens to functions without it.
+@@@EXPLANATION
+`spawnBlocking(closure)` runs blocking work as a task the async code awaits, and several such tasks can run at once; for a C function that means it will be called concurrently, which is only allowed when its `extern native` declaration carries `@unsafe("threadSafe: …")` citing the library's documentation (§2-3.5). Functions without that assertion must be called from one place at a time, for example from a single worker or behind a `Mutex`. The awaited results come back in the order the tasks were created. The declaration is real; a pure-Loup function stands in for the call, since the C library is not linked here.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: img_scale is reentrant (libimg docs, Concurrency)")
+extern native "img" func img_scale(src: bytes, w: int32, h: int32): bytes;
+
+func scaleStandIn(name: string, w: int, h: int): string {
+    var work = 0;
+    for (i in 0..(w * h / 100)) {
+        work = (work + i) % 97;
+    }
+    return i"{$ name $} -> {$ w / 4 $}x{$ h / 4 $} (checksum {$ work $})";
+}
+
+async func thumbnails(items: list[tuple[string, int, int]]): Task[list[string]] {
+    var tasks: list[Task[string]] = [];
+    for (it in items) {
+        tasks.push(spawnBlocking(func() => scaleStandIn(it.0, it.1, it.2)));
+    }
+    var out: list[string] = [];
+    for (t in tasks) {
+        out.push(await t);
+    }
+    return out;
+}
+
+async func main(): Task[void] {
+    for (line in await thumbnails([("beach.jpg", 1600, 1200), ("cat.png", 800, 800), ("map.jpg", 2400, 1600)])) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW aff759a6-0913-5a14-9d92-d20696d10b82
+@@@LOUP_TOPIC documenting disjoint work partitions with unsafe regions
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to keep a parallel matrix-row normalizer in systems code maintainable: each worker processes its own block of rows, and the one place that relies on "blocks do not overlap" is marked with an `unsafe("…")` region whose reason states how the partition is computed.
+@@@EXPLANATION
+The partition function is the single source of the disjointness claim: worker `w` of `n` gets rows `[w*k, min((w+1)*k, rows))`, so blocks cannot overlap. The region in the coordinator, where the blocks' results are written back, cites that rule, so if someone changes the partition later, the reviewer knows which claim to re-check. The workers themselves receive copies of their rows and share nothing. The program normalizes a 7-row matrix with three workers and prints the row sums, which are all 100.
+@@@CODE
+@mode(host.scripted)
+
+func block(w: int, n: int, rows: int): tuple[int, int] {
+    let k = (rows + n - 1) / n;
+    let lo = w * k;
+    var hi = lo + k;
+    if (hi > rows) {
+        hi = rows;
+    }
+    return (lo, hi);
+}
+
+func normalize(rows: list[list[int]]): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (r in rows) {
+        var s = 0;
+        for (v in r) {
+            s = s + v;
+        }
+        var nr: list[int] = [];
+        var acc = 0;
+        for (i in 0..r.length()) {
+            var x = r[i] * 100 / s;
+            if (i == r.length() - 1) {
+                x = 100 - acc;
+            }
+            acc = acc + x;
+            nr.push(x);
+        }
+        out.push(nr);
+    }
+    return out;
+}
+
+var m: list[list[int]] = [];
+for (i in 0..7) {
+    m.push([i + 1, 2 * i + 3, 5]);
+}
+
+var hs: list[ThreadHandle[list[list[int]]]] = [];
+for (w in 0..3) {
+    let b = block(w, 3, m.length());
+    let part = m.slice(b.0, b.1);
+    hs.push(Thread.spawnWith(func() => normalize(part)));
+}
+
+for (w in 0..3) {
+    let b = block(w, 3, m.length());
+    let res = hs[w].join();
+    unsafe("partition: block(w) ranges are disjoint by construction, so each row is written once") {
+        for (i in b.0..b.1) {
+            m[i] = res[i - b.0];
+        }
+    }
+}
+
+var sums: list[int] = [];
+for (r in m) {
+    sums.push(r[0] + r[1] + r[2]);
+}
+
+println(sums);
+@@@END
+
+@@@ROW b464d246-9d1c-57b6-b7b0-fa3f99386b56
+@@@LOUP_TOPIC reviewing sendable claims before parallelizing
+@@@CHECK run
+@@@INSTRUCTION
+In review, a PR parallelizes a report job by sharing a `Report` object marked `@unsafe("sendable: read-only during the job")` with worker threads, but the main thread still appends to it while workers run. Explain the concept of what makes such a claim true or false, and show the safe restructuring.
+@@@EXPLANATION
+`@unsafe("sendable: …")` is a promise about how the object is used, not something the compiler enforces (§3-2.4.6); the moment anything mutates the object while threads share it, the claim is false and the program has a data race. The fix keeps the claim true by construction: finish all mutation, then share. Here the main thread finishes the row list first (including the late row), then starts the threads, which each receive their own copy of the finished list. The program runs the restructured job and prints the per-region totals.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected in review:
+#   let report = Report();                     // @unsafe("sendable: read-only during the job")
+#   start workers(report) ... report.rows.push(lateRow)   <- mutation while shared: the claim is false
+func total(rows: list[tuple[string, int]], region: string): int {
+    var t = 0;
+    for (r in rows) {
+        if (r.0 == region) {
+            t = t + r.1;
+        }
+    }
+    return t;
+}
+
+var rows: list[tuple[string, int]] = [];
+for (i in 0..300) {
+    let region = if (i % 3 == 0) {
+        "north"
+    } else {
+        "south"
+    };
+    rows.push((region, i % 50));
+}
+
+rows.push(("north", 1000)); # late row added BEFORE sharing
+let frozen = rows;
+var hs: list[ThreadHandle[int]] = [];
+for (region in ["north", "south"]) {
+    hs.push(Thread.spawnWith(func() => total(frozen, region)));
+}
+
+println(i"north {$ hs[0].join() $}, south {$ hs[1].join() $}");
+@@@END
+
+@@@ROW b50c9206-1488-571b-a27e-1da9435db831
+@@@LOUP_TOPIC auditing unsafe reasons across a codebase
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to debug unsafe usage at the scale of a whole CLI codebase: every `@unsafe("…")` and `unsafe("…")` is greppable, so write a small audit pass over source text that lists each occurrence by category and flags reasons without a category prefix.
+@@@EXPLANATION
+Both forms take a mandatory reason string, and `grep -E '@?unsafe\('` lists every unsafe assertion in a codebase (§3-2.4.6), which makes auditing mechanical. A small audit pass extracts the reason, splits off the category before the colon, counts categories, and flags reasons with no category so they can be fixed. Running it in CI keeps the audit surface visible as the codebase grows. Here the pass runs over sample source lines held in a list.
+@@@CODE
+@mode(host.scripted)
+
+func reasonOf(line: string): Option[string] {
+    let at = line.indexOf("unsafe(\"");
+    if (at < 0) {
+        return None;
+    }
+    let rest = line.substring(at + 8, line.length());
+    let end = rest.indexOf("\"");
+    if (end < 0) {
+        return None;
+    }
+    return Some(rest.substring(0, end));
+}
+
+let source = [
+    "@unsafe(\"threadSafe: zx_inflate is reentrant (zx docs 4.1)\")",
+    "extern native \"zx\" func zx_inflate(src: bytes): bytes;",
+    "    unsafe(\"index: i < n checked above\") { total = total + xs[i]; }",
+    "@unsafe(\"sendable: table is frozen after load()\")",
+    "    unsafe(\"needed for speed\") { copyRows(dst, src); }",
+    "@unsafe(\"escapingBorrow: buffer lives in the same object as the stream\")",
+];
+var byCategory: dict[string, int] = {};
+var flagged: list[string] = [];
+for (i in 0..source.length()) {
+    match reasonOf(source[i]) {
+        Some(r) => {
+            let parts = r.split(":");
+            if (parts.length() < 2) {
+                flagged.push(i"line {$ i + 1 $}: '{$ r $}'");
+            } else {
+                byCategory[parts[0]] = (byCategory.get(parts[0]) ?? 0) + 1;
+            }
+        }
+        None => { }
+    }
+}
+println(i"categories: {$ byCategory $}");
+println(i"missing category: {$ flagged $}");
+@@@END
+
+@@@ROW bf300977-e3e8-5e20-9075-e9ad109f84f1
+@@@LOUP_TOPIC measuring time spent inside lock-release regions
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to debug performance in a library's `synchronized` cache: measure how much of each call's time is spent inside its `unsafe("…")` lock-release region versus under the lock, to confirm the region is covering the expensive part.
+@@@EXPLANATION
+A lock-release region only helps if the expensive work is inside it. Timing both phases with `system.time`'s `monotonicNs()` and accumulating the totals in the object shows the split directly; if most time is still spent under the lock, the region is in the wrong place. The measurements in the region go into locals and are added to fields after the lock is reacquired, because fields cannot be touched inside it (§3-2.4.14). The program runs a batch of misses and reports whether the region holds the majority of the time.
+@@@CODE
+@mode(host.scripted)
+
+from system.time import (monotonicNs);
+
+func expensive(k: int): int {
+    var x = k;
+    for (i in 0..20000) {
+        x = (x * 1103515245 + 12345) % 2147483648;
+    }
+    return x;
+}
+
+synchronized class TimedCache implements Sendable {
+    var values: dict[int, int] = {};
+    var lockedNs: int = 0;
+    var releasedNs: int = 0;
+
+    pub modifier func get(k: int): int {
+        let t0 = monotonicNs();
+        match this.values.get(k) {
+            Some(hit) => {
+                return hit;
+            }
+            None => {}
+        }
+        var v = 0;
+        var inRegion = 0;
+        unsafe("expensive() uses only its argument; timings go to locals") {
+            let r0 = monotonicNs();
+            v = expensive(k);
+            inRegion = monotonicNs() - r0;
+        }
+        this.values[k] = v;
+        this.releasedNs = this.releasedNs + inRegion;
+        this.lockedNs = this.lockedNs + (monotonicNs() - t0 - inRegion);
+        return v;
+    }
+
+    pub modifier func report(): string {
+        return i"region holds most of the time: {$ this.releasedNs > this.lockedNs $}";
+    }
+}
+
+let c = TimedCache();
+safe {
+    for (k in 0..6) {
+        c.get(k);
+    }
+    println(c.report());
+}
+@@@END
+
+@@@ROW ecb62ad9-78c3-53a1-a7f1-2c26e2947e0c
+@@@LOUP_TOPIC token buckets that compute backoff outside the lock
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to implement a thread-safe rate limiter for an async API client as a `synchronized class` token bucket, where taking a token happens under the lock and computing the jittered backoff for a refused caller runs in an `unsafe("…")` lock-release region.
+@@@EXPLANATION
+The token count must change atomically with the decision, so `take` keeps that part under the instance lock that every `modifier` holds. The backoff computation for refused callers depends only on the caller's attempt number and a seed copied into a local, so it can run with the lock released, letting other callers take tokens meanwhile (§3-2.4.14). Callers run as blocking tasks awaited from async code. The program has six callers (all on their first retry) compete for four tokens and prints who got one and the backoff the others received.
+@@@CODE
+@mode(host.scripted)
+
+func backoffMs(tries: int, seed: int): int {
+    var x = seed + tries * 7919;
+    for (i in 0..100) {
+        x = (x * 48271) % 2147483647;
+    }
+    return 100 * (1 << tries) + x % 50;
+}
+
+synchronized class TokenBucket implements Sendable {
+    var tokens: int = 4;
+    var seed: int = 12345;
+
+    pub modifier func take(caller: int, tries: int): string {
+        if (this.tokens > 0) {
+            this.tokens = this.tokens - 1;
+            return i"caller {$ caller $}: token ({$ this.tokens $} left)";
+        }
+        let s = this.seed;
+        var wait = 0;
+        unsafe("backoff uses only parameters and a local copy of the seed") {
+            wait = backoffMs(tries, s);
+        }
+        return i"caller {$ caller $}: refused, retry in about {$ wait / 100 * 100 $} ms";
+    }
+}
+
+func callApi(b: TokenBucket, caller: int): string {
+    var r = "";
+    safe {
+        r = b.take(caller, 1);
+    }
+    return r;
+}
+
+let bucket = TokenBucket();
+var tasks: list[Task[string]] = [];
+for (c in 1..7) {
+    tasks.push(spawnBlocking(func() => callApi(bucket, c)));
+}
+
+for (t in tasks) {
+    println(await t);
+}
+@@@END
+
+@@@ROW f857eb80-6f91-5b22-bc9c-1d80321e6512
+@@@LOUP_TOPIC consolidating scattered unsafe regions into one wrapper
+@@@CHECK run
+@@@INSTRUCTION
+Our CLI backup tool has the same `unsafe("…")` region, around a direct-indexed copy of a block into the output list, pasted into five commands. Explain the refactoring concept that makes this maintainable, and refactor it into one wrapper.
+@@@EXPLANATION
+Each copy of the region repeats a claim that has to be re-verified separately, and the copies drift apart over time. Moving the operation into one function whose body checks the bounds and contains the only region makes the claim exist once; the five commands call the function and contain no unsafe code. The function's errors are ordinary exceptions, so commands handle them like any other failure. The program runs two commands through the wrapper, one with a bad block.
+@@@CODE
+@mode(host.scripted)
+
+class BlockError : Exception {}
+
+func copyBlock(out: list[int], src: list[int], at: int, len: int): list[int] {
+    if (at < 0 or len < 0 or at + len > src.length()) {
+        throw BlockError(i"block {$ at $}+{$ len $} outside source of {$ src.length() $}");
+    }
+    var o = out;
+    unsafe("block: at + len <= src.length(), checked above") {
+        for (i in at..(at + len)) {
+            o.push(src[i]);
+        }
+    }
+    return o;
+}
+
+func cmdFull(src: list[int]): list[int] {
+    return copyBlock([], src, 0, src.length());
+}
+
+func cmdTail(src: list[int], n: int): list[int] {
+    return copyBlock([], src, src.length() - n, n);
+}
+
+let disk = [10, 11, 12, 13, 14, 15];
+println(i"full: {$ cmdFull(disk) $}");
+println(i"tail 2: {$ cmdTail(disk, 2) $}");
+try {
+    cmdTail(disk, 9);
+} catch (BlockError as e) {
+    println(i"tail 9 failed: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 023e2dc5-9f78-5fc5-aa03-9604bac400e1
+@@@LOUP_TOPIC lock-release regions keeping web caches responsive
+@@@CHECK run
+@@@INSTRUCTION
+How do lock-release `unsafe("…")` regions contribute to an extensible, optimized template-rendering cache for a web server, where new template engines are plugged in as functions and rendering a template is far slower than looking it up?
+@@@EXPLANATION
+The cache is a `synchronized class`, so lookups and inserts are serialized, which is cheap; the slow part, calling the template engine, happens inside an `unsafe("…")` region that releases the lock (§3-2.4.14), so a long render does not block lookups for other pages. Engines are plain functions stored in a registry and copied into a local before the region, so adding an engine requires no change to the locking. The program registers two engines and renders four pages from four threads.
+@@@CODE
+@mode(host.scripted)
+
+func mustache(name: string): string {
+    return i"<h1>{$ name $}</h1>";
+}
+
+func markdown(name: string): string {
+    return i"# {$ name $}";
+}
+
+synchronized class RenderCache implements Sendable {
+    var pages: dict[string, string] = {};
+    var renders: int = 0;
+
+    pub modifier func page(name: string, engine: fn(string): string): string {
+        match this.pages.get(name) {
+            Some(hit) => {
+                return hit;
+            }
+            None => {}
+        }
+        var html = "";
+        unsafe("the engine function only uses its argument; fields are untouched while unlocked") {
+            html = engine(name);
+        }
+        this.pages[name] = html;
+        this.renders = this.renders + 1;
+        return html;
+    }
+
+    pub modifier func renderCount(): int {
+        return this.renders;
+    }
+}
+
+func serve(c: RenderCache, name: string, md: bool): string {
+    var html = "";
+    safe {
+        if (md) {
+            html = c.page(name, markdown);
+        } else {
+            html = c.page(name, mustache);
+        }
+    }
+    return html;
+}
+
+let cache = RenderCache();
+var hs: list[ThreadHandle[string]] = [];
+for (p in [("home", false), ("docs", true), ("home", false), ("faq", true)]) {
+    hs.push(Thread.spawnWith(func() => serve(cache, p.0, p.1)));
+}
+
+for (h in hs) {
+    println(h.join());
+}
+
+safe {
+    println(i"renders: {$ cache.renderCount() $}");
+}
+@@@END
+
+@@@ROW 03d3754d-232f-55d2-9c40-ed524c99b170
+@@@LOUP_TOPIC wrapper boundaries that make C dependencies replaceable
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+How does confining every `@unsafe` declaration to one wrapper contribute to scalable refactoring in production, for example when a service wants to replace a C regex library with a pure-Loup matcher without touching its 40 call sites?
+@@@EXPLANATION
+When call sites use a Loup interface rather than the `extern native` functions directly, the C library and its `@unsafe("…")` assertions live in one implementation class; replacing it is a new class behind the same interface and a one-line change where the implementation is chosen. The unsafe audit surface shrinks to zero when the pure-Loup implementation is selected. Behaviour can be compared between the two implementations on the same inputs before switching. The program runs both implementations (the C one simulated) on the same patterns and prints whether they agree.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: re2c_match is reentrant for compiled patterns (libre2c docs, Threads)")
+extern native "re2c" func re2c_match(pattern: string, text: string): int32;
+
+interface Matcher {
+    func matches(pattern: string, text: string): bool;
+}
+
+class CRegexMatcher implements Matcher {
+    pub func matches(pattern: string, text: string): bool {
+        return simulatedC(pattern, text); # native: re2c_match(pattern, text) == 1
+    }
+}
+
+class LoupMatcher implements Matcher {
+    pub func matches(pattern: string, text: string): bool {
+        if (pattern.startsWith("^") and pattern.endsWith("$")) {
+            return text == pattern.substring(1, pattern.length() - 1);
+        }
+        if (pattern.startsWith("^")) {
+            return text.startsWith(pattern.substring(1, pattern.length()));
+        }
+        return text.contains(pattern);
+    }
+}
+
+func simulatedC(pattern: string, text: string): bool {
+    let m = LoupMatcher();
+    return m.matches(pattern, text);
+}
+
+func main(): void {
+    let cases = [("^GET", "GET /index"), ("error", "disk error 5"), ("^ok$", "ok"), ("^ok$", "okay")];
+    let old: Matcher = CRegexMatcher();
+    let replacement: Matcher = LoupMatcher();
+    var agree = 0;
+    for (c in cases) {
+        if (old.matches(c.0, c.1) == replacement.matches(c.0, c.1)) {
+            agree = agree + 1;
+        }
+    }
+    println(i"implementations agree on {$ agree $} of {$ cases.length() $} cases");
+}
+@@@END

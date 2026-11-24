@@ -1,0 +1,1701 @@
+@@@ROW cdad4ada-64ad-55f3-a5f0-a9da7b927b91
+@@@LOUP_TOPIC invariant checks after state transitions with expect()
+@@@CHECK run
+@@@INSTRUCTION
+Show a worked example of debugging a TCP-like connection state machine that occasionally ends up "established" with no sequence number: add a single invariant-check function that runs after every transition and stops at the first transition that breaks it.
+@@@EXPLANATION
+Putting the invariants in one `checkInvariants` function keeps them maintainable, and calling it after every transition turns a corruption that would surface much later into an `AssertionError` at the exact transition that caused it. `expect(condition, message)` from `debug.assert` throws `AssertionError` with your message when the condition is false. The message includes the event name, so the failure points at the faulty transition rule (here, `syn_ack` handled without recording the sequence number).
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect);
+
+enum State {
+    Closed;
+    SynSent;
+    Established;
+}
+
+struct Conn {
+    state: State;
+    seq: Option[int];
+}
+
+func checkInvariants(c: Conn, event: string): void {
+    expect(
+        c.state != State.Established or c.seq.is_some(),
+        i"after '{$ event $}': established without a sequence number"
+    );
+    expect(
+        c.state != State.Closed or c.seq.is_none(),
+        i"after '{$ event $}': closed connection still has a sequence number"
+    );
+}
+
+func step(c: Conn, event: string, value: int): Conn {
+    let next = match c.state {
+        Closed => if (event == "connect") { Conn(state = State.SynSent, seq = None) } else { c },
+        SynSent => if (event == "syn_ack") {
+            Conn(state = State.Established, seq = if (value > 0) { Some(value) } else { None })
+        } else {
+            c
+        },
+        Established => if (event == "close") { Conn(state = State.Closed, seq = None) } else { c },
+    };
+    checkInvariants(next, event);
+    return next;
+}
+
+for (trace in [[("connect", 0), ("syn_ack", 1001), ("close", 0)], [("connect", 0), ("syn_ack", 0)]]) {
+    var c = Conn(state = State.Closed, seq = None);
+    try {
+        for (ev in trace) {
+            let (name, v) = ev;
+            c = step(c, name, v);
+            println(i"  {$ name $} -> {$ c.state $}");
+        }
+        println("trace ok");
+    } catch (AssertionError as e) {
+        println(i"invariant violated {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW d49343a4-b0aa-57c7-bcb1-7ae543cdad7e
+@@@LOUP_TOPIC a latched fault state instead of halting
+@@@LIB_NAME motorlatch
+@@@CHECK run
+@@@INSTRUCTION
+Show a low-level design for a motor driver's fault latch: the first fault (over-temperature, stall) is recorded and the driver refuses all further move commands until an explicit reset, without using exceptions so it also fits a freestanding build.
+@@@EXPLANATION
+A latch is just state: an `Option[Fault]` that is `None` while healthy and holds the first fault once one occurs. Every command checks the latch first and returns `Err` while it is set, so the device neither halts nor keeps moving on a bad condition; only `reset` clears it. Faults are a payload enum and outcomes are `Result` values, and the driver is a value updated by returning the next `Driver`. That is what lets it be a `@mode(portable)` library (§1-2.4.7), compiled unchanged into the freestanding image, where `throw` does not exist. Keeping the first fault, not the latest, preserves the root cause for the technician. The host harness issues four moves, resets, and moves again.
+@@@LIB
+@mode(portable)
+
+pub enum Fault {
+    OverTemp(celsius: int),
+    Stall(position: int),
+}
+
+pub struct Driver {
+    pub let position: int;
+    pub let latched: Option[Fault];
+}
+
+pub func newDriver(): Driver {
+    return Driver(position = 0, latched = None);
+}
+
+pub func reset(d: Driver): Driver {
+    return Driver(position = d.position, latched = None);
+}
+
+pub func move(d: Driver, steps: int, temp: int): (Driver, Result[int, Fault]) {
+    match d.latched {
+        Some(f) => { return (d, Err(f)); },
+        None => {},
+    }
+    if (temp > 85) {
+        let f = Fault.OverTemp(celsius = temp);
+        return (Driver(position = d.position, latched = Some(f)), Err(f));
+    }
+    if (steps > 500) {
+        let f = Fault.Stall(position = d.position);
+        return (Driver(position = d.position, latched = Some(f)), Err(f));
+    }
+    let next = Driver(position = d.position + steps, latched = None);
+    return (next, Ok(next.position));
+}
+@@@CODE
+@mode(host.scripted)
+
+from motorlatch import (Fault, Driver, newDriver, reset, move);
+
+var drv = newDriver();
+for (cmd in [(100, 40), (50, 91), (10, 40), (20, 40)]) {
+    let (steps, temp) = cmd;
+    let (next, res) = move(drv, steps, temp);
+    drv = next;
+    println(i"move {$ steps $} at {$ temp $}C -> {$ repr(res) $}");
+}
+drv = reset(drv);
+println("reset by technician");
+let (after, res) = move(drv, 10, 40);
+println(i"move 10 -> {$ repr(res) $}");
+@@@END
+@@@ROW d7cd2812-6ee8-5775-8b5f-72611db4f495
+@@@LOUP_TOPIC a central fault-severity policy table
+@@@LIB_NAME dronefaults
+@@@CHECK run
+@@@INSTRUCTION
+Show how a drone's flight controller can scale fault handling across many subsystems (GPS, IMU, battery, radio) by routing every fault through one severity table that decides: log, degrade, or return-to-home, instead of each subsystem deciding whether to stop.
+@@@EXPLANATION
+Subsystems only report a `Fault` value (subsystem, severity and one detail number); the decision lives in one `react` function over the severity, so adding a subsystem adds no new stop logic. Exhaustive `match` guarantees every severity has a reaction (§1-9.4), and `nextMode` is the only place the flight mode changes. Nothing here stops the program: even the worst case is an orderly mode change, which is the right model for a vehicle in flight. The table is a `@mode(portable)` library (§1-2.4.7), the flight controller's code; the host harness plays three ticks of reported faults through it and prints each reaction.
+@@@LIB
+@mode(portable)
+
+pub enum Subsystem {
+    Gps;
+    Imu;
+    Battery;
+    Radio;
+}
+
+pub enum Severity {
+    Info;
+    Degraded;
+    Critical;
+}
+
+pub enum Reaction {
+    LogOnly,
+    SwitchToBackup(subsystem: Subsystem),
+    ReturnToHome,
+}
+
+pub enum FlightMode {
+    Mission;
+    ReturnHome;
+}
+
+pub struct Fault {
+    pub let subsystem: Subsystem;
+    pub let severity: Severity;
+    pub let detail: int;
+}
+
+pub func react(f: Fault): Reaction {
+    return match f.severity {
+        Info => Reaction.LogOnly,
+        Degraded => Reaction.SwitchToBackup(subsystem = f.subsystem),
+        Critical => Reaction.ReturnToHome,
+    };
+}
+
+pub func nextMode(current: FlightMode, r: Reaction): FlightMode {
+    return match r {
+        ReturnToHome => FlightMode.ReturnHome,
+        _ => current,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from dronefaults import (Subsystem, Severity, Reaction, FlightMode, Fault, react, nextMode);
+
+func poll(tick: int): list[Fault] {
+    var faults: list[Fault] = [];
+    if (tick == 2) {
+        faults.push(Fault(subsystem = Subsystem.Gps, severity = Severity.Degraded, detail = 3));
+    }
+    if (tick == 3) {
+        faults.push(Fault(subsystem = Subsystem.Radio, severity = Severity.Info, detail = -95));
+        faults.push(Fault(subsystem = Subsystem.Battery, severity = Severity.Critical, detail = 3100));
+    }
+    return faults;
+}
+
+var mode = FlightMode.Mission;
+for (tick in 1..4) {
+    for (f in poll(tick)) {
+        let r = react(f);
+        mode = nextMode(mode, r);
+        println(i"tick {$ tick $}: {$ f.subsystem $} {$ f.severity $} ({$ f.detail $}) -> {$ r $}");
+    }
+}
+println(i"final mode: {$ mode $}");
+@@@END
+@@@ROW db035116-a702-525f-bc80-250648ee3975
+@@@LOUP_TOPIC handling a full bounded queue without crashing
+@@@CHECK run
+@@@INSTRUCTION
+Show a robust bounded event queue for a memory-capped logging agent: when the queue is full, `push` throws a `QueueFull` exception, and the caller handles it by dropping the oldest event and counting drops, so memory never grows past the cap.
+@@@EXPLANATION
+The queue enforces its capacity at the point of insertion and reports overflow as a catchable `QueueFull` exception rather than growing without bound. The caller handles it with an explicit policy, drop-oldest plus a counter, so the agent keeps running at a fixed memory size and the drop count makes the loss visible. Because the queue's `var` field is written, its methods are `modifier` and are called from a `safe` context (§3-2.4.11).
+@@@CODE
+@mode(host.scripted)
+
+class QueueFull : Exception {}
+
+class EventQueue {
+    pub let capacity: int;
+    var items: list[string] = [];
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    pub modifier func push(event: string): void {
+        if (this.items.length() == this.capacity) {
+            throw QueueFull(i"queue at capacity {$ this.capacity $}");
+        }
+        this.items.push(event);
+    }
+
+    pub modifier func dropOldest(): void {
+        this.items = this.items.slice(1, this.items.length());
+    }
+
+    pub func snapshot(): list[string] {
+        return this.items;
+    }
+}
+
+let q = EventQueue(3);
+var dropped = 0;
+safe {
+    for (e in ["boot", "net up", "login", "disk 91%", "login", "disk 95%"]) {
+        try {
+            q.push(e);
+        } catch (QueueFull as full) {
+            q.dropOldest();
+            dropped = dropped + 1;
+            q.push(e);
+        }
+    }
+}
+println(i"queue: {$ q.snapshot() $}, dropped {$ dropped $}");
+@@@END
+@@@ROW db84b86b-8194-5cca-a839-fc11964a4349
+@@@LOUP_TOPIC redacting secrets from exception messages before logging
+@@@CHECK run
+@@@INSTRUCTION
+Show a production-safe way to debug failures in a payment-gateway client whose low-level errors embed the API key and card number in their messages: log enough to debug, but never the secrets.
+@@@EXPLANATION
+Exception messages are often built from request data, so a log line can leak secrets. The fix is a single `redact` step applied to every message (and every message in the cause chain) before it reaches the log, replacing known secret values and masking long digit runs. The exception objects are left intact for in-process handling; only what is written out is filtered. The program wraps a gateway failure and logs the chain safely.
+@@@CODE
+@mode(host.scripted)
+
+class GatewayError : Exception {}
+
+let apiKey = "sk_live_9f8e7d";
+
+func maskDigits(text: string): string {
+    var out = "";
+    var run = "";
+    for (ch in text.chars()) {
+        if ("0123456789".contains(ch)) {
+            run = run + ch;
+        } else {
+            out = out + (if (run.length() >= 12) {
+                "****" + run.substring(run.length() - 4, run.length())
+            } else {
+                run
+            }) + ch;
+            run = "";
+        }
+    }
+    return out + (if (run.length() >= 12) { "****" + run.substring(run.length() - 4, run.length()) } else { run });
+}
+
+func redact(text: string): string {
+    return maskDigits(text.replace(apiKey, "[api-key]"));
+}
+
+func charge(card: string): void {
+    try {
+        throw RuntimeError(i"POST /charges key={$ apiKey $} card={$ card $} -> 402 declined");
+    } catch (RuntimeError as e) {
+        throw GatewayError(i"charge failed for card {$ card $}") from e;
+    }
+}
+
+try {
+    charge("4111111111111111");
+} catch (GatewayError as e) {
+    println(i"log: {$ redact(e.message) $}");
+    match e.cause {
+        Some(c) => println(i"log:   cause: {$ redact((c as Exception).message) $}"),
+        None => {},
+    }
+}
+@@@END
+@@@ROW e74b8fda-1092-53a6-a99d-7d91ae5b2ad5
+@@@LOUP_TOPIC tracking async task lifecycle states including failure
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable way for an async job runner (thumbnail regeneration for a CMS) to manage each job's lifecycle as Pending, Running, Done or Failed(reason), so a failed job's reason is kept with the job instead of only in a log.
+@@@EXPLANATION
+Model the lifecycle as a payload enum, so `Failed(reason)` carries the reason as data; the runner updates each job's state around its `await`, and an exception from the job becomes a `Failed` state rather than escaping. Status pages and retry logic then read the states instead of parsing logs, and an exhaustive `match` keeps every consumer handling every state. Exceptions cross `await` as in synchronous code, so a plain `try` suffices.
+@@@CODE
+@mode(host.scripted)
+
+enum JobState {
+    Pending,
+    Running,
+    Done(ms: int),
+    Failed(reason: string),
+}
+
+async func regenerate(asset: string): Task[int] {
+    if (asset.endsWith(".tiff")) {
+        throw RuntimeError("TIFF decoder not installed");
+    }
+    return asset.length() * 3;
+}
+
+async func runAll(assets: list[string]): Task[dict[string, JobState]] {
+    var states: dict[string, JobState] = {};
+    for (a in assets) {
+        states[a] = JobState.Pending;
+    }
+    for (a in assets) {
+        states[a] = JobState.Running;
+        try {
+            states[a] = JobState.Done(ms = await regenerate(a));
+        } catch (Exception as e) {
+            states[a] = JobState.Failed(reason = e.message);
+        }
+    }
+    return states;
+}
+
+let assets = ["hero.png", "scan.tiff", "logo.svg"];
+let states = await runAll(assets);
+for (a in assets) {
+    let line = match states[a] {
+        Pending => "pending",
+        Running => "still running",
+        Done(ms) => i"done in {$ ms $} ms",
+        Failed(r) => i"FAILED: {$ r $}",
+    };
+    println(i"{$ a $}: {$ line $}");
+}
+@@@END
+@@@ROW 1c7bc944-6955-5020-aa3c-42862e5bb0a5
+@@@LOUP_TOPIC table-driven tests for capacity-exhaustion exceptions
+@@@CHECK test
+@@@TEST_NAME bufferpool
+@@@INSTRUCTION
+Write table-driven unit tests for a fixed-size buffer pool (capacity 2) on a memory-constrained gateway: acquiring beyond capacity must throw `PoolExhausted`, releasing must make room again, and releasing an unknown buffer id must throw `ValueError`.
+@@@EXPLANATION
+Each case is a row of data: a script of operations and the expected outcome ("ok" or the name of the exception class). One test function walks the table, runs each script through a fresh pool, and compares the outcome, so adding a scenario is adding a row. `expectThrows` is used in a separate test to pin the exact message for the exhaustion case. The pool is a struct value, so each scenario starts from a clean copy.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+class PoolExhausted : Exception {}
+
+struct Pool {
+    capacity: int;
+    inUse: list[int];
+    nextId: int;
+}
+
+func acquire(p: Pool): Pool {
+    if (p.inUse.length() == p.capacity) {
+        throw PoolExhausted(i"all {$ p.capacity $} buffers in use");
+    }
+    var used = p.inUse;
+    used.push(p.nextId);
+    return Pool(capacity = p.capacity, inUse = used, nextId = p.nextId + 1);
+}
+
+func release(p: Pool, id: int): Pool {
+    if (not p.inUse.contains(id)) {
+        throw ValueError(i"buffer {$ id $} is not in use");
+    }
+    let used = p.inUse.filter(func(x: int): bool { return x != id; });
+    return Pool(capacity = p.capacity, inUse = used, nextId = p.nextId);
+}
+
+func runScript(ops: list[string]): string {
+    var p = Pool(capacity = 2, inUse = [], nextId = 1);
+    try {
+        for (op in ops) {
+            if (op == "acquire") {
+                p = acquire(p);
+            } else {
+                p = release(p, op.substring(8, op.length()).toInt());
+            }
+        }
+        return "ok";
+    } catch (PoolExhausted as e) {
+        return "PoolExhausted";
+    } catch (ValueError as e) {
+        return "ValueError";
+    }
+}
+
+func test_scenarios(): void {
+    let cases = [
+        (["acquire", "acquire"], "ok"),
+        (["acquire", "acquire", "acquire"], "PoolExhausted"),
+        (["acquire", "acquire", "release 1", "acquire"], "ok"),
+        (["acquire", "release 9"], "ValueError"),
+    ];
+    for (c in cases) {
+        let (ops, expected) = c;
+        expectEq(runScript(ops), expected, i"script {$ ops $}");
+    }
+}
+
+func test_exhaustion_message(): void {
+    let full = acquire(acquire(Pool(capacity = 2, inUse = [], nextId = 1)));
+    let e = expectThrows(func(): void { acquire(full); }, "third acquire");
+    expectEq(e.message, "all 2 buffers in use", "message");
+}
+@@@END
+@@@ROW 46031525-5d45-5dfa-817d-bbacf26c666c
+@@@LOUP_TOPIC testing multi-layer exception wrapping
+@@@CHECK test
+@@@TEST_NAME layering
+@@@INSTRUCTION
+Our production order service wraps errors at three layers (repository → service → API). Write tests asserting that the API-level exception has the right class, that its cause chain contains the service and repository exceptions in order, and that the root is the original `KeyError`.
+@@@EXPLANATION
+Each layer uses `throw X(...) from e`, so `cause` links form a chain (§1-6.10). A small test helper walks the chain and returns the class names, using `is` checks, so one `expectEq` asserts the whole structure at once. If any layer forgets `from e` during a refactor, the chain gets shorter and the test fails with a readable diff. A second test checks that the successful path is not affected by the wrapping.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+class RepoError : Exception {}
+class ServiceError : Exception {}
+class ApiError : Exception {}
+let orders = {"o-1": 25};
+
+func repoFind(id: string): int {
+    try {
+        return orders[id];
+    } catch (KeyError as e) {
+        throw RepoError(i"order {$ id $} not in store") from e;
+    }
+}
+
+func serviceTotal(id: string): int {
+    try {
+        return repoFind(id) * 100;
+    } catch (RepoError as e) {
+        throw ServiceError("cannot compute total") from e;
+    }
+}
+
+func apiGetTotal(id: string): int {
+    try {
+        return serviceTotal(id);
+    } catch (ServiceError as e) {
+        throw ApiError("404 order not found") from e;
+    }
+}
+
+func chainNames(e: Exception): list[string] {
+    var names: list[string] = [];
+    var cur: Option[Any] = Some(e);
+    while (true) {
+        match cur {
+            Some(c) => {
+                let ex = c as Exception;
+                if (ex is ApiError) {
+                    names.push("ApiError");
+                } else if (ex is ServiceError) {
+                    names.push("ServiceError");
+                } else if (ex is RepoError) {
+                    names.push("RepoError");
+                } else if (ex is KeyError) {
+                    names.push("KeyError");
+                } else {
+                    names.push("?");
+                }
+                cur = ex.cause;
+            },
+            None => {
+                break;
+            },
+        }
+    }
+    return names;
+}
+
+func test_success_path(): void {
+    expectEq(apiGetTotal("o-1"), 2500, "total in cents");
+}
+
+func test_chain_is_complete_and_ordered(): void {
+    let e = expectThrows(func(): void {
+        apiGetTotal("o-404");
+    }, "missing order");
+    expect(e is ApiError, "top-level class");
+    expectEq(repr(chainNames(e)), repr(["ApiError", "ServiceError", "RepoError", "KeyError"]), "cause chain");
+}
+@@@END
+@@@ROW 49b7b7a9-0d24-55a0-b780-999fb5738679
+@@@LOUP_TOPIC testing CLI argument validation failures
+@@@CHECK test
+@@@TEST_NAME args
+@@@INSTRUCTION
+Create unit tests for the argument validator of an image-converter CLI: valid argument lists pass, and each kind of invalid input (missing input file, unknown format, quality out of range) throws `UsageError` with a message naming the problem. Make it easy to add new invalid cases later.
+@@@EXPLANATION
+The invalid cases live in a list of `(arguments, expected message fragment)` pairs, so extending the suite is one new row. For each row the test captures the exception with `expectThrows`, checks it is a `UsageError` with `is`, and checks the message mentions the fragment. A separate test verifies that a valid command passes and returns the parsed settings, so the validator cannot pass the suite by rejecting everything.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+from system.text import (parseInt);
+
+class UsageError : Exception {}
+
+struct Settings {
+    input: string;
+    format: string;
+    quality: int;
+}
+
+func parseArgs(argv: list[string]): Settings {
+    if (argv.length() < 2) {
+        throw UsageError("missing input file or format");
+    }
+    let format = argv[1];
+    if (format != "webp" and format != "png" and format != "jpg") {
+        throw UsageError(i"unknown format '{$ format $}'");
+    }
+    var quality = 80;
+    if (argv.length() == 3) {
+        quality = match parseInt(argv[2]) {
+            Ok(q) => q,
+            Err(_) => throw UsageError(i"quality '{$ argv[2] $}' is not a number"),
+        };
+        if (quality < 1 or quality > 100) {
+            throw UsageError(i"quality {$ quality $} out of range 1..100");
+        }
+    }
+    return Settings(input = argv[0], format = format, quality = quality);
+}
+
+func test_valid_arguments(): void {
+    let s = parseArgs(["cat.png", "webp", "90"]);
+    expectEq(s.quality, 90, "quality");
+    expectEq(s.format, "webp", "format");
+}
+
+func test_invalid_arguments_throw_usage_error(): void {
+    let cases = [
+        (["cat.png"], "missing input"),
+        (["cat.png", "bmp"], "unknown format"),
+        (["cat.png", "jpg", "150"], "out of range"),
+        (["cat.png", "jpg", "high"], "not a number"),
+    ];
+    for (c in cases) {
+        let (argv, fragment) = c;
+        let e = expectThrows(func(): void { parseArgs(argv); }, i"argv {$ argv $}");
+        expect(e is UsageError, i"class for {$ argv $}");
+        expect(e.message.contains(fragment), i"message '{$ e.message $}' mentions '{$ fragment $}'");
+    }
+}
+@@@END
+@@@ROW 7240b1a8-9a2a-503e-a745-7ebdef29956d
+@@@LOUP_TOPIC testing exception propagation through thread joins
+@@@CHECK test
+@@@TEST_NAME fanout
+@@@INSTRUCTION
+Write tests for a `scoreAll` function that scores exam papers on separate threads: when one paper's scorer throws, `scoreAll` must still return the other papers' scores plus a list of failed paper ids, and must never let the worker exception escape.
+@@@EXPLANATION
+The tests pin the robustness contract from the outside. One test uses all-valid papers and checks the scores. Another includes a malformed paper whose scorer throws inside its thread; `join()` rethrows that exception in `scoreAll`, which must catch it, so the test asserts both the surviving scores and the failure list. A third test asserts that calling `scoreAll` never throws even when every paper is bad, using a plain `try` with a flag.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func scorePaper(answers: list[string]): int {
+    var score = 0;
+    for (a in answers) {
+        if (a.length() != 1) {
+            throw ValueError(i"unreadable answer '{$ a $}'");
+        }
+        if (a == "B") {
+            score = score + 1;
+        }
+    }
+    return score;
+}
+
+func scoreAll(papers: list[(string, list[string])]): (dict[string, int], list[string]) {
+    var handles: list[(string, ThreadHandle[int])] = [];
+    for (p in papers) {
+        let (id, answers) = p;
+        handles.push((id, Thread.spawnWith(func() => scorePaper(answers))));
+    }
+    var scores: dict[string, int] = {};
+    var failed: list[string] = [];
+    for (pair in handles) {
+        let (id, h) = pair;
+        try {
+            scores[id] = h.join();
+        } catch (Exception as e) {
+            failed.push(id);
+        }
+    }
+    return (scores, failed);
+}
+
+func test_all_valid(): void {
+    let (scores, failed) = scoreAll([("p1", ["B", "B", "A"]), ("p2", ["C"])]);
+    expectEq(scores["p1"], 2, "p1");
+    expectEq(scores["p2"], 0, "p2");
+    expectEq(failed.length(), 0, "no failures");
+}
+
+func test_one_bad_paper(): void {
+    let (scores, failed) = scoreAll([("p1", ["B"]), ("p2", ["??"]), ("p3", ["B", "B"])]);
+    expectEq(repr(failed), repr(["p2"]), "failed ids");
+    expectEq(scores["p3"], 2, "p3 still scored");
+}
+
+func test_never_throws(): void {
+    var escaped = false;
+    try {
+        scoreAll([("x", ["no"]), ("y", ["nope"])]);
+    } catch (Exception as e) {
+        escaped = true;
+    }
+    expect(not escaped, "worker exceptions must not escape scoreAll");
+}
+@@@END
+@@@ROW 795bb192-a248-5cb3-9404-91abc37bf98c
+@@@LOUP_TOPIC testing that a library never leaks low-level exceptions
+@@@CHECK test
+@@@TEST_NAME lookup
+@@@INSTRUCTION
+Our currency-code library promises callers they will only ever see `CurrencyError`, never a raw `KeyError` or `IndexError` from its internals. Write idiomatic tests that enforce that promise for several malformed inputs.
+@@@EXPLANATION
+The promise is about the class of every escaping exception, so each test feeds a malformed input, catches whatever comes out as `Exception`, and asserts it `is CurrencyError`, with the original reachable as `cause`. Inputs are chosen to hit both internal failure points (a dict lookup and a list index). The library implements the promise by wrapping at its public boundary with `throw ... from e` (§1-6.10).
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+class CurrencyError : Exception {}
+
+let minorUnits = {"EUR": 2, "JPY": 0, "KWD": 3};
+
+## Formats "EUR:1234" as "12.34 EUR". Throws only CurrencyError.
+pub func formatAmount(text: string): string {
+    try {
+        let parts = text.split(":");
+        let code = parts[0];
+        let amount = parts[1];
+        let digits = minorUnits[code];
+        if (digits == 0) {
+            return i"{$ amount $} {$ code $}";
+        }
+        let cut = amount.length() - digits;
+        return i"{$ amount.substring(0, cut) $}.{$ amount.substring(cut, amount.length()) $} {$ code $}";
+    } catch (Exception as e) {
+        throw CurrencyError(i"cannot format '{$ text $}'") from e;
+    }
+}
+
+func classOfFailure(input: string): string {
+    try {
+        formatAmount(input);
+        return "none";
+    } catch (Exception as e) {
+        return if (e is CurrencyError and e.cause.is_some()) { "CurrencyError" } else { "leaked" };
+    }
+}
+
+func test_formats_valid_amounts(): void {
+    expectEq(formatAmount("EUR:1234"), "12.34 EUR", "EUR");
+    expectEq(formatAmount("JPY:500"), "500 JPY", "JPY");
+}
+
+func test_unknown_code_is_wrapped(): void {
+    expectEq(classOfFailure("XYZ:100"), "CurrencyError", "unknown code");
+}
+
+func test_missing_amount_is_wrapped(): void {
+    expectEq(classOfFailure("EUR"), "CurrencyError", "no colon");
+}
+@@@END
+@@@ROW ae7a050d-fa21-56c7-b15c-6e68fc0c004a
+@@@LOUP_TOPIC testing a portable decoder refactored from unreachable to Result
+@@@LIB_NAME clockreg
+@@@CHECK test
+@@@TEST_NAME regdecode
+@@@INSTRUCTION
+We refactored a microcontroller clock-register decoder that used to hit `unreachable` on unknown divider bits; it now returns `Result[int, ClockError]`. Write unit tests that lock in the new behaviour for every valid divider code and for the codes that used to stop the firmware.
+@@@EXPLANATION
+After the refactor, invalid input is a value, so tests can check it directly with `is_err()` and `unwrap_err()` instead of needing to observe a crash, which `loup test` could not catch anyway since `unreachable` cannot be caught (§1-5.11). The decoder is a `@mode(portable)` library (§1-2.4.7), the code the microcontroller runs, and the test file imports it, so the tests exercise the firmware's own source. One test loops over the valid codes and checks each frequency; another checks that every formerly fatal code yields `InvalidDivider` carrying those bits.
+@@@LIB
+@mode(portable)
+
+pub const BASE_HZ = 48000000;
+
+pub enum ClockError {
+    InvalidDivider(bits: int, register: int),
+}
+
+## Divider bits 0..3 select /1, /2, /4, /8. Other codes are invalid.
+pub func decodeClock(register: int): Result[int, ClockError] {
+    let code = register % 8;
+    if (code == 0) {
+        return Ok(BASE_HZ);
+    }
+    if (code == 1) {
+        return Ok(BASE_HZ / 2);
+    }
+    if (code == 2) {
+        return Ok(BASE_HZ / 4);
+    }
+    if (code == 3) {
+        return Ok(BASE_HZ / 8);
+    }
+    return Err(ClockError.InvalidDivider(bits = code, register = register));
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from clockreg import (ClockError, decodeClock);
+
+func test_valid_divider_codes(): void {
+    let expected = [48000000, 24000000, 12000000, 6000000];
+    for (code in 0..4) {
+        expectEq(decodeClock(code).unwrap(), expected[code], i"code {$ code $}");
+    }
+}
+
+func test_formerly_fatal_codes_are_errors(): void {
+    for (code in 4..8) {
+        let r = decodeClock(16 + code);
+        expect(r.is_err(), i"code {$ code $} is an error");
+        expectEq(
+            r.unwrap_err(),
+            ClockError.InvalidDivider(bits = code, register = 16 + code),
+            i"error names bits {$ code $}"
+        );
+    }
+}
+@@@END
+@@@ROW bc04e738-871d-5ec0-842d-af14387dcf7b
+@@@LOUP_TOPIC testing overflow detection in sized integer code
+@@@CHECK test
+@@@TEST_NAME accumulator
+@@@INSTRUCTION
+Write unit tests for a `uint16` packet-length accumulator in a memory-constrained network stack, proving that it throws `NumericOverflowError` (with the offending total in the message) instead of wrapping, and that it works right up to the limit.
+@@@EXPLANATION
+Loup checks sized-integer arithmetic and throws `NumericOverflowError` when a result does not fit (§1-4.1.1), so the test can assert the overflow with `expectThrows` and inspect the message, which contains the out-of-range value; that message is what you would read while debugging a field report. A boundary test sums to exactly 65535 to prove there is no off-by-one. A third test documents that the error carries the exact total.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+func totalLength(lengths: list[uint16]): uint16 {
+    var total: uint16 = 0;
+    for (l in lengths) {
+        total = total + l;
+    }
+    return total;
+}
+
+func test_sums_up_to_the_limit(): void {
+    let lengths: list[uint16] = [65000, 535];
+    expectEq(totalLength(lengths), 65535, "exactly uint16 max");
+}
+
+func test_overflow_throws_instead_of_wrapping(): void {
+    let lengths: list[uint16] = [65000, 536];
+    let e = expectThrows(func(): void { totalLength(lengths); }, "one past max");
+    expect(e is NumericOverflowError, "class");
+}
+
+func test_message_names_the_total(): void {
+    let lengths: list[uint16] = [40000, 40000];
+    let e = expectThrows(func(): void { totalLength(lengths); }, "far past max");
+    expect(e.message.contains("80000"), i"message '{$ e.message $}' contains the total");
+}
+@@@END
+@@@ROW cc92062c-9803-56d4-a820-814a6008f5c9
+@@@LOUP_TOPIC testing an extensible exception-to-status mapping
+@@@CHECK test
+@@@TEST_NAME statusmap
+@@@INSTRUCTION
+Implement and test the exception-to-HTTP-status mapper of a recipe-sharing API: known exception classes map to 400/404/409, subclasses inherit their parent's status unless they override it, and anything unknown maps to 500.
+@@@EXPLANATION
+The mapper relies on a `status()` method on the API's base exception, which subclasses may override; dynamic dispatch picks the most specific one, so the mapping extends by adding classes, not by editing a table. Non-API exceptions get 500. The tests cover a direct class, an inherited status, an overriding subclass, and an unknown exception, so all four behaviours of the extension rule are pinned.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+class ApiError : Exception {
+    new(msg: string) {
+        super(msg);
+    }
+
+    pub func status(): int {
+        return 400;
+    }
+}
+
+class NotFound : ApiError {
+    new(msg: string) {
+        super(msg);
+    }
+
+    pub override func status(): int {
+        return 404;
+    }
+}
+
+class RecipeNotFound : NotFound {
+    new(id: string) {
+        super(i"recipe {$ id $} not found");
+    }
+}
+
+class DuplicateSlug : ApiError {
+    new(slug: string) {
+        super(i"slug {$ slug $} taken");
+    }
+
+    pub override func status(): int {
+        return 409;
+    }
+}
+
+func statusFor(e: Exception): int {
+    if (e is ApiError) {
+        return (e as ApiError).status();
+    }
+    return 500;
+}
+
+func test_base_class_status(): void {
+    expectEq(statusFor(ApiError("bad json")), 400, "ApiError");
+}
+
+func test_subclass_inherits_parent_status(): void {
+    expectEq(statusFor(RecipeNotFound("r-9")), 404, "RecipeNotFound inherits NotFound");
+}
+
+func test_override_wins(): void {
+    expectEq(statusFor(DuplicateSlug("pancakes")), 409, "DuplicateSlug");
+}
+
+func test_unknown_exception_is_500(): void {
+    expectEq(statusFor(KeyError("oops")), 500, "unknown");
+}
+@@@END
+@@@ROW d4608385-8ccf-587e-a9d5-93076c40a2e0
+@@@LOUP_TOPIC testing that cleanup runs when an operation fails
+@@@CHECK test
+@@@TEST_NAME cleanup
+@@@INSTRUCTION
+Write tests for a production `withMaintenanceMode(action)` helper that switches a web shop into maintenance mode, runs a migration action, and must always switch maintenance mode back off, even if the action throws, while still letting the exception reach the caller.
+@@@EXPLANATION
+The helper uses `try`/`finally`, and `finally` runs on every exit from the `try` (§1-6.9). The shop is a class whose state changes only through `modifier` methods, so the helper is a `safe func` taking the shop as an `edits` parameter (§3-2.4.9, §3-2.4.11), and the test closure that records the flag declares `nonlocal ran` before assigning to it (§1-7.3). One test checks the normal path; another uses `expectThrows` to confirm the exception still propagates and then checks that the flag was reset. Together they pin both halves of the contract: cleanup always happens, and failures are not swallowed.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq, expectThrows);
+
+class Shop {
+    var maintenance: bool = false;
+
+    pub modifier func setMaintenance(on: bool): void {
+        this.maintenance = on;
+    }
+
+    pub func inMaintenance(): bool {
+        return this.maintenance;
+    }
+}
+
+safe func withMaintenanceMode(edits shop: Shop, action: fn(): void): void {
+    shop.setMaintenance(true);
+    try {
+        action();
+    } finally {
+        shop.setMaintenance(false);
+    }
+}
+
+func test_normal_migration_resets_flag(): void {
+    let shop = Shop();
+    var ran = false;
+    safe {
+        withMaintenanceMode(edits: shop, func(): void {
+            nonlocal ran;
+            ran = shop.inMaintenance();
+        });
+    }
+    expect(ran, "action ran in maintenance mode");
+    expect(not shop.inMaintenance(), "flag reset");
+}
+
+func test_failed_migration_still_resets_flag(): void {
+    let shop = Shop();
+    let e = expectThrows(func(): void {
+        safe {
+            withMaintenanceMode(edits: shop, func(): void { throw RuntimeError("migration 42 failed"); });
+        }
+    }, "exception propagates");
+    expectEq(e.message, "migration 42 failed", "original exception");
+    expect(not shop.inMaintenance(), "flag reset after failure");
+}
+@@@END
+@@@ROW 10b13a57-e6a4-5bbb-ad04-db374b56083a
+@@@LOUP_TOPIC a reusable fallback helper replacing repeated try/catch
+@@@CHECK run
+@@@INSTRUCTION
+Write a refactor for a code review comment: three feed-reader functions each wrap their parse in an identical `try { ... } catch (Exception as e) { log; return default; }`. Extract one generic helper so the policy lives in one place and scales to new feeds.
+@@@EXPLANATION
+A generic `orFallback[T](label, action, fallback)` runs the closure, and on an exception logs one line with the label and message and returns the fallback. Each call site becomes one line, and if the policy changes (say, counting failures or catching a narrower class), it changes once. The helper is generic, so it works for counts, titles or lists alike.
+@@@CODE
+@mode(host.scripted)
+
+func orFallback[T](label: string, action: fn(): T, fallback: T): T {
+    try {
+        return action();
+    } catch (Exception as e) {
+        println(i"  [{$ label $}] using fallback: {$ e.message $}");
+        return fallback;
+    }
+}
+
+let feeds = {"tech": "<rss><item>A</item><item>B</item></rss>", "news": "<html>moved</html>"};
+
+func itemCount(name: string): int {
+    let body = feeds[name];
+    if (not body.startsWith("<rss>")) {
+        throw ValueError(i"{$ name $} is not RSS");
+    }
+    return body.split("<item>").length() - 1;
+}
+
+func title(name: string): string {
+    return feeds[name].substring(5, 11);
+}
+
+println(i"tech items: {$ orFallback("tech", func(): int { return itemCount("tech"); }, 0) $}");
+println(i"news items: {$ orFallback("news", func(): int { return itemCount("news"); }, 0) $}");
+println(i"sport items: {$ orFallback("sport", func(): int { return itemCount("sport"); }, 0) $}");
+println(i"tech title: {$ orFallback("tech-title", func(): string { return title("tech"); }, "untitled") $}");
+@@@END
+@@@ROW 17f903f5-8306-528b-9aac-2d99e17a9ec0
+@@@LOUP_TOPIC respawning a failed worker thread once
+@@@CHECK run
+@@@INSTRUCTION
+Write a small worker manager for a log-shipping daemon: each partition is processed on its own thread; if a worker fails with a transient error, the manager respawns it once; a second failure marks the partition as failed. No state may be shared between threads.
+@@@EXPLANATION
+The manager keeps all bookkeeping on the main thread: it joins a worker, catches the exception that `join()` rethrows, and decides whether to spawn a replacement. Workers capture only their partition name and an attempt number (`Sendable` values, §2-1.8.1), so a failed worker cannot leave shared state inconsistent. Transient failures are a separate class from permanent ones, so only they are retried.
+@@@CODE
+@mode(host.scripted)
+
+class Transient : Exception {}
+
+func ship(partition: string, attemptNo: int): int {
+    if (partition == "p2" and attemptNo == 1) {
+        throw Transient("broker connection reset");
+    }
+    if (partition == "p3") {
+        throw Transient("broker unreachable");
+    }
+    return partition.length() * 100;
+}
+
+func runPartition(partition: string): Result[int, string] {
+    var attemptNo = 1;
+    while (attemptNo <= 2) {
+        let n = attemptNo;
+        let h = Thread.spawnWith(func() => ship(partition, n));
+        try {
+            return Ok(h.join());
+        } catch (Transient as e) {
+            println(i"  {$ partition $} attempt {$ n $} failed: {$ e.message $}");
+            attemptNo = attemptNo + 1;
+        }
+    }
+    return Err("gave up after 2 attempts");
+}
+
+for (p in ["p1", "p2", "p3"]) {
+    match runPartition(p) {
+        Ok(lines) => println(i"{$ p $}: shipped {$ lines $} lines"),
+        Err(why) => println(i"{$ p $}: FAILED ({$ why $})"),
+    }
+}
+@@@END
+@@@ROW 1bbd6b5a-53f3-5f88-bd67-520752ab026a
+@@@LOUP_TOPIC serializing exceptions as problem-details responses
+@@@CHECK run
+@@@INSTRUCTION
+Write a function that turns any exception from a booking API handler into an RFC 7807-style problem body (`type`, `title`, `status`, `detail`), robust to unknown exception classes, plus a demo with three failing requests.
+@@@EXPLANATION
+The serializer reads only what every exception has (`message`) plus an optional `status()` from the API's own base class, so it works for any exception. Known API errors supply their status and a stable `type` slug; anything else becomes a generic 500 problem whose detail is not leaked to clients. Building the body with `stringify` from `system.json` keeps it valid JSON even when a detail contains a quote.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+class BookingProblem : Exception {
+    pub let slug: string;
+    pub let code: int;
+
+    new(slug: string, code: int, msg: string) {
+        super(msg);
+        this.slug = slug;
+        this.code = code;
+    }
+}
+
+func problemJson(e: Exception): string {
+    var slug = "internal-error";
+    var status = 500;
+    var detail = "an unexpected error occurred";
+    if (e is BookingProblem) {
+        let p = e as BookingProblem;
+        slug = p.slug;
+        status = p.code;
+        detail = p.message;
+    }
+    var body: dict[string, Any] = {};
+    body["type"] = i"/problems/{$ slug $}";
+    body["title"] = slug.replace("-", " ");
+    body["status"] = status;
+    body["detail"] = detail;
+    return stringify(body);
+}
+
+func handle(room: string, nights: int): string {
+    if (nights <= 0) {
+        throw BookingProblem("invalid-stay", 400, i"{$ nights $} nights is not a valid stay");
+    }
+    if (room == "suite") {
+        throw BookingProblem("room-unavailable", 409, "the suite is booked for these dates");
+    }
+    let rates = {"double": 120};
+    return str(rates[room] * nights);
+}
+
+for (req in [("double", 0), ("suite", 2), ("attic", 1)]) {
+    let (room, nights) = req;
+    try {
+        println(handle(room, nights));
+    } catch (Exception as e) {
+        println(problemJson(e));
+    }
+}
+@@@END
+@@@ROW 1bd1ea7b-2221-5e81-ada5-fd0fae2db036
+@@@LOUP_TOPIC lenient parsing with unwrap_or on the hot path
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer of our metrics ingester pointed out that each malformed sample currently throws and is caught one level up, millions of times a day. Write the replacement: a hot-path parser that never throws for bad samples, using `Result` and `unwrap_or`, and counts how many it defaulted.
+@@@EXPLANATION
+`parseFloat` returns a `Result`, so a bad value is handled with `unwrap_or` or a `match` right where it occurs: no exception object, no stack capture, no unwinding. Counting defaults keeps the data-quality signal that the old exceptions provided. The parser stays a straight loop, and exceptions remain available for genuinely exceptional conditions elsewhere in the ingester.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseFloat);
+
+struct Batch {
+    sum: float;
+    defaulted: int;
+}
+
+func ingest(lines: list[string]): Batch {
+    var sum = 0.0;
+    var defaulted = 0;
+    for (line in lines) {
+        let parts = line.split(" ");
+        let value = if (parts.length() == 2) { parseFloat(parts[1]) } else { Err("missing value") };
+        if (value.is_err()) {
+            defaulted = defaulted + 1;
+        }
+        sum = sum + value.unwrap_or(0.0);
+    }
+    return Batch(sum = sum, defaulted = defaulted);
+}
+
+let b = ingest(["cpu 0.5", "cpu 0.25", "cpu NaN?", "cpu", "cpu 0.75"]);
+println(i"sum {$ b.sum $}, defaulted {$ b.defaulted $} malformed sample(s)");
+@@@END
+@@@ROW 256f163e-1842-53d9-85f5-df057d0ba14f
+@@@LOUP_TOPIC falling back to a second provider when an async call fails
+@@@CHECK run
+@@@INSTRUCTION
+Write an async geolocation lookup that tries a primary provider and, only if it fails, a secondary one, returning which provider answered; if both fail, raise one exception that mentions both reasons.
+@@@EXPLANATION
+Each provider call is awaited inside its own `try`; on the success path the primary answers and the secondary is never called, so the fallback costs nothing unless it is needed. When both fail, the function throws a `LookupFailed` with both messages and chains the secondary's exception as `cause` (§1-6.10). Exceptions cross `await` exactly as in synchronous code.
+@@@CODE
+@mode(host.scripted)
+
+class LookupFailed : Exception {}
+
+async func primary(ip: string): Task[string] {
+    if (ip.startsWith("10.")) {
+        throw RuntimeError("primary: private address");
+    }
+    return i"{$ ip $} -> Lisbon, PT";
+}
+
+async func secondary(ip: string): Task[string] {
+    if (ip == "10.0.0.1") {
+        throw RuntimeError("secondary: no data");
+    }
+    return i"{$ ip $} -> Datacenter, internal";
+}
+
+async func locate(ip: string): Task[string] {
+    var firstReason = "";
+    try {
+        return i"{$ await primary(ip) $} (primary)";
+    } catch (Exception as e) {
+        firstReason = e.message;
+    }
+    try {
+        return i"{$ await secondary(ip) $} (secondary)";
+    } catch (Exception as e) {
+        throw LookupFailed(i"both providers failed: {$ firstReason $}; {$ e.message $}") from e;
+    }
+}
+
+for (ip in ["193.136.0.1", "10.2.3.4", "10.0.0.1"]) {
+    try {
+        println(await locate(ip));
+    } catch (LookupFailed as e) {
+        println(e.message);
+    }
+}
+@@@END
+@@@ROW 3b9d5db1-399f-5fc2-b008-b2372f5082a7
+@@@LOUP_TOPIC replacing per-request not-found exceptions with Option lookups
+@@@CHECK run
+@@@INSTRUCTION
+Refactor a URL-router snippet for a busy web server that currently looks up routes with `routes[path]` and catches `KeyError` for every 404 (a third of all traffic is bots probing random paths). Write the faster version.
+@@@EXPLANATION
+Indexing a dict with a missing key throws `KeyError`, which constructs an exception and captures a stack trace every time (§1-18.1). When "not found" is a routine outcome, `routes.get(path)` returns an `Option` instead, and a `match` handles `None` as an ordinary branch with no exception at all. The before/after functions return the same responses; only the cost of the 404 path changes.
+@@@CODE
+@mode(host.scripted)
+
+let routes = {"/": "home", "/blog": "blog index", "/about": "about page"};
+
+# Before: every 404 constructs and catches a KeyError.
+func routeBefore(path: string): string {
+    try {
+        return i"200 {$ routes[path] $}";
+    } catch (KeyError as e) {
+        return "404";
+    }
+}
+
+# After: a missing route is just None.
+func routeAfter(path: string): string {
+    return match routes.get(path) {
+        Some(page) => i"200 {$ page $}",
+        None => "404",
+    };
+}
+
+for (p in ["/", "/wp-admin", "/blog", "/.env"]) {
+    let before = routeBefore(p);
+    let after = routeAfter(p);
+    println(i"{$ p $}: {$ after $} (same as before: {$ before == after $})");
+}
+@@@END
+@@@ROW 3deb38df-e4ad-59b5-9794-653eec6101fa
+@@@LOUP_TOPIC a restart loop with backoff that resets after success
+@@@CHECK run
+@@@INSTRUCTION
+Implement a robust restart loop for a sandboxed plugin host: if the plugin's `run()` throws, restart it with a growing backoff (1, 2, 4 ticks), reset the backoff after a successful run, and stop restarting after 3 consecutive crashes.
+@@@EXPLANATION
+The loop catches the plugin's exception at one well-defined boundary, increments a consecutive-crash counter and doubles the backoff; a successful run resets both, so rare crashes over a long uptime never accumulate into a shutdown. After three crashes in a row the host stops trying and reports the last error. Ticks are simulated counters, so the example is deterministic.
+@@@CODE
+@mode(host.scripted)
+
+class PluginCrash : Exception {}
+
+func runPlugin(tick: int): string {
+    let crashTicks = [2, 6, 7, 9];
+    if (crashTicks.contains(tick)) {
+        throw PluginCrash(i"segfault-like failure at tick {$ tick $}");
+    }
+    return i"ok at tick {$ tick $}";
+}
+
+var tick = 0;
+var backoff = 1;
+var consecutive = 0;
+var lastError = "";
+while (consecutive < 3 and tick < 20) {
+    tick = tick + 1;
+    try {
+        println(runPlugin(tick));
+        consecutive = 0;
+        backoff = 1;
+    } catch (PluginCrash as e) {
+        consecutive = consecutive + 1;
+        lastError = e.message;
+        println(i"crash #{$ consecutive $}: restarting in {$ backoff $} tick(s)");
+        tick = tick + backoff - 1;
+        backoff = backoff * 2;
+    }
+}
+if (consecutive == 3) {
+    println(i"plugin disabled after 3 consecutive crashes; last: {$ lastError $}");
+}
+@@@END
+@@@ROW 4fde2f03-0619-5110-b2b9-471471705959
+@@@LOUP_TOPIC aggregated config validation from a declarative schema
+@@@CHECK run
+@@@INSTRUCTION
+Write a config validator for a reverse proxy driven by a declarative schema (key → rule), so reviewers can read the rules at a glance. It should report all violations at once in a single `ConfigInvalid` exception rather than failing on the first.
+@@@EXPLANATION
+The schema is a dict from key to a closure returning `Option[string]` (a problem description or `None`), which reads like a specification. The validator applies every rule, collects the problems, and throws one `ConfigInvalid` whose `problems` field lists them, so the operator fixes everything in one pass. Missing required keys are detected by the same loop through `get`.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+class ConfigInvalid : Exception {
+    pub let problems: list[string];
+
+    new(problems: list[string]) {
+        super(i"{$ problems.length() $} config problem(s)");
+        this.problems = problems;
+    }
+}
+
+let schema: dict[string, fn(string): Option[string]] = {
+    "listen": func(v: string): Option[string] {
+        return match parseInt(v) {
+            Ok(p) => if (p > 0 and p < 65536) { None } else { Some(i"port {$ p $} out of range") },
+            Err(e) => Some(e),
+        };
+    },
+    "upstream": func(v: string): Option[string] {
+        return if (v.startsWith("http://") or v.startsWith("https://")) {
+            None
+        } else {
+            Some("must be an http(s) URL")
+        };
+    },
+    "timeout_s": func(v: string): Option[string] {
+        return if (parseInt(v).is_ok()) { None } else { Some("must be an integer") };
+    },
+};
+
+func validate(cfg: dict[string, string]): void {
+    var problems: list[string] = [];
+    for (key in schema.keys()) {
+        let rule = schema[key];
+        match cfg.get(key) {
+            None => problems.push(i"{$ key $}: missing"),
+            Some(v) => match rule(v) {
+                Some(p) => problems.push(i"{$ key $}: {$ p $}"),
+                None => {},
+            },
+        }
+    }
+    if (problems.length() > 0) {
+        throw ConfigInvalid(problems);
+    }
+}
+
+for (cfg in [
+    {"listen": "8443", "upstream": "http://app:3000", "timeout_s": "30"},
+    {"listen": "99999", "upstream": "app:3000"}
+]) {
+    try {
+        validate(cfg);
+        println("config ok");
+    } catch (ConfigInvalid as e) {
+        println(e.message);
+        for (p in e.problems) {
+            println(i"  - {$ p $}");
+        }
+    }
+}
+@@@END
+@@@ROW 4fe25c02-41a6-57ce-b39a-7db8d8259139
+@@@LOUP_TOPIC ordering catch clauses from specific to general
+@@@CHECK run
+@@@INSTRUCTION
+Write a snippet for a code review of our sync client showing why the order of `catch` clauses matters: put the general clause first and the specific `RateLimited` handler (which should back off rather than fail) is never reached. Show the broken and fixed orderings side by side.
+@@@EXPLANATION
+Catch clauses are tried top to bottom and the first whose type matches wins; a clause for a base class also matches all its subclasses (§1-18.5). With `catch (SyncError as e)` first, a `RateLimited` (a `SyncError` subclass) is handled as a generic failure and the back-off logic below it is dead code. Ordering from most specific to most general fixes it; this also keeps the common transient case from going through the expensive generic path.
+@@@CODE
+@mode(host.scripted)
+
+class SyncError : Exception {}
+class RateLimited : SyncError {}
+
+func pushChanges(batch: int): void {
+    if (batch == 2) {
+        throw RateLimited("429 slow down, retry after 30s");
+    }
+    if (batch == 3) {
+        throw SyncError("409 conflict on file notes.md");
+    }
+}
+
+func broken(batch: int): string {
+    try {
+        pushChanges(batch);
+        return "synced";
+    } catch (SyncError as e) {
+        return i"failed: {$ e.message $}";
+    } catch (RateLimited as e) {
+        return "backing off";
+    }
+}
+
+func fixed(batch: int): string {
+    try {
+        pushChanges(batch);
+        return "synced";
+    } catch (RateLimited as e) {
+        return "backing off";
+    } catch (SyncError as e) {
+        return i"failed: {$ e.message $}";
+    }
+}
+
+for (b in [1, 2, 3]) {
+    println(i"batch {$ b $}: broken -> {$ broken(b) $} | fixed -> {$ fixed(b) $}");
+}
+@@@END
+@@@ROW 54df3f42-aaf2-5e8f-a747-ed633986af9f
+@@@LOUP_TOPIC field-level validation exceptions turned into 422 responses
+@@@CHECK run
+@@@INSTRUCTION
+Write idiomatic request validation for a high-traffic job-board API's "post a job" endpoint: each invalid field throws a `FieldInvalid` exception carrying the field name, and the endpoint wrapper turns it into a 422 response naming the field.
+@@@EXPLANATION
+A `FieldInvalid` class with a `field` property lets validators stay small and declarative: each throws with the field and reason. The endpoint wrapper catches only `FieldInvalid` and maps it to 422 with the field in the body, while other exceptions keep propagating to the server's generic 500 handler. Validation happens before any work, so a bad request costs only the checks.
+@@@CODE
+@mode(host.scripted)
+
+class FieldInvalid : Exception {
+    pub let field: string;
+
+    new(field: string, reason: string) {
+        super(reason);
+        this.field = field;
+    }
+}
+
+struct JobPost {
+    title: string;
+    salaryMin: int;
+    salaryMax: int;
+    remote: string;
+}
+
+func validate(p: JobPost): void {
+    if (p.title.trim().length() < 5) {
+        throw FieldInvalid("title", "must be at least 5 characters");
+    }
+    if (p.salaryMin > p.salaryMax) {
+        throw FieldInvalid("salaryMin", i"{$ p.salaryMin $} exceeds salaryMax {$ p.salaryMax $}");
+    }
+    if (p.remote != "yes" and p.remote != "no" and p.remote != "hybrid") {
+        throw FieldInvalid("remote", "must be yes, no or hybrid");
+    }
+}
+
+func postJob(p: JobPost): string {
+    try {
+        validate(p);
+        return i"201 created '{$ p.title $}'";
+    } catch (FieldInvalid as e) {
+        return i"422 {$ e.field $}: {$ e.message $}";
+    }
+}
+
+println(postJob(JobPost(title = "Backend Engineer", salaryMin = 60000, salaryMax = 80000, remote = "hybrid")));
+println(postJob(JobPost(title = "Dev", salaryMin = 1, salaryMax = 2, remote = "no")));
+println(postJob(JobPost(title = "Data Analyst", salaryMin = 90000, salaryMax = 70000, remote = "yes")));
+println(postJob(JobPost(title = "SRE on call", salaryMin = 1, salaryMax = 2, remote = "sometimes")));
+@@@END
+@@@ROW 5862bf24-3238-58d0-a36a-cfcb3742e2e8
+@@@LOUP_TOPIC shutdown hooks run in reverse before a fatal exit
+@@@CHECK run
+@@@EXPECT_EXIT 1
+@@@INSTRUCTION
+Implement fatal-error shutdown for a key-value store server: components register shutdown hooks as they start (WAL, listener, metrics), and when a fatal exception reaches the top, the hooks run in reverse registration order before the process exits with status 1.
+@@@EXPLANATION
+Hooks are closures pushed onto a list as each component starts. The top-level `catch` walks that list backwards, running each hook inside its own `try` so one failing hook cannot prevent the others, and then calls `exit(1)` so the supervisor still sees a failure status. Reverse order mirrors startup dependencies: the listener stops before the WAL is flushed.
+@@@CODE
+@mode(host.scripted)
+
+var hooks: list[(string, fn(): void)] = [];
+
+func startComponent(name: string): void {
+    println(i"start {$ name $}");
+    hooks.push((name, func(): void {
+        if (name == "metrics") {
+            throw RuntimeError("metrics endpoint already gone");
+        }
+        println(i"  stopped {$ name $}");
+    }));
+}
+
+func serve(): void {
+    startComponent("wal");
+    startComponent("listener");
+    startComponent("metrics");
+    throw RuntimeError("disk full while appending to WAL segment 17");
+}
+
+try {
+    serve();
+} catch (Exception as e) {
+    println(i"fatal: {$ e.message $}; shutting down");
+    var i = hooks.length() - 1;
+    while (i >= 0) {
+        let (name, hook) = hooks[i];
+        try {
+            hook();
+        } catch (Exception as h) {
+            println(i"  hook for {$ name $} failed: {$ h.message $}");
+        }
+        i = i - 1;
+    }
+    exit(1);
+}
+@@@END
+@@@ROW 7022667d-0230-52b2-a46d-3a5efc2baa19
+@@@LOUP_TOPIC precondition checks before spawning library worker threads
+@@@CHECK run
+@@@INSTRUCTION
+Write a low-level library function `parallelCrc(data, workers)` that splits a byte list across worker threads. It must reject invalid arguments (zero workers, more workers than bytes) with `ValueError` before any thread starts, and combine the partial checksums.
+@@@EXPLANATION
+Checking preconditions before spawning means a bad call fails immediately with a clear `ValueError` and leaves no threads running or half-computed state behind. After validation, each worker gets a contiguous slice (a copied list, so `Sendable`) and returns a partial sum; the caller combines them after `join()`. A failure inside a worker would still be rethrown by `join()`, but valid input never produces one.
+@@@CODE
+@mode(host.scripted)
+
+func partialSum(bytes: list[int]): int {
+    var s = 0;
+    for (b in bytes) {
+        s = (s + b) % 65521;
+    }
+    return s;
+}
+
+func parallelCrc(data: list[int], workers: int): int {
+    if (workers <= 0) {
+        throw ValueError(i"workers must be positive, got {$ workers $}");
+    }
+    if (workers > data.length()) {
+        throw ValueError(i"{$ workers $} workers for {$ data.length() $} bytes");
+    }
+    let chunk = (data.length() + workers - 1) / workers;
+    var handles: list[ThreadHandle[int]] = [];
+    var start = 0;
+    while (start < data.length()) {
+        let end = if (start + chunk < data.length()) { start + chunk } else { data.length() };
+        let slice = data.slice(start, end);
+        handles.push(Thread.spawnWith(func() => partialSum(slice)));
+        start = end;
+    }
+    var total = 0;
+    for (h in handles) {
+        total = (total + h.join()) % 65521;
+    }
+    return total;
+}
+
+let data = [10, 20, 30, 40, 50, 60, 70];
+println(i"crc with 3 workers: {$ parallelCrc(data, 3) $}");
+for (w in [0, 9]) {
+    try {
+        parallelCrc(data, w);
+    } catch (ValueError as e) {
+        println(i"rejected: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 7f7858a4-b199-56b8-9f81-08f1038e606b
+@@@LOUP_TOPIC fail-fast validation over a fixed section table
+@@@LIB_NAME sectable
+@@@CHECK run
+@@@INSTRUCTION
+Write a validator for a firmware image's section table on a RAM-starved bootloader: it must stop at the first invalid section and report its index, without collecting a list of all problems and without copying section data.
+@@@EXPLANATION
+When memory is the constraint, fail fast: the loop returns `Err` at the first invalid entry with just the index and a reason, so it uses constant extra memory regardless of the table size. The section table is a struct of two fixed `buffer[int, 8]` fields read in place; nothing is copied or accumulated. The bootloader code is a `@mode(portable)` library (§1-2.4.7), which is why storage is a fixed buffer rather than a list and why the error is a payload enum; the host harness builds a good and a bad table through the library's `add` and validates both.
+@@@LIB
+@mode(portable)
+
+pub enum SectionFault {
+    Overlap(index: int),
+    BeyondImage(index: int),
+    ZeroSize(index: int),
+    TableFull,
+}
+
+pub struct SectionTable {
+    pub var offset: buffer[int, 8];
+    pub var size: buffer[int, 8];
+    pub var count: int = 0;
+}
+
+pub func emptyTable(): SectionTable {
+    var o: buffer[int, 8];
+    var s: buffer[int, 8];
+    return SectionTable(offset = o, size = s);
+}
+
+pub func add(edits t: SectionTable, offset: int, size: int): Result[int, SectionFault] {
+    if (t.count == 8) {
+        return Err(SectionFault.TableFull);
+    }
+    t.offset[t.count] = offset;
+    t.size[t.count] = size;
+    t.count = t.count + 1;
+    return Ok(t.count);
+}
+
+pub func validateTable(t: SectionTable, imageSize: int): Result[int, SectionFault] {
+    var lastEnd = 0;
+    for (i in 0..t.count) {
+        let off = t.offset[i];
+        let sz = t.size[i];
+        if (sz == 0) {
+            return Err(SectionFault.ZeroSize(index = i));
+        }
+        if (off < lastEnd) {
+            return Err(SectionFault.Overlap(index = i));
+        }
+        if (off + sz > imageSize) {
+            return Err(SectionFault.BeyondImage(index = i));
+        }
+        lastEnd = off + sz;
+    }
+    return Ok(t.count);
+}
+@@@CODE
+@mode(host.scripted)
+
+from sectable import (SectionFault, SectionTable, emptyTable, add, validateTable);
+
+var good = emptyTable();
+add(edits: good, 0, 256);
+add(edits: good, 256, 1024);
+
+var bad = emptyTable();
+add(edits: bad, 0, 256);
+add(edits: bad, 200, 64);
+add(edits: bad, 9000, 0);
+
+println(repr(validateTable(good, 2048)));
+println(repr(validateTable(bad, 2048)));
+@@@END
+@@@ROW 9fd91ee3-3e6d-552d-8e6a-9657cdb24aea
+@@@LOUP_TOPIC reporting the first invalid UTF-8 byte compactly
+@@@CHECK run
+@@@INSTRUCTION
+Write a UTF-8 validator over a list of byte values for a systems-level text importer, returning either the number of code points or a small error struct with the offset and byte value of the first invalid byte.
+@@@EXPLANATION
+The validator walks the bytes once, using the lead byte to know how many continuation bytes must follow, and returns `Err(Utf8Error(offset, byte))` at the first violation: two ints, regardless of input size. Returning a struct instead of throwing keeps the importer's loop simple and lets it decide per file. All indexing is bounds-checked, so a truncated sequence at the end is detected explicitly rather than read past the buffer.
+@@@CODE
+@mode(host.scripted)
+
+struct Utf8Error {
+    offset: int;
+    byte: int;
+}
+
+func countCodePoints(bytes: list[int]): Result[int, Utf8Error] {
+    var i = 0;
+    var points = 0;
+    while (i < bytes.length()) {
+        let b = bytes[i];
+        let extra = if (b < 128) {
+            0
+        } else if (b >= 194 and b < 224) {
+            1
+        } else if (b >= 224 and b < 240) {
+            2
+        } else if (b >= 240 and b < 245) {
+            3
+        } else {
+            -1
+        };
+        if (extra < 0) {
+            return Err(Utf8Error(offset = i, byte = b));
+        }
+        for (k in 1..extra + 1) {
+            if (i + k >= bytes.length()) {
+                return Err(Utf8Error(offset = i + k, byte = -1));
+            }
+            let c = bytes[i + k];
+            if (c < 128 or c > 191) {
+                return Err(Utf8Error(offset = i + k, byte = c));
+            }
+        }
+        i = i + extra + 1;
+        points = points + 1;
+    }
+    return Ok(points);
+}
+
+let ok = [104, 195, 169, 108, 108, 111];
+let badLead = [104, 255, 105];
+let truncated = [226, 130];
+for (input in [ok, badLead, truncated]) {
+    match countCodePoints(input) {
+        Ok(n) => println(i"valid, {$ n $} code points"),
+        Err(e) => println(i"invalid byte {$ e.byte $} at offset {$ e.offset $}"),
+    }
+}
+@@@END
+@@@ROW a8db2167-f52c-55c8-83fc-c08c00b31a6a
+@@@LOUP_TOPIC aggregating several thread failures into one exception
+@@@CHECK run
+@@@INSTRUCTION
+Write a helper for a backup tool that verifies several archives on threads and, if any fail, throws one `VerificationFailed` exception that wraps all the individual failures (archive name plus message) rather than only the first.
+@@@EXPLANATION
+The helper joins every handle, catching each rethrown exception and recording the archive name with its message; only after all threads are joined does it throw a single `VerificationFailed` holding the list. It is a domain-specific counterpart of the spec's `ExceptionGroup` (§1-18.1), with typed members. Callers handle one exception type yet can still see every failure, which keeps the calling code maintainable.
+@@@CODE
+@mode(host.scripted)
+
+class VerificationFailed : Exception {
+    pub let failures: list[string];
+
+    new(failures: list[string]) {
+        super(i"{$ failures.length() $} archive(s) failed verification");
+        this.failures = failures;
+    }
+}
+
+func verify(name: string, blocks: list[int]): int {
+    for (b in blocks) {
+        if (b < 0) {
+            throw RuntimeError(i"block checksum mismatch ({$ b $})");
+        }
+    }
+    return blocks.length();
+}
+
+func verifyAll(archives: list[(string, list[int])]): int {
+    var handles: list[(string, ThreadHandle[int])] = [];
+    for (a in archives) {
+        let (name, blocks) = a;
+        handles.push((name, Thread.spawnWith(func() => verify(name, blocks))));
+    }
+    var ok = 0;
+    var failures: list[string] = [];
+    for (pair in handles) {
+        let (name, h) = pair;
+        try {
+            ok = ok + h.join();
+        } catch (Exception as e) {
+            failures.push(i"{$ name $}: {$ e.message $}");
+        }
+    }
+    if (failures.length() > 0) {
+        throw VerificationFailed(failures);
+    }
+    return ok;
+}
+
+try {
+    verifyAll([("mon.tar", [1, 2]), ("tue.tar", [3, -7]), ("wed.tar", [4]), ("thu.tar", [-1])]);
+} catch (VerificationFailed as e) {
+    println(e.message);
+    for (f in e.failures) {
+        println(i"  {$ f $}");
+    }
+}
+@@@END

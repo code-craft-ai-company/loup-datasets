@@ -1,0 +1,1617 @@
+@@@ROW 03eb2d2d-ede1-516e-90d9-41c4a3946602
+@@@LOUP_TOPIC offloading a thread-safe C query function from async handlers
+@@@CHECK run
+@@@INSTRUCTION
+Show an imperative async example that wraps an embedded database's C `db_exec(sql)` (documented thread-safe in serialized mode): the binding carries `@unsafe("threadSafe: …")`, async handlers offload each statement with `spawnBlocking`, and negative return codes become exceptions.
+@@@EXPLANATION
+The thread-safety claim sits on the `extern native` declaration with its documentation reference, which is what permits concurrent offloaded calls (§2-3.5). A wrapper function owns the error convention: negative results become a `DbError` naming the statement and code, and the offloaded function converts that into a `Result`, so each awaited task yields a value or a reason rather than unwinding through the batch. Each handler starts its statements with `spawnBlocking` and awaits them in order. The declaration is real; a pure-Loup stand-in replaces the call, since SQLite is not linked here.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: db_exec is safe in SQLITE_CONFIG_SERIALIZED mode (sqlite docs, threadsafe.html)")
+extern native "sqlite3" func db_exec(sql: string): int32;
+class DbError : Exception {}
+
+func execStandIn(sql: string): int {
+    if (sql.startsWith("DROP")) {
+        return -8;
+    } # SQLITE_READONLY
+    return sql.length() % 5;
+}
+
+func exec(sql: string): int {
+    let rc = execStandIn(sql);
+    if (rc < 0) {
+        throw DbError(i"'{$ sql $}' failed with code {$ -rc $}");
+    }
+    return rc;
+}
+
+func execResult(sql: string): Result[int, string] {
+    try {
+        return Ok(exec(sql));
+    } catch (DbError as e) {
+        return Err(e.message);
+    }
+}
+
+async func handleBatch(stmts: list[string]): Task[void] {
+    var tasks: list[Task[Result[int, string]]] = [];
+    for (s in stmts) {
+        tasks.push(spawnBlocking(func() => execResult(s)));
+    }
+    for (i in 0..tasks.length()) {
+        match await tasks[i] {
+            Ok(rows) => {
+                println(i"{$ stmts[i] $} -> {$ rows $} rows");
+            }
+            Err(e) => {
+                println(i"error: {$ e $}");
+            }
+        }
+    }
+}
+
+async func main(): Task[void] {
+    await handleBatch(["UPDATE stock SET qty = qty - 1", "DROP TABLE audit", "INSERT INTO log VALUES (1)"]);
+}
+@@@END
+
+@@@ROW 060e62a9-8a01-5142-9ed5-87dd49ac647a
+@@@LOUP_TOPIC refactoring Mutex-guarded state into a synchronized class
+@@@CHECK run
+@@@INSTRUCTION
+Refactor, idiomatically, a multi-threaded order book that keeps its levels in a module-level `dict` guarded by a separate `Mutex[int]` "lock token": move the state into a `synchronized class`, and render the order-book snapshot with the lock released.
+@@@EXPLANATION
+A lock that is separate from the data it protects relies on every caller remembering to take it; a `synchronized class` makes the lock part of the object, so every `modifier` runs under it automatically and no caller can touch the levels unlocked. Rendering a snapshot is slow string work, so the method copies the levels into a local under the lock and formats them inside an `unsafe("…")` region that releases it (§3-2.4.14). The program updates the book from three threads and prints the snapshot.
+@@@CODE
+@mode(host.scripted)
+
+# Before (callers had to remember the lock):
+#   var levels: dict[int, int] = {};
+#   let LEVELS_LOCK: Mutex[int] = Mutex.new(0);
+synchronized class OrderBook implements Sendable {
+    var levels: dict[int, int] = {};
+
+    pub modifier func add(price: int, qty: int): void {
+        this.levels[price] = (this.levels.get(price) ?? 0) + qty;
+    }
+
+    pub modifier func snapshot(): string {
+        let copy = this.levels;
+        var text = "";
+        unsafe("formatting reads only the local copy; the lock is released meanwhile") {
+            var parts: list[string] = [];
+            for (p in [99, 100, 101]) {
+                parts.push(i"{$ p $}:{$ copy.get(p) ?? 0 $}");
+            }
+            text = parts.join(" ");
+        }
+        return text;
+    }
+}
+
+func trader(b: OrderBook, price: int): int {
+    for (i in 0..5) {
+        safe {
+            b.add(price, 10);
+        }
+    }
+    return price;
+}
+
+let book = OrderBook();
+var hs: list[ThreadHandle[int]] = [];
+for (p in [99, 100, 100]) {
+    hs.push(Thread.spawnWith(func() => trader(book, p)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+safe {
+    println(book.snapshot());
+}
+@@@END
+
+@@@ROW 072b3098-a487-50b2-b008-31ecc7ce14c8
+@@@LOUP_TOPIC per-task fixed chunk buffers in async uploads
+@@@CHECK run
+@@@INSTRUCTION
+Show a memory-efficient async uploader that sends a payload in 256-byte chunks: each task packs its chunk into its own fixed `buffer[uint8, 256]` instead of building lists, checks the chunk length first, and documents that check in an `unsafe("…")` region around the copy.
+@@@EXPLANATION
+A fixed-size buffer has a compile-time size and is reused for every chunk the task sends, so memory per task stays at 256 bytes regardless of payload size, and no buffer is shared between tasks. The copy loop is preceded by a length check, and the region's reason records it; indexing stays bounds-checked either way. The send step is an awaited stand-in for the network call. The program uploads a 600-byte payload in three chunks.
+@@@CODE
+@mode(host.scripted)
+
+class ChunkError : Exception {}
+
+async func sendChunk(buf: buffer[uint8, 256], n: int, seq: int): Task[int] {
+    var sum = 0;
+    for (i in 0..n) {
+        sum = (sum + (buf[i] as int)) % 65536;
+    }
+    println(i"chunk {$ seq $}: {$ n $} bytes, checksum {$ sum $}");
+    return n;
+}
+
+async func upload(payload: bytes): Task[int] {
+    var buf: buffer[uint8, 256];
+    var sent = 0;
+    var seq = 0;
+    while (sent < payload.length()) {
+        var n = payload.length() - sent;
+        if (n > 256) {
+            n = 256;
+        }
+        if (n <= 0) {
+            throw ChunkError("empty chunk");
+        }
+        unsafe("copy: n <= 256 was enforced just above") {
+            for (i in 0..n) {
+                buf[i] = payload[sent + i];
+            }
+        }
+        sent = sent + await sendChunk(buf, n, seq);
+        seq = seq + 1;
+    }
+    return sent;
+}
+
+var vals: list[int] = [];
+for (i in 0..600) {
+    vals.push(i % 251);
+}
+
+println(i"uploaded {$ await upload(bytesFromInts(vals)) $} bytes");
+@@@END
+
+@@@ROW 0996701e-a6ce-5fab-ab2f-9039db96d16d
+@@@LOUP_TOPIC verifying buffers were untouched while lent to C
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable async example that validates an escaping-borrow contract at run time: a buffer lent to a simulated C writer must not be modified by Loup code until the write completes, so the wrapper records a checksum at submission and verifies it at completion.
+@@@EXPLANATION
+The escaping-borrow acknowledgment says the buffer stays valid and unchanged while C may read it (§3-2.4.6). A cheap runtime check backs that claim in debug and staging builds: compute a checksum when the buffer is submitted, recompute it when the completion arrives, and fail loudly if they differ, which points at the code that mutated the buffer too early. The program submits two buffers, one of which is modified before its completion.
+@@@CODE
+@mode(host.scripted)
+
+class BorrowViolated : Exception {}
+
+func checksum(b: list[int]): int {
+    var s = 0;
+    for (x in b) {
+        s = (s * 31 + x) % 1000003;
+    }
+    return s;
+}
+
+class PendingWrite {
+    pub var data: list[int];
+    pub let expected: int;
+
+    new(data: list[int]) {
+        this.data = data;
+        this.expected = checksum(data);
+    }
+}
+
+async func complete(w: PendingWrite, name: string): Task[string] {
+    if (checksum(w.data) != w.expected) {
+        throw BorrowViolated(i"{$ name $} changed while lent to C");
+    }
+    return i"{$ name $}: write completed, {$ w.data.length() $} bytes intact";
+}
+
+let a = PendingWrite([1, 2, 3, 4]);
+let b = PendingWrite([9, 9, 9]);
+safe {
+    b.data[0] = 0;
+} # bug: mutated before its completion
+for (pair in [(a, "buffer A"), (b, "buffer B")]) {
+    try {
+        println(await complete(pair.0, pair.1));
+    } catch (BorrowViolated as e) {
+        println(i"contract violated: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW 15bc41b7-ecdc-5e5d-9602-3fc6bf082d3a
+@@@LOUP_TOPIC safe pin types over hidden register access
+@@@CHECK run
+@@@INSTRUCTION
+Design a safe GPIO layer for embedded firmware: a `Pin` value can only be created through a validating constructor (port A–C, pin 0–15), and only the two functions that touch the port registers carry `@unsafe("mmio: …")`. Show the design with a host-runnable demo.
+@@@EXPLANATION
+The validating constructor returns `Result[Pin, int]`, so an invalid pin is rejected once, at the edge, and every `Pin` value afterwards is known to be in range; the register functions then rely on that invariant, which their `@unsafe("mmio: …")` reasons cite. Application code only handles `Pin` values and never sees addresses. The address computation is ordinary code, which the program's `main`, run on the host as the compile check, prints; the register-writing functions compile but are not called off-device.
+@@@CODE
+@mode(freestanding)
+
+struct Pin {
+    var port: int = 0
+    var num: int = 0
+}
+
+const GPIO_BASE = 0x4001_0800
+const PORT_STRIDE = 0x400
+
+func makePin(port: int, num: int): Result[Pin, int] {
+    if (port < 0 or port > 2) { return Err(1) }
+    if (num < 0 or num > 15) { return Err(2) }
+    return Ok(Pin(port = port, num = num))
+}
+
+func odrAddress(p: Pin): int { return GPIO_BASE + p.port * PORT_STRIDE + 0x0C }
+
+@unsafe("mmio: p came from makePin, so port and num are in range; ODR is read-modify-write by this core only")
+func setHigh(p: Pin): void {
+    let odr = Volatile[uint32, Little].at(odrAddress(p) as uint)
+    odr.write((odr.read() as uint32) | (1u32 << (p.num as uint32)))
+}
+
+func main(): void {
+    match makePin(1, 13) {
+        Ok(p) => { println(odrAddress(p)) }
+        Err(code) => { println(code) }
+    }
+    match makePin(3, 1) {
+        Ok(p) => { println(odrAddress(p)) }
+        Err(code) => { println(code) }
+    }
+}
+@@@END
+
+@@@ROW 1eb62e28-f815-58fa-b208-d65301eb3483
+@@@LOUP_TOPIC per-thread trace logs merged after join
+@@@CHECK run
+@@@INSTRUCTION
+Show a scalable way to debug a multi-threaded importer that crosses into native code: each worker records its own trace entries (with the reason of the unsafe region it passed through) in a local list, and the main thread merges the traces after `join`, so tracing adds no shared state or locks.
+@@@EXPLANATION
+A shared trace log would need a lock and would change the timing of the bug being traced; per-thread lists avoid both, since each worker owns its list and returns it as its result. The main thread joins the workers and merges the traces by sequence number to read them in a stable order. Recording the region's reason in each entry ties every trace line to the specific claim that was relied on at that point. The program runs three workers and prints the merged trace.
+@@@CODE
+@mode(host.scripted)
+
+func importRows(worker: int, rows: list[int]): list[string] {
+    var trace: list[string] = [];
+    for (i in 0..rows.length()) {
+        var parsed = 0;
+        unsafe("native: rows[i] was range-checked by the reader before handing over") {
+            parsed = rows[i] * 2;
+        }
+        trace.push(i"{$ i $}|w{$ worker $}|native: rows[i] range-checked|{$ parsed $}");
+    }
+    return trace;
+}
+
+var hs: list[ThreadHandle[list[string]]] = [];
+for (w in 0..3) {
+    hs.push(Thread.spawnWith(func() => importRows(w, [w * 10 + 1, w * 10 + 2])));
+}
+
+var merged: list[string] = [];
+for (h in hs) {
+    for (e in h.join()) {
+        merged.push(e);
+    }
+}
+
+merged.sort(func(a: string, b: string) => a.compareTo(b));
+for (e in merged) {
+    println(e);
+}
+@@@END
+
+@@@ROW 2af04c21-9170-5e40-88b4-2a34674c4203
+@@@LOUP_TOPIC one-time lookup tables built under a startup claim
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable optimization for a CLI that converts colour names to RGB thousands of times per run: build the lookup table once at startup with a statement-level `@unsafe("init: …")` call, then use it read-only everywhere.
+@@@EXPLANATION
+Building the table once replaces repeated string comparisons with one dictionary lookup per conversion. The statement-level `@unsafe("init: …")` on the single build call records the assumption that makes the module-level table safe to read without locks: it is filled before anything else runs and never written again (§3-2.4.6). Keeping the build in one function and calling it as the first top-level statement makes that easy to verify. The program builds the table and converts 30,000 names, counting misses.
+@@@CODE
+@mode(host.scripted)
+
+var colours: dict[string, int] = {};
+
+func hexToInt(h: string): int {
+    var v = 0;
+    for (i in 0..h.byteLength()) {
+        let c = h.byteAt(i);
+        var d = -1;
+        if (c >= 48 and c <= 57) {
+            d = c - 48;
+        }
+        if (c >= 97 and c <= 102) {
+            d = c - 87;
+        }
+        if (d < 0) {
+            return -1;
+        }
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+func buildColours(): int {
+    let rows = ["black=000000", "white=ffffff", "red=ff0000", "teal=008080", "orange=ffa500"];
+    for (r in rows) {
+        let kv = r.split("=");
+        colours[kv[0]] = hexToInt(kv[1]);
+    }
+    return colours.length();
+}
+
+@unsafe("init: runs once, as the first top-level statement; colours is read-only afterwards")
+buildColours();
+let names = ["red", "teal", "mauve", "white", "orange", "black"];
+var total = 0;
+var misses = 0;
+for (i in 0..30000) {
+    match colours.get(names[i % 6]) {
+        Some(v) => { total = (total + v) % 1000000007; }
+        None => { misses = misses + 1; }
+    }
+}
+println(i"{$ colours.length() $} colours, 30000 lookups, {$ misses $} misses, checksum {$ total $}");
+@@@END
+
+@@@ROW 2d8e17d0-d9cf-54e4-b4e3-54e7f40a3ef3
+@@@LOUP_TOPIC named register helpers replacing scattered magic addresses
+@@@CHECK run
+@@@INSTRUCTION
+Concisely refactor freestanding code that writes `Volatile[uint32, Little].at(0x40011004)` and similar literal addresses in a dozen places into named offsets and one `@unsafe("mmio: …")` helper per register block.
+@@@EXPLANATION
+Literal addresses repeated across files hide which peripheral is being touched and make each write its own unchecked claim. Naming the base and offsets as constants and routing every write through one helper (`timerWrite(offset, value)`) carrying `@unsafe("mmio: …")` reduces the claims to one, and the offset constants document the register map. The program's `main`, run on the host as the compile check, prints the address arithmetic; the helper compiles but is not called off-device.
+@@@CODE
+@mode(freestanding)
+
+const TIM2_BASE = 0x4000_0000
+const TIM_CR1 = 0x00
+const TIM_PSC = 0x28
+const TIM_ARR = 0x2C
+
+func timerAddr(offset: int): int { return TIM2_BASE + offset }
+
+@unsafe("mmio: TIM2 registers; offsets come from the TIM_* constants above (RM0090 18.4)")
+func timerWrite(offset: int, v: uint32): void {
+    let r = Volatile[uint32, Little].at(timerAddr(offset) as uint)
+    r.write(v)
+}
+
+func main(): void {
+    println(timerAddr(TIM_PSC))
+    println(timerAddr(TIM_ARR))
+    println(timerAddr(TIM_CR1))
+}
+@@@END
+
+@@@ROW 36c55651-0fd0-574b-944e-0d30da993df8
+@@@LOUP_TOPIC Option results from a blocking C resolver in async code
+@@@CHECK run
+@@@INSTRUCTION
+Show an idiomatic async wrapper for a blocking C hostname resolver that returns 0 for "not found": the wrapper offloads the call with `spawnBlocking`, converts the result to `Option[string]`, and callers use `??` and `match` instead of checking magic values.
+@@@EXPLANATION
+Turning the C convention (0 for "not found") into `Option` at the wrapper means no caller ever compares against a magic number, and the "not found" case cannot be forgotten. The resolver is declared `@unsafe("threadSafe: …")`, which is what allows offloading it with `spawnBlocking` from several tasks (§2-3.5); a stand-in function replaces the call, since the C library is not linked here. The program resolves three hosts concurrently.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: res_lookup uses no static buffers (libres 2.x docs)")
+extern native "res" func res_lookup(host: string): uint32;
+
+func lookupStandIn(host: string): int {
+    if (host == "db.internal") {
+        return 0x0A000005;
+    }
+    if (host == "cache.internal") {
+        return 0x0A000009;
+    }
+    return 0;
+}
+
+func toDotted(ip: int): string {
+    return i"{$ (ip >> 24) & 255 $}.{$ (ip >> 16) & 255 $}.{$ (ip >> 8) & 255 $}.{$ ip & 255 $}";
+}
+
+func resolveBlocking(host: string): Option[string] {
+    let raw = lookupStandIn(host);
+    if (raw == 0) {
+        return None;
+    }
+    return Some(toDotted(raw));
+}
+
+async func main(): Task[void] {
+    let hosts = ["db.internal", "nope.internal", "cache.internal"];
+    var tasks: list[Task[Option[string]]] = [];
+    for (h in hosts) {
+        tasks.push(spawnBlocking(func() => resolveBlocking(h)));
+    }
+    for (i in 0..hosts.length()) {
+        match await tasks[i] {
+            Some(ip) => {
+                println(i"{$ hosts[i] $} -> {$ ip $}");
+            }
+            None => {
+                println(i"{$ hosts[i] $} -> not found, using fallback 127.0.0.1");
+            }
+        }
+    }
+}
+@@@END
+
+@@@ROW 3d126614-e6c6-5ba6-9a39-29cb5bb00727
+@@@LOUP_TOPIC index-based parsing instead of unsafe micro-optimizations
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable optimization for a CLI that sums a 200,000-number CSV column: instead of splitting into substrings, scan the line's bytes by index and accumulate digits, entirely in safe code, with no unsafe region needed for the speed-up.
+@@@EXPLANATION
+The expensive part of the naive version is allocating a substring for every field; scanning with `byteAt(i)` and building each number digit by digit avoids those allocations. The scan's indexing is bounds-checked and stays within `byteLength()`, so the optimization needs no unsafe assertion at all, which keeps it easy to maintain. Both versions are run on the same data and must agree. The program generates the column, sums it both ways, and prints the totals.
+@@@CODE
+@mode(host.scripted)
+
+func sumSplit(line: string): int {
+    var s = 0;
+    for (f in line.split(",")) {
+        s = s + f.toInt();
+    }
+    return s;
+}
+
+func sumScan(line: string): int {
+    var s = 0;
+    var cur = 0;
+    for (i in 0..line.byteLength()) {
+        let b = line.byteAt(i);
+        if (b == 44) {
+            s = s + cur;
+            cur = 0;
+        } else {
+            cur = cur * 10 + (b - 48);
+        }
+    }
+    return s + cur;
+}
+
+var parts: list[string] = [];
+for (i in 0..200000) {
+    parts.push(i"{$ i % 1000 $}");
+}
+
+let line = parts.join(",");
+let a = sumSplit(line);
+let b = sumScan(line);
+println(i"split: {$ a $}, scan: {$ b $}, agree: {$ a == b $}");
+@@@END
+
+@@@ROW 448139ad-9d75-5cfe-af0c-1f843e6bce5c
+@@@LOUP_TOPIC collecting partial results under a lock, merging outside
+@@@CHECK run
+@@@INSTRUCTION
+Show a performant map-reduce across worker threads where a `synchronized` collector only appends each shard's partial word counts under its lock, and the expensive merge runs afterwards in an `unsafe("…")` region over a local copy.
+@@@EXPLANATION
+Workers count words in their own shard (no shared state) and submit a partial `dict`; the collector's `submit` just appends under the instance lock, which is quick, so workers rarely wait. The merge walks every partial and is the slow step, so `merged()` copies the list of partials under the lock and merges inside an `unsafe("…")` region that releases it (§3-2.4.14). The program counts words in four shards on four threads.
+@@@CODE
+@mode(host.scripted)
+
+func countWords(text: string): dict[string, int] {
+    var d: dict[string, int] = {};
+    for (w in text.split(" ")) {
+        d[w] = (d.get(w) ?? 0) + 1;
+    }
+    return d;
+}
+
+synchronized class Collector implements Sendable {
+    var partials: list[dict[string, int]] = [];
+
+    pub modifier func submit(p: dict[string, int]): void {
+        this.partials.push(p);
+    }
+
+    pub modifier func merged(): dict[string, int] {
+        let parts = this.partials;
+        var total: dict[string, int] = {};
+        unsafe("merge reads only the local copy of the partials") {
+            for (p in parts) {
+                for (k in p.keys()) {
+                    total[k] = (total.get(k) ?? 0) + p[k];
+                }
+            }
+        }
+        return total;
+    }
+}
+
+func worker(c: Collector, shard: string): int {
+    let p = countWords(shard);
+    safe {
+        c.submit(p);
+    }
+    return p.length();
+}
+
+let c = Collector();
+let shards = ["to be or not", "to be is to do", "do be do", "or not"];
+var hs: list[ThreadHandle[int]] = [];
+for (s in shards) {
+    hs.push(Thread.spawnWith(func() => worker(c, s)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+var m: dict[string, int] = {};
+safe {
+    m = c.merged();
+}
+
+for (w in ["to", "be", "do", "or", "not", "is"]) {
+    println(i"{$ w $}: {$ m.get(w) ?? 0 $}");
+}
+@@@END
+
+@@@ROW 551f305e-ca90-51ae-9d7e-ee29c1d3c6c7
+@@@LOUP_TOPIC batching records into one buffer per native call
+@@@CHECK run
+@@@INSTRUCTION
+Show how a production metrics exporter serializes 1,000 samples into one `bytes` blob and crosses into a C sink once per batch (declared `extern native "sink" func sink_write(blob: bytes): int32`), instead of one native call per sample.
+@@@EXPLANATION
+Every native call has a fixed boundary cost (argument marshalling, checks), so sending one batch blob amortizes it across all samples; `bytes` crosses `extern native` as an immutable buffer, so the C side cannot change Loup's copy. The encoder writes each sample as a 4-byte id and a 4-byte value, little-endian, into a list that becomes the blob. The declaration is real; a stand-in replaces the call, since the C sink is not linked here, and counts calls and bytes.
+@@@CODE
+@mode(host.native)
+
+extern native "sink" func sink_write(blob: bytes): int32;
+var sinkCalls: int = 0;
+var sinkBytes: int = 0;
+
+# stands in for sink_write where the C sink is not linked
+func sinkWriteStandIn(blob: bytes): int {
+    sinkCalls = sinkCalls + 1;
+    sinkBytes = sinkBytes + blob.length();
+    return 0;
+}
+
+func encodeBatch(ids: list[int], vals: list[int]): bytes {
+    var out: list[int] = [];
+    for (i in 0..ids.length()) {
+        for (k in 0..4) {
+            out.push((ids[i] >> (8 * k)) & 0xFF);
+        }
+        for (k in 0..4) {
+            out.push((vals[i] >> (8 * k)) & 0xFF);
+        }
+    }
+    return bytesFromInts(out);
+}
+
+func main(): void {
+    var ids: list[int] = [];
+    var vals: list[int] = [];
+    for (i in 0..1000) {
+        ids.push(i % 50);
+        vals.push(i * 3);
+    }
+    for (start in [0, 500]) {
+        let blob = encodeBatch(ids.slice(start, start + 500), vals.slice(start, start + 500));
+        sinkWriteStandIn(blob);
+    }
+    println(i"{$ ids.length() $} samples sent in {$ sinkCalls $} native calls, {$ sinkBytes $} bytes");
+}
+@@@END
+
+@@@ROW 5e2e4658-e252-54ee-962f-4d966f55bc9d
+@@@LOUP_TOPIC with blocks managing C temporary files
+@@@CHECK run
+@@@INSTRUCTION
+Concisely show a library helper that manages a C-created temporary file (`tmp_create` returns a handle, `tmp_remove` deletes it) with `with` and `Closeable`, so the file is removed on every path, including errors.
+@@@EXPLANATION
+The wrapper class turns "remember to delete the temp file" into a structural guarantee: `with` calls `close()` on every exit, and `close()` is idempotent so a later `finalize` cannot remove it twice. Callers get an ordinary object with Loup methods and never handle the native handle. The C calls are simulated with a log so the script runs.
+@@@CODE
+@mode(host.scripted)
+
+var removed: list[string] = [];
+
+class TempFile implements Closeable {
+    pub let path: string;
+    var live: bool = true;
+
+    new(tag: string) {
+        this.path = i"/tmp/{$ tag $}.part";
+    } # native: tmp_create(tag)
+
+    pub modifier func close(): void {
+        if (this.live) {
+            this.live = false;
+            removed.push(this.path); # native: tmp_remove(handle)
+        }
+    }
+}
+
+func convert(tag: string, fail: bool): string {
+    with (t = TempFile(tag)) {
+        if (fail) {
+            throw ValueError(i"{$ tag $}: conversion failed");
+        }
+    }
+    return i"{$ tag $}: converted";
+}
+
+println(convert("a", false));
+try {
+    convert("b", true);
+} catch (ValueError as e) {
+    println(e.message);
+}
+
+println(i"removed: {$ removed $}");
+@@@END
+
+@@@ROW 6320625c-d215-594d-8603-40a9898d089d
+@@@LOUP_TOPIC distrusting counts reported by C callbacks
+@@@CHECK run
+@@@INSTRUCTION
+Show a robust library wrapper that validates what a C decoder reports back: the C function returns a sample count and fills a buffer, and the wrapper refuses counts that are negative or larger than the buffer it supplied, instead of trusting them.
+@@@EXPLANATION
+A count returned by C is unchecked input: a bug or a malformed file can make the decoder report more samples than it wrote. The wrapper compares the reported count against the capacity it passed in and returns `Err` for impossible values, so callers never index past the real data; for valid counts it returns only that prefix. Treating the boundary as untrusted is what keeps an unchecked native result from becoming a Loup indexing error far away. The decoder is simulated.
+@@@CODE
+@mode(host.scripted)
+
+func decodeStandIn(frame: int, edits out: list[int]): int {
+    for (i in 0..out.length()) {
+        out[i] = frame * 10 + i;
+    }
+    if (frame == 2) {
+        return 900;
+    } # buggy decoder over-reports
+    if (frame == 3) {
+        return -1;
+    }
+    return 4;
+}
+
+func decodeFrame(frame: int): Result[list[int], string] {
+    var buf: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let n = decodeStandIn(frame, edits: buf);
+    if (n < 0) {
+        return Err(i"frame {$ frame $}: decoder error {$ n $}");
+    }
+    if (n > buf.length()) {
+        return Err(i"frame {$ frame $}: reported {$ n $} samples, buffer holds {$ buf.length() $}");
+    }
+    return Ok(buf.slice(0, n));
+}
+
+for (f in [1, 2, 3]) {
+    match decodeFrame(f) {
+        Ok(s) => {
+            println(i"frame {$ f $}: {$ s $}");
+        }
+        Err(e) => {
+            println(i"refused: {$ e $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 6d96f2dd-5f6e-54cf-90a5-e95261abf42a
+@@@LOUP_TOPIC sniffing file headers into small fixed buffers
+@@@CHECK run
+@@@INSTRUCTION
+Show an async upload validator that checks each file's type from its first 8 bytes only, copied into a fixed `buffer[uint8, 8]`, so validating thousands of uploads concurrently costs 8 bytes of buffer per task rather than the whole file.
+@@@EXPLANATION
+File types are recognisable from a few magic bytes, so each validation task copies at most 8 bytes into a fixed stack-like buffer and compares them; the rest of the upload is never touched. The copy is bounded by `min(8, length)`, so short uploads are handled without special cases, and all indexing is checked. Tasks are independent and awaited in order. The program validates four uploads.
+@@@CODE
+@mode(host.scripted)
+
+func sniff(head: buffer[uint8, 8], n: int): string {
+    if (n >= 8 and (head[0] as int) == 0x89 and (head[1] as int) == 0x50
+            and (head[2] as int) == 0x4E and (head[3] as int) == 0x47) {
+        return "png";
+    }
+    if (n >= 3 and (head[0] as int) == 0xFF and (head[1] as int) == 0xD8 and (head[2] as int) == 0xFF) {
+        return "jpeg";
+    }
+    if (n >= 4 and (head[0] as int) == 0x25 and (head[1] as int) == 0x50
+            and (head[2] as int) == 0x44 and (head[3] as int) == 0x46) {
+        return "pdf";
+    }
+    return "rejected";
+}
+
+async func validate(name: string, data: bytes): Task[string] {
+    var head: buffer[uint8, 8];
+    var n = data.length();
+    if (n > 8) {
+        n = 8;
+    }
+    for (i in 0..n) {
+        head[i] = data[i];
+    }
+    return i"{$ name $}: {$ sniff(head, n) $}";
+}
+
+let uploads = [("logo", bytesFromInts([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0])),
+               ("photo", bytesFromInts([0xFF, 0xD8, 0xFF, 0xE0])),
+               ("invoice", bytesFromInts([0x25, 0x50, 0x44, 0x46, 0x2D, 0x31])),
+               ("script", bytesFromInts([0x23, 0x21]))];
+for (u in uploads) {
+    println(await validate(u.0, u.1));
+}
+@@@END
+
+@@@ROW 940a6ceb-0440-5e8b-8fee-6579968fd5fe
+@@@LOUP_TOPIC CRC-protected configuration records for flash
+@@@CHECK run
+@@@INSTRUCTION
+Show a safe way for embedded firmware to serialize its configuration (sample rate, gain, device id) into a 12-byte record with a CRC-8 for storage in flash, where only the flash-program step is an `@unsafe("mmio: …")` function.
+@@@EXPLANATION
+The record layout is explicit: fixed offsets, little-endian fields and a CRC-8 over the payload in the last byte, so a corrupted or half-written record is detected at boot instead of being loaded. Serialization, CRC and verification are plain functions over a stack buffer and run on the host; programming the flash is the only hardware step and carries the claim. The program's `main`, run on the host as the compile check, serializes a configuration, verifies it, then flips one bit and verifies again; the flash function compiles but is not called off-device.
+@@@CODE
+@mode(freestanding)
+
+const FLASH_CFG: uint = 0x0801_F800
+
+func crc8(b: buffer[uint8, 12], n: int): int {
+    var c = 0
+    for (i in 0..n) {
+        c = c ^ (b[i] as int)
+        for (k in 0..8) {
+            if ((c & 0x80) != 0) { c = ((c << 1) ^ 0x07) & 0xFF } else { c = (c << 1) & 0xFF }
+        }
+    }
+    return c
+}
+
+func serialize(b: buffer[uint8, 12], rate: int, gain: int, id: int): void {
+    b[0] = (rate & 0xFF) as uint8
+    b[1] = ((rate >> 8) & 0xFF) as uint8
+    b[2] = (gain & 0xFF) as uint8
+    for (k in 0..4) { b[3 + k] = ((id >> (8 * k)) & 0xFF) as uint8 }
+    for (k in 7..11) { b[k] = 0u8 }
+    b[11] = crc8(b, 11) as uint8
+}
+
+@unsafe("mmio: flash controller unlocked and the config page erased by the caller")
+func programConfig(b: buffer[uint8, 12]): void {
+    unsafe("overlay: config page at FLASH_CFG (linker script region CFG)") {
+        var page: buffer[uint8, 12] = FLASH_CFG
+        for (i in 0..12) { page[i] = b[i] }
+    }
+}
+
+func main(): void {
+    onstack var rec: buffer[uint8, 12];
+    serialize(rec, 8000, 12, 305419896)
+    println(crc8(rec, 11) == (rec[11] as int))
+    rec[2] = (rec[2] as int ^ 0x04) as uint8
+    println(crc8(rec, 11) == (rec[11] as int))
+}
+@@@END
+
+@@@ROW a55f083d-13d0-52d3-83db-4010dc4938b0
+@@@LOUP_TOPIC a byte-patching CLI built only from checked operations
+@@@CHECK run
+@@@HOST_SIDE A workstation CLI that patches firmware image files before flashing.
+@@@INSTRUCTION
+Implement a small workstation `hexpatch`-style CLI command that applies `offset:byte` patches to a firmware image held in memory, entirely with checked operations: out-of-range offsets and non-byte values are rejected with clear messages, and no unsafe region is needed.
+@@@EXPLANATION
+Each patch is parsed and validated before it is applied: the offset must be inside the image and the value must fit in a byte, which the program checks explicitly to give a precise message. Because list indexing and `as` conversions are checked anyway, even a missed check would surface as an exception rather than corrupting memory; no part of this needs an unsafe assertion. Valid patches are applied in order and the result is printed as hex. The program applies five patch specs, three of them invalid.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+class PatchError : Exception {}
+
+func hexToInt(h: string): int {
+    var v = 0;
+    for (i in 0..h.byteLength()) {
+        let c = h.byteAt(i);
+        var d = -1;
+        if (c >= 48 and c <= 57) {
+            d = c - 48;
+        }
+        if (c >= 97 and c <= 102) {
+            d = c - 87;
+        }
+        if (d < 0) {
+            return -1;
+        }
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+func applyPatch(img: list[int], spec: string): list[int] {
+    let parts = spec.split(":");
+    if (parts.length() != 2) {
+        throw PatchError(i"'{$ spec $}': expected offset:byte");
+    }
+    let off = parseInt(parts[0]).unwrap_or(-1);
+    let v = hexToInt(parts[1]);
+    if (off < 0 or off >= img.length()) {
+        throw PatchError(i"'{$ spec $}': offset outside {$ img.length() $}-byte image");
+    }
+    if (v < 0 or v > 255) {
+        throw PatchError(i"'{$ spec $}': value is not a hex byte");
+    }
+    var out = img;
+    out[off] = v;
+    return out;
+}
+
+var img = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+for (spec in ["2:ff", "9:01", "4:1ff", "x1:05", "0:7e"]) {
+    try {
+        img = applyPatch(img, spec);
+    } catch (PatchError as e) {
+        println(i"skipped {$ e.message $}");
+    }
+}
+
+println(bytesFromInts(img).toHex());
+@@@END
+
+@@@ROW a60de81e-772e-5bf0-b881-8356d8273981
+@@@LOUP_TOPIC drivers that declare their unsafe claims for audit
+@@@CHECK run
+@@@INSTRUCTION
+Design an extensible driver framework for a systems project where every driver implements `Driver` with `probe()`, `start()` and `unsafeClaims(): list[string]`, so the boot log can list exactly which unchecked assumptions each loaded driver relies on.
+@@@EXPLANATION
+The compiler records every claim as an `@unsafe` reason in the source (§3-2.4.6), but a running system benefits from knowing which claims are active; having each driver return its reasons from `unsafeClaims()` makes the boot log an audit of the loaded configuration. New drivers implement the interface and the framework needs no change; a driver with no claims returns an empty list, which is itself useful information. The program probes three drivers and prints the boot log.
+@@@CODE
+@mode(host.scripted)
+
+interface Driver {
+    func name(): string;
+    func probe(): bool;
+    func unsafeClaims(): list[string];
+}
+
+class UartDriver implements Driver {
+    pub func name(): string {
+        return "uart0";
+    }
+
+    pub func probe(): bool {
+        return true;
+    }
+
+    pub func unsafeClaims(): list[string] {
+        return ["overlay: UART0 registers at 0x4000C000"];
+    }
+}
+
+class DmaDriver implements Driver {
+    pub func name(): string {
+        return "dma1";
+    }
+
+    pub func probe(): bool {
+        return true;
+    }
+
+    pub func unsafeClaims(): list[string] {
+        return ["mmio: DMA1 control block", "escapingBorrow: descriptor buffers live until transfer completes"];
+    }
+}
+
+class SoftTimer implements Driver {
+    pub func name(): string {
+        return "soft-timer";
+    }
+
+    pub func probe(): bool {
+        return true;
+    }
+
+    pub func unsafeClaims(): list[string] {
+        return [];
+    }
+}
+
+let drivers: list[Driver] = [UartDriver(), DmaDriver(), SoftTimer()];
+var total = 0;
+for (d in drivers) {
+    if (not d.probe()) {
+        continue;
+    }
+    let claims = d.unsafeClaims();
+    total = total + claims.length();
+    println(i"{$ d.name() $}: {$ claims.length() $} unsafe claim(s)");
+    for (c in claims) {
+        println(i"    {$ c $}");
+    }
+}
+
+println(i"boot audit: {$ total $} active claims");
+@@@END
+
+@@@ROW b72ffbd5-dd83-5d04-a9bb-ca80926bf4e8
+@@@LOUP_TOPIC startup cross-checks before enabling a native fast path
+@@@CHECK run
+@@@INSTRUCTION
+Show how a production service manages an optional native fast path (a C SIMD checksum) safely: at startup it runs both the native path and the pure-Loup path on sample inputs and enables the native one only if they agree.
+@@@EXPLANATION
+A native fast path carries claims the compiler cannot check, so the service keeps a pure-Loup implementation as the reference and cross-checks at startup: same inputs, same results, or the native path stays disabled and a warning is logged. The decision is a single flag set once, so the hot path is a simple branch. This makes a broken native build degrade to slower but correct behaviour instead of wrong results. The native function is simulated with a deliberately different variant to show the fallback.
+@@@CODE
+@mode(host.scripted)
+
+func checksumLoup(data: list[int]): int {
+    var a = 1;
+    var b = 0;
+    for (x in data) {
+        a = (a + x) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+func checksumNativeStandIn(data: list[int], buggy: bool): int {
+    let r = checksumLoup(data);
+    return if (buggy and data.length() > 3) {
+        r ^ 1
+    } else {
+        r
+    };
+}
+
+func enableNative(buggy: bool): bool {
+    let samples = [[1, 2, 3], [255, 0, 255, 0, 7], [9, 9, 9, 9, 9, 9, 9]];
+    for (s in samples) {
+        if (checksumNativeStandIn(s, buggy) != checksumLoup(s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+for (buggy in [false, true]) {
+    let useNative = enableNative(buggy);
+    let path = if (useNative) {
+        "native fast path"
+    } else {
+        "pure-Loup fallback (native disagreed)"
+    };
+    println(i"build with buggy native = {$ buggy $}: using {$ path $}");
+}
+@@@END
+
+@@@ROW b92e7c48-ac4b-512f-b109-43d54c575c1b
+@@@LOUP_TOPIC replacing a sendable singleton with per-worker instances
+@@@CHECK run
+@@@INSTRUCTION
+Refactor an extensible multi-threaded tokenizer service that shares one global `Tokenizer` marked `@unsafe("sendable: …")` (it has a mutable cache) into one tokenizer per worker thread, so no unsafe claim is needed and new tokenizer kinds can be plugged in per worker.
+@@@EXPLANATION
+A mutable cache in a shared object makes any `sendable:` claim false the moment two threads use it. Giving each worker its own instance removes the sharing entirely: whatever state a tokenizer keeps is per worker, no claim or lock is needed, and the instance is created inside the worker from a factory chosen by name, so new tokenizer kinds are added to the factory without touching the workers. The program runs two workers with different tokenizer kinds.
+@@@CODE
+@mode(host.scripted)
+
+# Before: @unsafe("sendable: cache writes are rare") class Tokenizer { var cache: dict[...] }  shared by all threads
+interface Tokenizer {
+    func tokens(text: string): list[string];
+}
+
+class WhitespaceTokenizer implements Tokenizer {
+    pub func tokens(text: string): list[string] {
+        return text.split(" ");
+    }
+}
+
+class CharTokenizer implements Tokenizer {
+    pub func tokens(text: string): list[string] {
+        var out: list[string] = [];
+        for (i in 0..text.length()) {
+            out.push(text.substring(i, i + 1));
+        }
+        return out;
+    }
+}
+
+func makeTokenizer(kind: string): Tokenizer {
+    if (kind == "char") {
+        return CharTokenizer();
+    }
+    return WhitespaceTokenizer();
+}
+
+func worker(kind: string, docs: list[string]): string {
+    let t = makeTokenizer(kind); # owned by this worker only
+    var n = 0;
+    for (d in docs) {
+        n = n + t.tokens(d).length();
+    }
+    return i"{$ kind $} worker: {$ n $} tokens";
+}
+
+let docs = ["memory safe code", "no shared cache"];
+let a = Thread.spawnWith(func() => worker("whitespace", docs));
+let b = Thread.spawnWith(func() => worker("char", docs));
+println(a.join());
+println(b.join());
+@@@END
+
+@@@ROW caff3b09-fe86-554f-89d2-0d51115cce79
+@@@LOUP_TOPIC splitting one synchronized object to reduce contention
+@@@CHECK run
+@@@INSTRUCTION
+Show how to debug and fix contention in a multi-threaded rate tracker where one `synchronized class` guards both per-user counters and a global audit list: count operations per concern, then split it into two synchronized objects so the two kinds of work no longer share a lock.
+@@@EXPLANATION
+A single synchronized object serializes every method, even when two methods touch unrelated fields; counting how many calls go to each concern shows how much unrelated work was waiting on the same lock. Splitting the class into `UserCounters` and `AuditLog`, each synchronized, gives each concern its own lock, so counter updates no longer wait behind audit appends. No unsafe region is needed for this fix. The program runs the split version from four threads and prints the per-object operation counts.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class UserCounters implements Sendable {
+    var hits: dict[string, int] = {};
+    var ops: int = 0;
+
+    pub modifier func hit(user: string): void {
+        this.hits[user] = (this.hits.get(user) ?? 0) + 1;
+        this.ops = this.ops + 1;
+    }
+
+    pub modifier func stats(): string {
+        return i"{$ this.ops $} ops, {$ this.hits.length() $} users";
+    }
+}
+
+synchronized class AuditLog implements Sendable {
+    var entries: list[string] = [];
+
+    pub modifier func add(e: string): void {
+        this.entries.push(e);
+    }
+
+    pub modifier func stats(): string {
+        return i"{$ this.entries.length() $} entries";
+    }
+}
+
+func traffic(c: UserCounters, a: AuditLog, id: int): int {
+    for (i in 0..20) {
+        safe {
+            c.hit(i"user{$ i % 5 $}");
+            if (i % 10 == 0) {
+                a.add(i"t{$ id $} checkpoint {$ i $}");
+            }
+        }
+    }
+    return id;
+}
+
+let c = UserCounters();
+let a = AuditLog();
+var hs: list[ThreadHandle[int]] = [];
+for (t in 0..4) {
+    hs.push(Thread.spawnWith(func() => traffic(c, a, t)));
+}
+
+for (h in hs) {
+    h.join();
+}
+
+safe {
+    println(i"counters lock: {$ c.stats() $}; audit lock: {$ a.stats() $}");
+}
+@@@END
+
+@@@ROW d7f78fc9-6b07-542d-98f8-01cdc1a348af
+@@@LOUP_TOPIC declared limits for native handle pools
+@@@CHECK run
+@@@INSTRUCTION
+Show a declarative way for a systems daemon to manage native handle budgets: a table declares the maximum number of open handles per kind (sockets, files, GPU contexts), and one manager enforces it when wrappers are opened and closed.
+@@@EXPLANATION
+Native handles are a finite resource that ARC does not track, so the daemon declares its budgets as data and routes every open and close through one manager, which refuses an open that would exceed the budget with a message naming the kind. Because the limits are a table, changing a budget or adding a kind is a data change. The manager is the only place that counts, so the totals are always consistent. The program opens handles until one kind hits its limit, closes one, and opens again.
+@@@CODE
+@mode(host.scripted)
+
+let LIMITS: dict[string, int] = {"socket": 3, "file": 2, "gpu": 1};
+
+class HandleManager {
+    var open: dict[string, int] = {};
+
+    pub modifier func acquire(kind: string): Result[int, string] {
+        let limit = LIMITS.get(kind) ?? 0;
+        let n = this.open.get(kind) ?? 0;
+        if (n >= limit) {
+            return Err(i"{$ kind $} budget of {$ limit $} exhausted");
+        }
+        this.open[kind] = n + 1;
+        return Ok(n + 1);
+    }
+
+    pub modifier func release(kind: string): void {
+        this.open[kind] = (this.open.get(kind) ?? 1) - 1;
+    }
+}
+
+let m = HandleManager();
+safe {
+    for (k in ["gpu", "file", "file", "file", "gpu"]) {
+        match m.acquire(k) {
+            Ok(n) => {
+                println(i"opened {$ k $} #{$ n $}");
+            }
+            Err(e) => {
+                println(i"refused: {$ e $}");
+            }
+        }
+    }
+    m.release("gpu");
+    match m.acquire("gpu") {
+        Ok(n) => {
+            println(i"after release: opened gpu #{$ n $}");
+        }
+        Err(e) => {
+            println(e);
+        }
+    }
+}
+@@@END
+
+@@@ROW d84c1bc0-240d-58dc-90ac-53e8cf983296
+@@@LOUP_TOPIC hardware CRC units with a software fallback
+@@@CHECK run
+@@@INSTRUCTION
+Imperatively wrap a microcontroller's hardware CRC-32 unit for a firmware updater with 2 KB of free RAM: the register-level routine is an `@unsafe("mmio: …")` function, and a table-free software CRC-32 serves as the fallback and the reference used to test the wrapper on the host.
+@@@EXPLANATION
+The hardware routine feeds words to the CRC data register and reads the result, which only works on the device and is marked with its register claim. The software version computes the same CRC-32 bit by bit without a lookup table, which costs no RAM, and doubles as the reference when the hardware path is tested on the board. Both operate on a fixed stack buffer. The program's `main`, run on the host as the compile check, computes the CRC-32 of "123456789", whose standard check value is 0xCBF43926 (3421780262); the hardware function compiles but is not called off-device.
+@@@CODE
+@mode(freestanding)
+
+const CRC_DR: uint = 0x4002_3000
+
+func crc32Soft(b: buffer[uint8, 16], n: int): int {
+    var c = 0xFFFFFFFF
+    for (i in 0..n) {
+        c = c ^ (b[i] as int)
+        for (k in 0..8) {
+            if ((c & 1) != 0) { c = (c >> 1) ^ 0xEDB88320 } else { c = c >> 1 }
+        }
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+@unsafe("mmio: CRC unit clocked and reset by the caller; data register at CRC_DR")
+func crc32Hw(b: buffer[uint8, 16], n: int): int {
+    let dr = Volatile[uint32, Little].at(CRC_DR)
+    for (i in 0..n) { dr.write(b[i] as uint32) }
+    return dr.read() as int
+}
+
+func main(): void {
+    onstack var msg: buffer[uint8, 16];
+    let text = "123456789"
+    for (i in 0..9) { msg[i] = text.byteAt(i) as uint8 }
+    println(crc32Soft(msg, 9))
+}
+@@@END
+
+@@@ROW e34c1672-8229-5725-a5cf-734078db6ade
+@@@LOUP_TOPIC parallel processing of copied slices with no shared state
+@@@CHECK run
+@@@INSTRUCTION
+Show a zero-cost-minded way to parallelize a filter over 64,000 audio samples on a memory-limited host: split the samples into four slices, give each thread its own copy, and combine only the small results, so no lock, atomic or unsafe claim is involved.
+@@@EXPLANATION
+Each thread receives a slice of the sample list, which is copied into the thread, so workers share no mutable state and need no synchronization or unsafe assertions at all; memory is the input plus one slice per worker at a time. Each worker returns two small numbers (peak and sum of squares), and the main thread combines them after `join`. The program computes the peak and RMS over 64,000 generated samples.
+@@@CODE
+@mode(host.scripted)
+
+from core.math import (sqrt);
+
+func analyze(samples: list[int]): tuple[int, int] {
+    var peak = 0;
+    var sq = 0;
+    for (s in samples) {
+        let a = if (s < 0) {
+            -s
+        } else {
+            s
+        };
+        if (a > peak) {
+            peak = a;
+        }
+        sq = sq + s * s;
+    }
+    return (peak, sq);
+}
+
+var samples: list[int] = [];
+for (i in 0..64000) {
+    samples.push((i * 37) % 2001 - 1000);
+}
+
+var hs: list[ThreadHandle[tuple[int, int]]] = [];
+for (w in 0..4) {
+    let part = samples.slice(w * 16000, (w + 1) * 16000);
+    hs.push(Thread.spawnWith(func() => analyze(part)));
+}
+
+var peak = 0;
+var sq = 0;
+for (h in hs) {
+    let r = h.join();
+    if (r.0 > peak) {
+        peak = r.0;
+    }
+    sq = sq + r.1;
+}
+
+let rms = sqrt((sq as float) / 64000.0);
+println(i"peak {$ peak $}, rms {$ (rms * 10.0) as int / 10 $}");
+@@@END
+
+@@@ROW e57df838-f55d-55f5-a840-9a2251f9f4a3
+@@@LOUP_TOPIC batching async writes with snapshot-and-release
+@@@CHECK run
+@@@INSTRUCTION
+Implement a performant batching writer for an async service: tasks append records to a `synchronized class`, and when 4 records are pending, the batch is taken under the lock and handed to the (simulated) C sink inside an `unsafe("…")` lock-release region, so appends continue during the slow write.
+@@@EXPLANATION
+Taking the batch is a quick swap under the instance lock: the pending list moves into a local and the field is reset, so no record can be written twice or lost. The slow sink call then runs inside an `unsafe("…")` region that releases the lock (§3-2.4.14), working only on the local batch, and the flush counter is updated after the lock is reacquired. Writers are blocking tasks awaited from async code. The program appends ten records and prints the flushes.
+@@@CODE
+@mode(host.scripted)
+
+func sinkWrite(batch: list[string]): int {
+    var n = 0;
+    for (r in batch) {
+        n = n + r.length();
+    }
+    return n;
+}
+
+synchronized class BatchWriter implements Sendable {
+    var pending: list[string] = [];
+    var flushed: list[int] = [];
+
+    pub modifier func append(rec: string): void {
+        this.pending.push(rec);
+        if (this.pending.length() < 4) {
+            return;
+        }
+        let batch = this.pending;
+        this.pending = [];
+        var written = 0;
+        unsafe("sink write uses only the local batch; appends may proceed meanwhile") {
+            written = sinkWrite(batch);
+        }
+        this.flushed.push(written);
+    }
+
+    pub modifier func report(): string {
+        return i"flushes {$ this.flushed $}, still pending {$ this.pending.length() $}";
+    }
+}
+
+func put(w: BatchWriter, rec: string): int {
+    safe {
+        w.append(rec);
+    }
+    return 1;
+}
+
+let w = BatchWriter();
+var tasks: list[Task[int]] = [];
+for (i in 0..10) {
+    tasks.push(spawnBlocking(func() => put(w, i"rec-{$ i $}")));
+}
+
+for (t in tasks) {
+    await t;
+}
+
+safe {
+    println(w.report());
+}
+@@@END
+
+@@@ROW e75d03d5-813e-5304-890d-39d5e2541b8b
+@@@LOUP_TOPIC distinct wrapper structs for native integer handles
+@@@CHECK run
+@@@INSTRUCTION
+Design zero-cost wrapper types for a production binding where C APIs take plain `int` file descriptors, signal numbers and user ids, so a call like `send(fd = uid)` can no longer compile even though all three are integers underneath.
+@@@EXPLANATION
+A one-field struct per concept (`Fd`, `Signal`, `Uid`) gives each integer its own type: functions take the specific struct, so passing a user id where a descriptor is expected is a type error. Structs of one integer are plain values with no allocation, so the wrappers cost nothing at run time, and the raw integer is unwrapped only at the native call. Constructors can validate ranges once. The program builds the wrappers and calls typed functions; the mistaken call is kept as a comment.
+@@@CODE
+@mode(host.scripted)
+
+struct Fd {
+    var raw: int = -1;
+}
+
+struct Signal {
+    var raw: int = 0;
+}
+
+struct Uid {
+    var raw: int = 0;
+}
+
+func makeSignal(n: int): Result[Signal, string] {
+    if (n < 1 or n > 31) {
+        return Err(i"signal {$ n $} out of range");
+    }
+    return Ok(Signal(raw = n));
+}
+
+func sendBytes(fd: Fd, n: int): string {
+    return i"wrote {$ n $} bytes to fd {$ fd.raw $}";
+} # native: write(fd.raw, ...)
+
+func killProc(pid: int, s: Signal): string {
+    return i"sent signal {$ s.raw $} to pid {$ pid $}";
+}
+
+func chown(path: string, u: Uid): string {
+    return i"{$ path $} now owned by uid {$ u.raw $}";
+}
+
+let log = Fd(raw = 3);
+let svc = Uid(raw = 1001);
+println(sendBytes(log, 128));
+println(chown("/var/lib/app", svc));
+# sendBytes(svc, 128);    // compile error: Uid is not Fd
+for (n in [15, 99]) {
+    match makeSignal(n) {
+        Ok(s) => {
+            println(killProc(4242, s));
+        }
+        Err(e) => {
+            println(i"rejected: {$ e $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW f3462a47-324d-58cb-bec8-27b53c3bb7cf
+@@@LOUP_TOPIC supervising native processing with graceful fallback
+@@@CHECK run
+@@@INSTRUCTION
+Design a robust image endpoint for a high-concurrency web server where native resizing (via a C library) may fail on malformed input: a supervisor function catches the wrapper's errors, serves the original image instead, and counts failures per worker.
+@@@EXPLANATION
+The wrapper around the C call converts every failure code into a `ResizeError`, so the supervisor can catch exactly those errors and degrade to serving the original bytes, while unexpected errors still propagate. Each request thread returns a small result and a failure flag, and the main thread aggregates, so no shared counter is needed. The program serves six requests on six threads, two with malformed images.
+@@@CODE
+@mode(host.scripted)
+
+class ResizeError : Exception {}
+
+func resizeNative(img: list[int], width: int): list[int] {
+    if (img.length() < 4 or img[0] != 0xFF) {
+        throw ResizeError(i"malformed image of {$ img.length() $} bytes");
+    } # native error code mapped
+    return img.slice(0, width);
+}
+
+func serve(img: list[int]): tuple[string, bool] {
+    try {
+        let out = resizeNative(img, 2);
+        return (i"200 resized to {$ out.length() $} bytes", false);
+    } catch (ResizeError as e) {
+        return (i"200 original {$ img.length() $} bytes (fallback: {$ e.message $})", true);
+    }
+}
+
+let good = [0xFF, 0xD8, 1, 2, 3];
+let bad = [0x00, 1];
+let reqs = [good, bad, good, good, bad, good];
+var hs: list[ThreadHandle[tuple[string, bool]]] = [];
+for (r in reqs) {
+    hs.push(Thread.spawnWith(func() => serve(r)));
+}
+
+var fallbacks = 0;
+for (h in hs) {
+    let res = h.join();
+    println(res.0);
+    if (res.1) {
+        fallbacks = fallbacks + 1;
+    }
+}
+
+println(i"{$ fallbacks $} fallbacks out of {$ reqs.length() $} requests");
+@@@END
+
+@@@ROW f4e580a0-b9fd-5fc4-909b-8d2a85e4283b
+@@@LOUP_TOPIC moving unsafe annotations from public API to one internal boundary
+@@@CHECK run
+@@@INSTRUCTION
+In our compression library every public function carries `@unsafe("…")` because somewhere down the call chain a C function is called. Refactor idiomatically so the claim sits only on the one internal function that crosses into C, and the public API is ordinary safe code.
+@@@EXPLANATION
+`@unsafe` on a function marks it as an audited boundary (§3-2.4.6); spreading it over every public function that eventually reaches C makes the whole API look unsafe and buries the one claim that matters. The refactor keeps a single internal function, `rawCompress`, carrying the claim about the C call; the public functions validate their inputs and call it, so they need no annotation. Reviewers then audit one function. The program shows the refactored layering with the C call simulated.
+@@@CODE
+@mode(host.scripted)
+
+# Before: @unsafe("calls C") pub func compressText(...), @unsafe("calls C") pub func compressFile(...), ...
+@unsafe("ffi: zx_compress is called with a buffer whose length matches len (checked by every caller)")
+func rawCompress(data: list[int], len: int): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < len) {
+        var run = 1;
+        while (i + run < len and data[i + run] == data[i] and run < 255) {
+            run = run + 1;
+        }
+        out.push(run);
+        out.push(data[i]);
+        i = i + run;
+    }
+    return out;
+}
+
+func compressBytes(data: list[int]): list[int] {
+    if (data.length() == 0) {
+        return [];
+    }
+    return rawCompress(data, data.length());
+}
+
+func compressText(s: string): list[int] {
+    var codes: list[int] = [];
+    for (i in 0..s.byteLength()) {
+        codes.push(s.byteAt(i));
+    }
+    return compressBytes(codes);
+}
+
+println(compressBytes([7, 7, 7, 7, 1, 2, 2]));
+println(compressText("aaaabbbc"));
+println(compressBytes([]));
+@@@END
+
+@@@ROW 000c2201-567f-531c-8b22-6674fd1fe279
+@@@LOUP_TOPIC unit-testing fixed-buffer encoders at their limits
+@@@CHECK test
+@@@TEST_NAME fixed_encoder
+@@@INSTRUCTION
+Write performance-aware unit tests for a run-length encoder that writes into a caller-supplied `buffer[uint8, 8]` for a memory-constrained device: test a normal input, an input that exactly fills the buffer, and one that would overflow (it must return -1 and write nothing past the end).
+@@@EXPLANATION
+Boundary tests are what catch off-by-one bugs in fixed-buffer code: the exact-fit case must succeed and the one-too-many case must fail cleanly. Since the encoder returns the number of bytes written or -1, each test checks that value, and the encoder checks capacity before every write, so the overflow case fails without touching a byte past the end. A decode helper compares round trips through their printed form. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func encode(src: list[int], out: buffer[uint8, 8]): int {
+    var pos = 0;
+    var i = 0;
+    while (i < src.length()) {
+        var run = 1;
+        while (i + run < src.length() and src[i + run] == src[i] and run < 255) {
+            run = run + 1;
+        }
+        if (pos + 2 > 8) {
+            return -1;
+        }
+        out[pos] = run as uint8;
+        out[pos + 1] = src[i] as uint8;
+        pos = pos + 2;
+        i = i + run;
+    }
+    return pos;
+}
+
+func decode(out: buffer[uint8, 8], n: int): list[int] {
+    var res: list[int] = [];
+    var k = 0;
+    while (k < n) {
+        for (r in 0..(out[k] as int)) {
+            res.push(out[k + 1] as int);
+        }
+        k = k + 2;
+    }
+    return res;
+}
+
+func test_normal_input_round_trips(): void {
+    var out: buffer[uint8, 8];
+    let src = [5, 5, 5, 9];
+    let n = encode(src, out);
+    expectEq(n, 4, "two runs, four bytes");
+    expectEq(i"{$ decode(out, n) $}", i"{$ src $}", "round trip");
+}
+
+func test_exact_fit(): void {
+    var out: buffer[uint8, 8];
+    expectEq(encode([1, 2, 3, 4], out), 8, "four runs fill all 8 bytes");
+}
+
+func test_overflow_rejected(): void {
+    var out: buffer[uint8, 8];
+    expectEq(encode([1, 2, 3, 4, 5], out), -1, "a fifth run does not fit");
+}
+@@@END
+
+@@@ROW 277d9534-3eba-572f-9cde-d26b8505baea
+@@@LOUP_TOPIC unit-testing a synchronized event counter with a lock-release region
+@@@CHECK test
+@@@TEST_NAME irq_counter
+@@@HOST_SIDE The counter belongs to a hosted Linux telemetry daemon with worker threads.
+@@@INSTRUCTION
+Write thread-safe unit tests for a Linux telemetry daemon's event counter implemented as a `synchronized class` whose `record` method classifies the event (slow) inside an `unsafe("…")` lock-release region: concurrent records must not lose counts, and classification must still be correct.
+@@@EXPLANATION
+The risk in a lock-release region is a lost update if fields were touched while unlocked; the compiler forbids that, and the tests confirm the behaviour: eight threads record 50 events each and the total must be exactly 400, and per-class counts must match what the classifier returns for the same inputs computed sequentially. A fresh counter per test keeps tests independent. Run with `loup test`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func classify(code: int): string {
+    var x = code;
+    for (i in 0..50) {
+        x = (x * 7 + 3) % 101;
+    }
+    return if (code % 3 == 0) {
+        "timer"
+    } else {
+        "gpio"
+    };
+}
+
+synchronized class EventCounter implements Sendable {
+    var total: int = 0;
+    var byClass: dict[string, int] = {};
+
+    pub modifier func record(code: int): void {
+        var c = "";
+        unsafe("classify uses only its argument; no fields while unlocked") {
+            c = classify(code);
+        }
+        this.total = this.total + 1;
+        this.byClass[c] = (this.byClass.get(c) ?? 0) + 1;
+    }
+
+    pub modifier func totalCount(): int {
+        return this.total;
+    }
+
+    pub modifier func countOf(c: string): int {
+        return this.byClass.get(c) ?? 0;
+    }
+}
+
+func fire(ec: EventCounter, base: int): int {
+    for (i in 0..50) {
+        safe {
+            ec.record(base + i);
+        }
+    }
+    return 50;
+}
+
+func runThreads(ec: EventCounter): void {
+    var hs: list[ThreadHandle[int]] = [];
+    for (t in 0..8) {
+        hs.push(Thread.spawnWith(func() => fire(ec, t * 50)));
+    }
+    for (h in hs) {
+        h.join();
+    }
+}
+
+func test_no_lost_counts(): void {
+    let ec = EventCounter();
+    runThreads(ec);
+    var n = 0;
+    safe {
+        n = ec.totalCount();
+    }
+    expectEq(n, 400, "8 threads x 50 events");
+}
+
+func test_classes_match_sequential(): void {
+    let ec = EventCounter();
+    runThreads(ec);
+    var timers = 0;
+    for (code in 0..400) {
+        if (classify(code) == "timer") {
+            timers = timers + 1;
+        }
+    }
+    var got = 0;
+    safe {
+        got = ec.countOf("timer");
+    }
+    expectEq(got, timers, "timer events");
+}
+@@@END

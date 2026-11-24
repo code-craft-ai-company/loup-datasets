@@ -1,0 +1,1325 @@
+@@@ROW 33834a0f-8df0-5abf-9c58-df2f4deeb175
+@@@LOUP_TOPIC per-tile range loops with cost counters in async rendering
+@@@CHECK run
+@@@INSTRUCTION
+Our async map-tile renderer has one slow tile and we can't tell which. Demonstrate the debugging approach: a 4x4 grid of tiles is rendered tile by tile with nested ranges, each tile's work is counted, and the slowest tile is reported at the end.
+@@@EXPLANATION
+The tile grid is two nested ranges, `0..ROWS` and `0..COLS`, and each tile's pixels are another pair of ranges over its own half-open pixel window (§1-6.4). Counting inner-loop iterations per tile is a cheap, deterministic stand-in for timing, and it shows which tile dominates. Each tile is rendered by an awaited async function, so the same counters work when rendering is moved behind a real scheduler.
+@@@CODE
+@mode(host.scripted)
+
+let ROWS = 4;
+let COLS = 4;
+let TILE = 8;
+
+async func renderTile(tr: int, tc: int): Task[int] {
+    var work = 0;
+    let detail = if (tr == 2 and tc == 1) { 6 } else { 1 };
+    for (y in tr * TILE..(tr + 1) * TILE) {
+        for (x in tc * TILE..(tc + 1) * TILE) {
+            for (pass in 0..detail) {
+                work = work + 1;
+            }
+        }
+    }
+    return work;
+}
+
+async func renderAll(): Task[void] {
+    var slowest = (0, 0, 0);
+    var total = 0;
+    for (tr in 0..ROWS) {
+        for (tc in 0..COLS) {
+            let w = await renderTile(tr, tc);
+            total = total + w;
+            if (w > slowest.2) {
+                slowest = (tr, tc, w);
+            }
+        }
+    }
+    println(i"total work units: {$ total $}");
+    println(i"slowest tile: row {$ slowest.0 $}, col {$ slowest.1 $}"
+        + i" ({$ slowest.2 $} units, {$ slowest.2 * 100 / total $}% of total)");
+}
+
+await renderAll();
+@@@END
+
+@@@ROW 3e8c5abd-d6f3-5130-8f72-bb64ccbc96c4
+@@@LOUP_TOPIC validating EEPROM pages on threads by page ranges
+@@@LIB_NAME eeprompages
+@@@CHECK run
+@@@INSTRUCTION
+An example for our bootloader team: validate a 2 KB EEPROM image as 32 pages of 64 bytes, where each page's last byte is the XOR of the other 63. Split pages 0..16 and 16..32 between two threads and report the bad page numbers.
+@@@EXPLANATION
+Each worker is given a half-open page range and checks page `p` by looping over byte offsets `p * 64..p * 64 + 63` (§1-6.4); the checksum byte is at `p * 64 + 63`. The image is a fixed `buffer[int, 2048]` read through checked indexing and never written by the check, and the page validator is the bootloader's code in a `@mode(portable)` library (§1-2.4.7). In the host harness each thread builds its own copy of the image, validates its half and returns the bad page numbers as a list value, so the threads share nothing mutable (§2-1.8.1); the two lists are concatenated in page order.
+@@@LIB
+@mode(portable)
+
+pub let PAGE = 64;
+pub let PAGES = 32;
+
+pub unique class Eeprom {
+    var bytes: buffer[int, 2048];
+
+    new(corruptA: int, corruptB: int) {
+        for (p in 0..PAGES) {
+            var x = 0;
+            for (k in 0..PAGE - 1) {
+                let b = (p * 31 + k * 7) % 256;
+                this.bytes[p * PAGE + k] = b;
+                x = x ^ b;
+            }
+            let damaged = p == corruptA or p == corruptB;
+            this.bytes[p * PAGE + PAGE - 1] = if (damaged) { x ^ 1 } else { x };
+        }
+    }
+
+    pub func badPages(firstPage: int, endPage: int, bad: fn(int): void): void {
+        for (p in firstPage..endPage) {
+            var x = 0;
+            for (i in p * PAGE..p * PAGE + PAGE - 1) {
+                x = x ^ this.bytes[i];
+            }
+            if (x != this.bytes[p * PAGE + PAGE - 1]) {
+                bad(p);
+            }
+        }
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from eeprompages import (PAGE, PAGES, Eeprom);
+
+func check(firstPage: int, endPage: int): list[int] {
+    let image = Eeprom(5, 22);
+    var bad: list[int] = [];
+    image.badPages(firstPage, endPage, func(p: int): void { bad.push(p); });
+    return bad;
+}
+
+let low = Thread.spawnWith(func() => check(0, 16));
+let high = Thread.spawnWith(func() => check(16, PAGES));
+let badList = low.join() + high.join();
+println(i"image {$ PAGE * PAGES $} bytes, bad pages: {$ badList $}");
+@@@END
+
+@@@ROW 4bc117a2-c643-50c3-bd9c-1a56292bf8e8
+@@@LOUP_TOPIC orchestrating shard migrations from generated id ranges
+@@@CHECK run
+@@@INSTRUCTION
+Show how a production data migration could be orchestrated in batches of customer IDs, where the batch plan comes from a reusable generator of half-open `(lo, hi)` ranges and each batch can be retried independently if it fails.
+@@@EXPLANATION
+A `gen func batches(lo, hi, size)` yields `(start, end)` pairs that tile `[lo, hi)`; it is the extension point, so a different plan (smaller batches overnight, a different id space) is just different arguments or a different generator (§1-11.3). The orchestrator iterates the plan, runs each batch with a bounded retry loop over `0..MAX_TRIES` (§1-6.4), and records failures by range, so a rerun can target exactly those ranges.
+@@@CODE
+@mode(host.scripted)
+
+let MAX_TRIES = 3;
+
+gen func batches(lo: int, hi: int, size: int): Iterable[(int, int)] {
+    var start = lo;
+    while (start < hi) {
+        let end = if (start + size > hi) { hi } else { start + size };
+        yield (start, end);
+        start = end;
+    }
+}
+
+func migrate(start: int, end: int, tryNo: int): bool {
+    let flaky = start == 2000 and tryNo == 0;
+    let broken = start == 4000;
+    return not flaky and not broken;
+}
+
+var migrated = 0;
+var failed: list[(int, int)] = [];
+for ((start, end) in batches(0, 4500, 1000)) {
+    var done = false;
+    for (tryNo in 0..MAX_TRIES) {
+        if (migrate(start, end, tryNo)) {
+            done = true;
+            println(i"batch [{$ start $}, {$ end $}) ok on try {$ tryNo + 1 $}");
+            break;
+        }
+    }
+    if (done) {
+        migrated = migrated + (end - start);
+    } else {
+        failed.push((start, end));
+        println(i"batch [{$ start $}, {$ end $}) failed after {$ MAX_TRIES $} tries");
+    }
+}
+println(i"migrated {$ migrated $} customers; rerun ranges: {$ failed $}");
+@@@END
+
+@@@ROW 61fb2380-48ec-5e59-9d3d-c1c1c39f9aca
+@@@LOUP_TOPIC run-length encoding with index-driven loops
+@@@CHECK run
+@@@INSTRUCTION
+Show me a fast run-length encoder for a monochrome bitmap row (list of 0/1 pixels) that serializes to `(value, count)` pairs, plus a decoder, using index loops and ranges rather than repeated slicing.
+@@@EXPLANATION
+The encoder walks the row with a single index: an inner `while` extends the current run while the value repeats, and the outer loop jumps to the end of the run, so each pixel is visited once. The decoder expands each pair with a range loop `for (k in 0..count)` (§1-6.4). No slices are taken, so the only allocations are the output lists. The program round-trips a row and compares sizes.
+@@@CODE
+@mode(host.scripted)
+
+func encode(row: list[int]): list[(int, int)] {
+    var runs: list[(int, int)] = [];
+    var i = 0;
+    while (i < row.length()) {
+        var j = i + 1;
+        while (j < row.length() and row[j] == row[i]) {
+            j = j + 1;
+        }
+        runs.push((row[i], j - i));
+        i = j;
+    }
+    return runs;
+}
+
+func decode(runs: list[(int, int)]): list[int] {
+    var out: list[int] = [];
+    for ((value, count) in runs) {
+        for (k in 0..count) {
+            out.push(value);
+        }
+    }
+    return out;
+}
+
+let row = [0 for i in 0..20] + [1 for i in 0..5] + [0 for i in 0..3] + [1 for i in 0..12];
+let runs = encode(row);
+println(i"runs: {$ runs $}");
+println(i"{$ row.length() $} pixels -> {$ runs.length() $} pairs, "
+    + i"round trip ok: {$ decode(runs).join("") == row.join("") $}");
+@@@END
+
+@@@ROW 6a7a2de8-8005-5757-bfc9-9785cdb5ec87
+@@@LOUP_TOPIC refactoring a sequential CLI loop into range-partitioned threads
+@@@CHECK run
+@@@INSTRUCTION
+Walk through refactoring a CLI `verify` command that hashes 12 artifacts one after another into a version that splits the artifact indexes into ranges for three threads, keeping the printed report in the original order.
+@@@EXPLANATION
+The sequential version is a single `for (i in 0..n)` loop. The threaded version gives each thread a half-open index range (§1-6.4) and has it return `(index, hash)` pairs, which are values, so no thread writes shared state (§2-1.8.1). Because each thread's results are already in index order and the threads are joined in range order, concatenating the results reproduces the sequential report exactly, which the program checks.
+@@@CODE
+@mode(host.scripted)
+
+let artifacts = [i"pkg-{$ n $}.tar" for n in 0..12];
+
+func hash(name: string): int {
+    var h = 5381;
+    for (i in 0..name.byteLength()) {
+        h = (h * 33 + name.byteAt(i)) % 1000000007;
+    }
+    return h;
+}
+
+func hashRange(lo: int, hi: int): list[(int, int)] {
+    return [(i, hash(artifacts[i])) for i in lo..hi];
+}
+
+let sequential = hashRange(0, artifacts.length());
+
+let parts = 3;
+let size = artifacts.length() // parts;
+let handles = [Thread.spawnWith(func() => hashRange(p * size, (p + 1) * size)) for p in 0..parts];
+var threaded: list[(int, int)] = [];
+for (h in handles) {
+    threaded = threaded + h.join();
+}
+
+for ((i, h) in threaded[:3]) {
+    println(i"{$ artifacts[i] $}: {$ h $}");
+}
+let threadedText = [str(idx) + ":" + str(h) for (idx, h) in threaded].join(",");
+let sequentialText = [str(idx) + ":" + str(h) for (idx, h) in sequential].join(",");
+println(i"... {$ threaded.length() $} artifacts verified; "
+    + i"same order and hashes as sequential: {$ threadedText == sequentialText $}");
+@@@END
+
+@@@ROW 74235039-ce1a-591b-9255-88d03257f598
+@@@LOUP_TOPIC concise range comprehensions for Pascal's triangle
+@@@CHECK run
+@@@INSTRUCTION
+Show how a combinatorics library could refactor its Pascal's-triangle builder from nested loops with `push` into a concise version using comprehensions over ranges, and print the first eight rows centred.
+@@@EXPLANATION
+Each row after the first is `[1] + [prev[k - 1] + prev[k] for k in 1..prev.length()] + [1]`: the comprehension's range runs over the interior positions only, which is exactly where the sum rule applies (§1-5.2, §1-6.4). The outer loop is also a range over row numbers. Centring uses a comprehension to build the padding. The result is a few lines with no index bookkeeping.
+@@@CODE
+@mode(host.scripted)
+
+func pascal(rows: int): list[list[int]] {
+    var out = [[1]];
+    for (r in 1..rows) {
+        let prev = out[r - 1];
+        out.push([1] + [prev[k - 1] + prev[k] for k in 1..prev.length()] + [1]);
+    }
+    return out;
+}
+
+let tri = pascal(8);
+let width = tri[7].join(" ").length();
+for (row in tri) {
+    let text = row.join(" ");
+    let pad = [" " for i in 0..(width - text.length()) // 2].join("");
+    println(pad + text);
+}
+@@@END
+
+@@@ROW 827130e4-e363-5cfc-b193-719319eceed1
+@@@LOUP_TOPIC declarative progress bars with range comprehensions
+@@@CHECK run
+@@@INSTRUCTION
+Picture a CLI download manager that renders a progress line for each of several concurrent downloads. Write the renderer so each 20-character bar is built declaratively with comprehensions over ranges.
+@@@EXPLANATION
+A bar of width `W` with `filled` cells is `[if (i < filled) { "#" } else { "." } for i in 0..W].join("")`: the range gives one cell per position and the `if` expression decides its glyph (§1-5.2, §1-6.4). The filled count is computed with integer arithmetic from bytes done and total, clamped so it never exceeds `W`. Each download line is produced by one function, so the rendering stays declarative.
+@@@CODE
+@mode(host.scripted)
+
+let W = 20;
+
+func bar(done: int, total: int): string {
+    let filled = if (total == 0) { W } else if (done >= total) { W } else { done * W / total };
+    let cells = [if (i < filled) { "#" } else { "." } for i in 0..W];
+    let pct = if (total == 0) { 100 } else { done * 100 / total };
+    return "[" + cells.join("") + i"] {$ pct $}%";
+}
+
+let downloads = [("ubuntu.iso", 2400, 4800), ("notes.pdf", 900, 900), ("video.mp4", 120, 9000), ("empty.txt", 0, 0)];
+for ((name, done, total) in downloads) {
+    println(i"{$ name $}: {$ bar(done, total) $}");
+}
+@@@END
+
+@@@ROW 82864730-1bd8-5ea3-9a3e-865799959695
+@@@LOUP_TOPIC row-range partitioned matrix multiplication on threads
+@@@CHECK run
+@@@INSTRUCTION
+Matrix multiplication across threads, please: split the rows of A into ranges, have each thread compute its rows of C, and assemble the result robustly even when the row count isn't divisible by the thread count.
+@@@EXPLANATION
+Each thread receives a half-open row range and computes `C[r][c]` for `r` in its range with inner ranges over columns and the shared dimension (§1-6.4). The split hands the last thread the remainder rows, so an uneven row count is covered. Matrices are read-only lists captured by the closures, and each thread returns its own list of rows, so the assembly is a concatenation in range order. The program compares against a single-threaded multiply.
+@@@CODE
+@mode(host.scripted)
+
+let N = 7;
+let A = [[(r + c) % 5 for c in 0..N] for r in 0..N];
+let B = [[(r * c) % 3 for c in 0..N] for r in 0..N];
+
+func rowsOfC(lo: int, hi: int): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (r in lo..hi) {
+        var row: list[int] = [];
+        for (c in 0..N) {
+            var s = 0;
+            for (k in 0..N) {
+                s = s + A[r][k] * B[k][c];
+            }
+            row.push(s);
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+let T = 3;
+let per = N // T;
+let handles = [Thread.spawnWith(func() => rowsOfC(t * per, if (t == T - 1) {
+    N
+} else {
+    (t + 1) * per
+})) for t in 0..T];
+var C: list[list[int]] = [];
+for (h in handles) {
+    C = C + h.join();
+}
+let reference = rowsOfC(0, N);
+var same = C.length() == N;
+for (r in 0..N) {
+    same = same and C[r].join(",") == reference[r].join(",");
+}
+println(i"C has {$ C.length() $} rows; matches single-threaded result: {$ same $}");
+println(i"C[0] = {$ C[0] $}");
+@@@END
+
+@@@ROW 884ab05d-5ee7-504b-a949-ffb2114bef8a
+@@@LOUP_TOPIC iterating calendar days with ranges in async reminders
+@@@CHECK run
+@@@INSTRUCTION
+Example request: an async reminder service needs to walk every day of a given month (handling 28-31 days and leap years) and schedule reminders on weekdays. Show it with ranges over day numbers.
+@@@EXPLANATION
+The day loop is `for (d in 1..daysIn(year, month) + 1)` because ranges exclude their end and days are 1-based (§1-6.4). The weekday of each day follows from the weekday of the first plus `d - 1`, modulo 7, so no date library is needed for this example. Each reminder is scheduled through an awaited async call, and the bound is computed once before the loop.
+@@@CODE
+@mode(host.scripted)
+
+func daysIn(year: int, month: int): int {
+    let leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
+    return match month {
+        2 => if (leap) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    };
+}
+
+var scheduled: list[int] = [];
+
+async func schedule(day: int): Task[void] {
+    scheduled.push(day);
+}
+
+async func remindersFor(year: int, month: int, firstWeekday: int): Task[int] {
+    let last = daysIn(year, month);
+    for (d in 1..last + 1) {
+        let weekday = (firstWeekday + d - 1) % 7;
+        if (weekday < 5) {
+            await schedule(d);
+        }
+    }
+    return last;
+}
+
+let days = await remindersFor(2024, 2, 3);
+println(i"February 2024 has {$ days $} days; {$ scheduled.length() $} weekday reminders");
+println(i"first week: {$ scheduled[:3] $}, last: {$ scheduled[scheduled.length() - 1] $}");
+@@@END
+
+@@@ROW 8a266ce5-d3e7-5905-88e3-7907826e26da
+@@@LOUP_TOPIC two-pointer palindrome checks without reversed copies
+@@@CHECK run
+@@@INSTRUCTION
+A code review flagged our palindrome check (`clean == clean[::-1]`) for allocating a reversed copy of every input. Show a memory-efficient version that handles punctuation and case by walking two indexes toward each other.
+@@@EXPLANATION
+Two indexes, `lo` from the start and `hi` from the end, skip non-letters and compare characters until they meet, so no reversed string or cleaned copy is built. The loop is a `while` because the two indexes move at different times, which a single range cannot express (§1-6.4). String indexing returns one-character strings by scalar position (§1-4.1.5), so a multi-byte character is never split; this example's `LETTERS` set is ASCII, so any other character is skipped like punctuation. The program compares results with the slice-based version.
+@@@CODE
+@mode(host.scripted)
+
+let LETTERS = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+func isPalindrome(s: string): bool {
+    let t = s.toLowerCase();
+    var lo = 0;
+    var hi = t.length() - 1;
+    while (lo < hi) {
+        if (not LETTERS.contains(t[lo])) {
+            lo = lo + 1;
+            continue;
+        }
+        if (not LETTERS.contains(t[hi])) {
+            hi = hi - 1;
+            continue;
+        }
+        if (t[lo] != t[hi]) {
+            return false;
+        }
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return true;
+}
+
+func viaCopy(s: string): bool {
+    let t = s.toLowerCase();
+    let clean = [t[i] for i in 0..t.length() if LETTERS.contains(t[i])].join("");
+    return clean == clean[::-1];
+}
+
+for (s in ["A man, a plan, a canal: Panama", "No lemon, no melon", "Loup", "", "12321"]) {
+    println(i"'{$ s $}': {$ isPalindrome(s) $} (copy-based agrees: {$ isPalindrome(s) == viaCopy(s) $})");
+}
+@@@END
+
+@@@ROW 9f80567e-bb99-52c2-81ab-24530a4247ff
+@@@LOUP_TOPIC neighbour offsets as ranges in a cellular automaton
+@@@CHECK run
+@@@INSTRUCTION
+Orchestrate one generation of Conway's Game of Life on a small grid where the neighbourhood is expressed with offset ranges `-1..2`, so switching to a larger neighbourhood radius is a single change.
+@@@EXPLANATION
+The neighbour loops are `for (dr in -R..R + 1)` and `for (dc in -R..R + 1)` with `R = 1`; ranges accept negative starts and run upward, and `+ 1` makes the radius inclusive (§1-6.4). Edge cells skip out-of-grid neighbours with a bounds check, so indexing never fails. The next generation is a new grid, and the rule is applied with a small `match` on `(alive, neighbours)`.
+@@@CODE
+@mode(host.scripted)
+
+let R = 1;
+let SIZE = 6;
+var grid = [[false for c in 0..SIZE] for r in 0..SIZE];
+grid[1][2] = true;
+grid[2][3] = true;
+grid[3][1] = true;
+grid[3][2] = true;
+grid[3][3] = true;
+
+func neighbours(g: list[list[bool]], r: int, c: int): int {
+    var n = 0;
+    for (dr in -R..R + 1) {
+        for (dc in -R..R + 1) {
+            let rr = r + dr;
+            let cc = c + dc;
+            let inside = rr >= 0 and rr < SIZE and cc >= 0 and cc < SIZE;
+            if (inside and not (dr == 0 and dc == 0) and g[rr][cc]) {
+                n = n + 1;
+            }
+        }
+    }
+    return n;
+}
+
+func step(g: list[list[bool]]): list[list[bool]] {
+    return [[match (g[r][c], neighbours(g, r, c)) {
+        (true, 2) => true,
+        (true, 3) => true,
+        (false, 3) => true,
+        _ => false,
+    } for c in 0..SIZE] for r in 0..SIZE];
+}
+
+func show(g: list[list[bool]]): void {
+    for (row in g) {
+        println([if (cell) { "#" } else { "." } for cell in row].join(""));
+    }
+}
+
+show(grid);
+println("--");
+show(step(grid));
+@@@END
+
+@@@ROW a45a6d43-06f8-5cfb-ac90-2238e39fc079
+@@@LOUP_TOPIC loan amortization schedules over month ranges
+@@@CHECK run
+@@@INSTRUCTION
+Show an amortization-schedule example for a production lending service: a 24-month loan, monthly rows computed with a range over month numbers, all money in integer cents, and the final payment adjusted so the balance lands exactly on zero.
+@@@EXPLANATION
+The schedule is a range loop `for (m in 1..MONTHS + 1)` over 1-based month numbers (§1-6.4). Interest is computed in integer cents (basis points per month) so there is no floating-point drift, and the last iteration pays whatever balance remains, which is the standard way to absorb rounding. Only the first and last few rows are printed; the totals confirm the schedule pays off the principal exactly.
+@@@CODE
+@mode(host.scripted)
+
+let PRINCIPAL = 1200000;
+let MONTHS = 24;
+let RATE_BP = 50;
+
+let payment = PRINCIPAL / MONTHS + PRINCIPAL * RATE_BP / 10000 / 2;
+
+var balance = PRINCIPAL;
+var totalInterest = 0;
+var rows: list[string] = [];
+for (m in 1..MONTHS + 1) {
+    let interest = balance * RATE_BP / 10000;
+    let pay = if (m == MONTHS) { balance + interest } else { payment };
+    let principalPart = pay - interest;
+    balance = balance - principalPart;
+    totalInterest = totalInterest + interest;
+    rows.push(i"month {$ m $}: pay {$ pay $}, interest {$ interest $}, balance {$ balance $}");
+}
+for (r in rows[:2] + rows[-2:]) {
+    println(r);
+}
+println(i"total interest {$ totalInterest $} cents; final balance {$ balance $}");
+@@@END
+
+@@@ROW aa53e018-8296-5753-9bf4-bbba40fdff37
+@@@LOUP_TOPIC serializing ragged rows with ranges over the widest row
+@@@CHECK run
+@@@INSTRUCTION
+Show a robust example for a CLI that serializes ragged data (rows with different numbers of fields) into an aligned text table: find the widest row, loop column indexes with a range up to that width, and pad missing cells instead of crashing.
+@@@EXPLANATION
+The column count is the maximum row length, computed once; each row is rendered with `for (c in 0..cols)` and a cell is read only when `c < row.length()`, so short rows get padding rather than an `IndexError` (§1-3.7, §1-6.4). Column widths are computed the same way, so alignment holds for ragged input. The output is plain text suitable for piping.
+@@@CODE
+@mode(host.scripted)
+
+let data = [["host", "cpu", "mem", "disk"], ["web-1", "34%", "61%"], ["db-1", "88%", "72%", "91%"], ["cache"]];
+
+let cols = data.reduce(0, func(m: int, row: list[string]) => if (row.length() > m) { row.length() } else { m });
+
+var widths = [0 for c in 0..cols];
+for (row in data) {
+    for (c in 0..row.length()) {
+        if (row[c].length() > widths[c]) {
+            widths[c] = row[c].length();
+        }
+    }
+}
+
+for (row in data) {
+    var cells: list[string] = [];
+    for (c in 0..cols) {
+        var cell = if (c < row.length()) { row[c] } else { "-" };
+        while (cell.length() < widths[c]) {
+            cell = cell + " ";
+        }
+        cells.push(cell);
+    }
+    println(cells.join(" | "));
+}
+@@@END
+
+@@@ROW b6f8cbcd-92ce-560e-9664-ed08cdd42f9f
+@@@LOUP_TOPIC Luhn checksums over reversed digit indexes
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise Luhn check for card numbers on a payment terminal with little RAM: walk the digits right to left by index without reversing the string or building a digit list.
+@@@EXPLANATION
+A range only counts upward (§1-6.4), so the loop runs `k` over `0..n` and reads the digit at `n - 1 - k`; position parity is `k % 2`, which is exactly the "double every second digit from the right" rule. Digits are read with `byteAt` and converted by subtracting 48, so no list or reversed string is created. Spaces are skipped, and a non-digit makes the check fail.
+@@@CODE
+@mode(host.scripted)
+
+func luhnValid(card: string): bool {
+    let n = card.byteLength();
+    var sum = 0;
+    var pos = 0;
+    for (k in 0..n) {
+        let b = card.byteAt(n - 1 - k);
+        if (b == 32) {
+            continue;
+        }
+        if (b < 48 or b > 57) {
+            return false;
+        }
+        var d = b - 48;
+        if (pos % 2 == 1) {
+            d = d * 2;
+            if (d > 9) {
+                d = d - 9;
+            }
+        }
+        sum = sum + d;
+        pos = pos + 1;
+    }
+    return pos > 1 and sum % 10 == 0;
+}
+
+for (card in ["4539 1488 0343 6467", "4539 1488 0343 6468", "79927398713", "1234-5678"]) {
+    println(i"{$ card $}: {$ luhnValid(card) $}");
+}
+@@@END
+
+@@@ROW b8ff62c5-ec1f-5944-a7e8-6d530e63030c
+@@@LOUP_TOPIC generating winning lines with ranges for a board game
+@@@CHECK run
+@@@INSTRUCTION
+In review, a tic-tac-toe engine had all eight winning lines hard-coded. Show a high-level version that generates rows, columns and diagonals with ranges, so the same code orchestrates win checks for a 4x4 variant.
+@@@EXPLANATION
+Rows are `[(r, c) for c in 0..N]` for each `r in 0..N`, columns swap the roles, and the two diagonals are `(i, i)` and `(i, N - 1 - i)` for `i in 0..N` (§1-5.2, §1-6.4). Generating the lines from `N` removes the hand-written table and makes a 4x4 board work unchanged. The win check is then `all` over each line's cells.
+@@@CODE
+@mode(host.scripted)
+
+func lines(n: int): list[list[(int, int)]] {
+    var out: list[list[(int, int)]] = [];
+    for (r in 0..n) {
+        out.push([(r, c) for c in 0..n]);
+    }
+    for (c in 0..n) {
+        out.push([(r, c) for r in 0..n]);
+    }
+    out.push([(i, i) for i in 0..n]);
+    out.push([(i, n - 1 - i) for i in 0..n]);
+    return out;
+}
+
+func winner(board: list[string]): string {
+    let n = board.length();
+    for (line in lines(n)) {
+        let first = board[line[0].0][line[0].1];
+        if (first != "." and line.all(func(p: (int, int)) => board[p.0][p.1] == first)) {
+            return first;
+        }
+    }
+    return "none";
+}
+
+println(i"3x3 lines: {$ lines(3).length() $}, 4x4 lines: {$ lines(4).length() $}");
+println(winner(["XO.", "XOO", "X.."]));
+println(winner(["O..X", ".O.X", "..OX", "X..O"]));
+println(winner(["XOX", "OXO", "OXO"]));
+@@@END
+
+@@@ROW bf73b60a-73a9-5989-a2ef-7872d8312fd3
+@@@LOUP_TOPIC Bresenham line drawing into a fixed framebuffer
+@@@CHECK run
+@@@INSTRUCTION
+Show a maintainable example of drawing lines into a fixed 16x8 monochrome framebuffer for a small display: Bresenham's algorithm stepping one pixel at a time, with a clipping check so lines that leave the screen never write out of bounds.
+@@@EXPLANATION
+The framebuffer is allocated once as a list of rows built with ranges (§1-5.2). Bresenham steps pixel by pixel with integer error terms, so the loop is a `while` that ends when the endpoint is reached; a range can't express its two-dimensional step (§1-6.4). Every plot goes through `plot`, which ignores coordinates outside `0..W` and `0..H`, so clipping lives in one place and the bounds-checked indexing never throws.
+@@@CODE
+@mode(host.scripted)
+
+let W = 16;
+let H = 8;
+var fb = [[false for x in 0..W] for y in 0..H];
+
+func plot(x: int, y: int): void {
+    if (x >= 0 and x < W and y >= 0 and y < H) {
+        fb[y][x] = true;
+    }
+}
+
+func line(x0: int, y0: int, x1: int, y1: int): void {
+    let dx = if (x1 > x0) { x1 - x0 } else { x0 - x1 };
+    let dy = if (y1 > y0) { y0 - y1 } else { y1 - y0 };
+    let sx = if (x0 < x1) { 1 } else { -1 };
+    let sy = if (y0 < y1) { 1 } else { -1 };
+    var err = dx + dy;
+    var x = x0;
+    var y = y0;
+    while (true) {
+        plot(x, y);
+        if (x == x1 and y == y1) {
+            break;
+        }
+        let e2 = 2 * err;
+        if (e2 >= dy) {
+            err = err + dy;
+            x = x + sx;
+        }
+        if (e2 <= dx) {
+            err = err + dx;
+            y = y + sy;
+        }
+    }
+}
+
+line(0, 0, 15, 7);
+line(0, 7, 20, -3);
+for (row in fb) {
+    println([if (p) { "#" } else { "." } for p in row].join(""));
+}
+@@@END
+
+@@@ROW c98ccd55-3ee2-50c5-9c48-4522701d2a14
+@@@LOUP_TOPIC safe list rotation with modular slice bounds
+@@@CHECK run
+@@@INSTRUCTION
+Show a safe `rotateLeft(xs, k)` for a collections library that manages any `k` (negative, larger than the list, zero) and any list (including empty) using slices, with no index arithmetic that can fail.
+@@@EXPLANATION
+Normalizing `k` with `((k % n) + n) % n` maps any integer into `0..n`, after which the rotation is `xs[s:] + xs[:s]` (§1-5.3). Slices clamp their bounds, so even an unnormalized value would not throw, but normalizing gives the mathematically correct rotation. The empty list is handled first because `% 0` is a division by zero. The program checks several cases against a step-by-step rotation.
+@@@CODE
+@mode(host.scripted)
+
+func rotateLeft(xs: list[int], k: int): list[int] {
+    let n = xs.length();
+    if (n == 0) {
+        return [];
+    }
+    let s = ((k % n) + n) % n;
+    return xs[s:] + xs[:s];
+}
+
+func rotateSlowly(xs: list[int], k: int): list[int] {
+    var out = xs.clone();
+    let n = out.length();
+    if (n == 0) {
+        return out;
+    }
+    let steps = ((k % n) + n) % n;
+    for (i in 0..steps) {
+        let first = out.remove(0);
+        out.push(first);
+    }
+    return out;
+}
+
+let xs = [1, 2, 3, 4, 5];
+for (k in [0, 2, 5, 7, -1, -12]) {
+    let fast = rotateLeft(xs, k);
+    println(i"k={$ k $}: {$ fast $} (agrees: {$ fast.join(",") == rotateSlowly(xs, k).join(",") $})");
+}
+println(i"empty: {$ rotateLeft([], 3) $}");
+@@@END
+
+@@@ROW dd3c1921-be91-503f-ab3a-ddd989c68d8b
+@@@LOUP_TOPIC per-thread index ranges for reproducible sampling
+@@@CHECK run
+@@@INSTRUCTION
+Estimate pi by sampling points in a quarter circle, split across four threads. Each thread should own a range of sample indexes and derive each sample point from its index alone, so the result is identical however many threads are used. Keep it maintainable and avoid floating point in the hot loop.
+@@@EXPLANATION
+Deriving each sample point from its index (here a stratified 200 x 200 grid of cell centres; a hash of the index works the same way) instead of a shared random generator makes samples independent of which thread computes them, so the estimate is reproducible for any split. Each thread loops over its half-open sample range (§1-6.4) and returns only a hit count, and the coordinator adds the counts. Integer coordinates on a 10,000 x 10,000 grid avoid floating point until the final division.
+@@@CODE
+@mode(host.scripted)
+
+let SAMPLES = 40000;
+let GRID = 10000;
+
+let SIDE = 200;
+
+func coord(i: int, axis: int): int {
+    let cell = if (axis == 0) { i % SIDE } else { i // SIDE };
+    return cell * (GRID // SIDE) + GRID // SIDE // 2;
+}
+
+func hits(lo: int, hi: int): int {
+    var h = 0;
+    for (i in lo..hi) {
+        let x = coord(i, 0);
+        let y = coord(i, 1);
+        if (x * x + y * y < GRID * GRID) {
+            h = h + 1;
+        }
+    }
+    return h;
+}
+
+func estimate(threads: int): int {
+    let per = SAMPLES // threads;
+    let handles = [Thread.spawnWith(func() => hits(t * per, if (t == threads - 1) {
+        SAMPLES
+    } else {
+        (t + 1) * per
+    })) for t in 0..threads];
+    return handles.reduce(0, func(acc: int, h: ThreadHandle[int]) => acc + h.join());
+}
+
+let one = estimate(1);
+let four = estimate(4);
+println(i"hits with 1 thread: {$ one $}, with 4 threads: {$ four $}");
+println(i"pi ~ {$ (4.0 * (four as float)) / (SAMPLES as float) $}");
+@@@END
+
+@@@ROW ebabbe82-edb3-53a1-b1a4-3caca11d4abd
+@@@LOUP_TOPIC configurable 1-D convolution windows with ranges
+@@@CHECK run
+@@@INSTRUCTION
+Show an extensible 1-D convolution for a signal-processing module where the kernel can be any odd length; the inner loop should be a range over kernel offsets and only the valid region (no padding) should be computed, to avoid wasted work.
+@@@EXPLANATION
+For a kernel of length `K` with radius `R = K // 2`, valid outputs exist for centres in `R..n - R` (§1-6.4), so that range alone guarantees every `signal[i + j - R]` index is in bounds, with no per-sample checks. The inner range `0..K` walks the kernel, so a new kernel needs no code change. The program applies a box blur and an edge detector of different lengths to the same signal.
+@@@CODE
+@mode(host.scripted)
+
+func convolve(signal: list[int], kernel: list[int], divisor: int): list[int] {
+    let k = kernel.length();
+    let r = k // 2;
+    var out: list[int] = [];
+    for (i in r..signal.length() - r) {
+        var acc = 0;
+        for (j in 0..k) {
+            acc = acc + signal[i + j - r] * kernel[j];
+        }
+        out.push(acc / divisor);
+    }
+    return out;
+}
+
+let signal = [0, 0, 0, 10, 10, 10, 10, 0, 0, 5, 5, 5];
+println(i"box3:  {$ convolve(signal, [1, 1, 1], 3) $}");
+println(i"box5:  {$ convolve(signal, [1, 1, 1, 1, 1], 5) $}");
+println(i"edge:  {$ convolve(signal, [-1, 0, 1], 1) $}");
+@@@END
+
+@@@ROW 2a60f3d1-4ea7-5bd5-9ac3-9c5be021842f
+@@@LOUP_TOPIC testing bit-reversal loops over bit ranges
+@@@LIB_NAME spibits
+@@@CHECK test
+@@@INSTRUCTION
+Our SPI driver needs to send bytes LSB-first on a peripheral that expects MSB-first, so we wrote `reverseBits(b)` with a `for (bit in 0..8)` loop. Write unit tests that handle the edge values (0, 0xFF, single bits) and check that reversing twice gives the original for every byte.
+@@@EXPLANATION
+The function loops over the eight bit positions with `0..8` (§1-6.4), moving bit `i` to position `7 - i`, and masks its input to a byte so it is safe for any `int`. It is the SPI driver's code, a `@mode(portable)` library compiled into the firmware, and the `loup test` file imports the same source (§1-2.4.7). The tests cover the identity cases, single-bit moves, and an exhaustive involution check over all 256 values with a range loop, which is cheap and catches any off-by-one in the bit range (for example `0..7` would drop the top bit).
+@@@LIB
+@mode(portable)
+
+pub func reverseBits(b: int): int {
+    let v = b & 0xFF;
+    var out = 0;
+    for (bit in 0..8) {
+        if (((v >> bit) & 1) == 1) {
+            out = out | (1 << (7 - bit));
+        }
+    }
+    return out;
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from spibits import (reverseBits);
+
+func test_edge_values(): void {
+    expectEq(reverseBits(0x00), 0x00, "zero");
+    expectEq(reverseBits(0xFF), 0xFF, "all ones");
+}
+
+func test_single_bits(): void {
+    expectEq(reverseBits(0x01), 0x80, "bit 0 -> bit 7");
+    expectEq(reverseBits(0x80), 0x01, "bit 7 -> bit 0");
+    expectEq(reverseBits(0x10), 0x08, "bit 4 -> bit 3");
+}
+
+func test_reversing_twice_is_identity(): void {
+    for (b in 0..256) {
+        expect(reverseBits(reverseBits(b)) == b, i"byte {$ b $}");
+    }
+}
+@@@END
+
+@@@ROW 37a2e689-ac97-57c3-b489-78b991475a51
+@@@LOUP_TOPIC testing a batch planner that tiles request ranges
+@@@CHECK test
+@@@TEST_NAME batch_plan
+@@@INSTRUCTION
+Our API server fans out bulk lookups in batches. Write unit tests for `plan(total, batchSize)`, which returns half-open `(start, end)` batches: they must tile `0..total` with no gaps or overlaps, never exceed the batch size, and produce no batches for `total == 0`.
+@@@EXPLANATION
+The planner advances `start` by the batch size and clamps the last end, so consecutive half-open batches share boundaries exactly (§1-6.4). The tests check the properties rather than one fixed output: first start is 0, each end equals the next start, the last end is `total`, and no batch is larger than requested. A loop over several `(total, size)` pairs makes the property test cover remainders and exact multiples.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func plan(total: int, batchSize: int): list[(int, int)] {
+    var out: list[(int, int)] = [];
+    var start = 0;
+    while (start < total) {
+        let end = if (start + batchSize > total) { total } else { start + batchSize };
+        out.push((start, end));
+        start = end;
+    }
+    return out;
+}
+
+func checkTiling(total: int, size: int): void {
+    let batches = plan(total, size);
+    expectEq(batches[0].0, 0, "starts at 0");
+    for (i in 1..batches.length()) {
+        expectEq(batches[i].0, batches[i - 1].1, i"batch {$ i $} starts where {$ i - 1 $} ended");
+    }
+    expectEq(batches[batches.length() - 1].1, total, "ends at total");
+    expect(batches.all(func(b: (int, int)) => b.1 - b.0 <= size and b.1 > b.0), "sizes within limit");
+}
+
+func test_tiles_without_gaps(): void {
+    for ((total, size) in [(10, 3), (9, 3), (1, 50), (1000, 128)]) {
+        checkTiling(total, size);
+    }
+}
+
+func test_empty_total(): void {
+    expectEq(plan(0, 10).length(), 0, "no batches for nothing");
+}
+
+func test_batch_count(): void {
+    expectEq(plan(1000, 128).length(), 8, "ceil(1000 / 128)");
+}
+@@@END
+
+@@@ROW 6c58a392-c9d8-58b3-9eae-42b3c23d8a13
+@@@LOUP_TOPIC testing sliding-window sums against a brute-force range
+@@@CHECK test
+@@@TEST_NAME window_sums
+@@@INSTRUCTION
+I maintain `windowSums(xs, k)` in a statistics library (running sum, O(n)). Write maintainable unit tests that compare it with a brute-force version built from nested ranges, plus the edge cases `k == xs.length()`, `k > xs.length()` and `k == 1`.
+@@@EXPLANATION
+The fast version adds the entering element and subtracts the leaving one; the brute-force reference recomputes each window with an inner range `i..i + k` over starts `0..n - k + 1` (§1-6.4). Comparing the two on several inputs is a maintainable test: it states the definition once and checks the optimized code against it. The edge cases pin the behaviour at the boundaries, where `n - k + 1` is 1, 0 or negative (an empty range).
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func windowSums(xs: list[int], k: int): list[int] {
+    var out: list[int] = [];
+    if (k <= 0 or k > xs.length()) {
+        return out;
+    }
+    var s = 0;
+    for (i in 0..k) {
+        s = s + xs[i];
+    }
+    out.push(s);
+    for (i in k..xs.length()) {
+        s = s + xs[i] - xs[i - k];
+        out.push(s);
+    }
+    return out;
+}
+
+func bruteForce(xs: list[int], k: int): list[int] {
+    var out: list[int] = [];
+    for (start in 0..xs.length() - k + 1) {
+        var s = 0;
+        for (i in start..start + k) {
+            s = s + xs[i];
+        }
+        out.push(s);
+    }
+    return out;
+}
+
+func test_matches_brute_force(): void {
+    let data = [4, -2, 7, 1, 0, 9, -5, 3];
+    for (k in 1..data.length() + 1) {
+        expectEq(windowSums(data, k).join(","), bruteForce(data, k).join(","), i"k={$ k $}");
+    }
+}
+
+func test_edges(): void {
+    expectEq(windowSums([1, 2, 3], 3).join(","), "6", "k equals length");
+    expectEq(windowSums([1, 2, 3], 4).length(), 0, "k longer than list");
+    expectEq(windowSums([5, 6], 1).join(","), "5,6", "k = 1 is the list itself");
+}
+@@@END
+
+@@@ROW 7a8899b6-44f4-5c7c-b45d-f88322489e93
+@@@LOUP_TOPIC testing inclusive user page ranges converted to half-open loops
+@@@CHECK test
+@@@TEST_NAME page_spec
+@@@INSTRUCTION
+Implement and test `pagesFor(spec, pageCount)` for a PDF-splitting CLI: specs like `"2-4"`, `"7"` or `"5-"` (to the end) are 1-based and inclusive, and the function returns 0-based indexes via Loup's half-open ranges. Bad specs must return an error, not crash.
+@@@EXPLANATION
+The conversion happens once: an inclusive 1-based `a-b` becomes the half-open `a - 1..b` loop range (§1-6.4), and an open end uses the page count. Validation runs before the loop, so out-of-range or reversed specs return `Err` instead of producing an empty or partial result. The tests cover each spec form, both edges of the document, and malformed input.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func pagesFor(spec: string, pageCount: int): Result[list[int], string] {
+    let parts = spec.split("-");
+    if (parts.length() > 2 or parts[0] == "") {
+        return Err(i"bad spec '{$ spec $}'");
+    }
+    let first = parts[0].toInt();
+    let last = if (parts.length() == 1) { first } else if (parts[1] == "") { pageCount } else { parts[1].toInt() };
+    if (first < 1 or last > pageCount or first > last) {
+        return Err(i"'{$ spec $}' outside 1-{$ pageCount $}");
+    }
+    let pages: list[int] = [i for i in first - 1..last];
+    return Ok(pages);
+}
+
+func show(r: Result[list[int], string]): string {
+    return match r {
+        Ok(xs) => xs.join(","),
+        Err(_) => "error",
+    };
+}
+
+func test_forms(): void {
+    expectEq(show(pagesFor("2-4", 10)), "1,2,3", "inclusive range");
+    expectEq(show(pagesFor("7", 10)), "6", "single page");
+    expectEq(show(pagesFor("8-", 10)), "7,8,9", "open end");
+}
+
+func test_document_edges(): void {
+    expectEq(show(pagesFor("1-10", 10)), "0,1,2,3,4,5,6,7,8,9", "whole document");
+    expectEq(show(pagesFor("10", 10)), "9", "last page");
+}
+
+func test_bad_specs(): void {
+    for (bad in ["0-2", "4-2", "3-11", "-5", "1-2-3"]) {
+        expect(show(pagesFor(bad, 10)) == "error", i"spec {$ bad $}");
+    }
+}
+@@@END
+
+@@@ROW b3e183df-5145-53f6-ac52-9b62749a9bcc
+@@@LOUP_TOPIC testing popcount and parity loops over bit ranges
+@@@CHECK test
+@@@TEST_NAME bits
+@@@INSTRUCTION
+Write unit tests for two bit utilities used by our allocator: `popcount(x)` (loop over `0..64` bit positions) and `lowestSetBit(x)` returning `Option[int]`. Handle zero, negative numbers (all 64 bits) and the top bit.
+@@@EXPLANATION
+Looping over `0..64` visits every bit of Loup's 64-bit `int` exactly once (§1-6.4); masking after the shift makes the loop correct for negative values, whose top bit is set and whose `>>` sign-fills. `lowestSetBit` returns `None` for zero, so callers can't confuse "no bit" with bit 0. The tests pin zero, one, negative one (64 set bits), the sign bit alone, and a mixed value.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+
+func popcount(x: int): int {
+    var n = 0;
+    for (bit in 0..64) {
+        n = n + ((x >> bit) & 1);
+    }
+    return n;
+}
+
+func lowestSetBit(x: int): Option[int] {
+    for (bit in 0..64) {
+        if (((x >> bit) & 1) == 1) {
+            return Some(bit);
+        }
+    }
+    return None;
+}
+
+func test_popcount(): void {
+    expectEq(popcount(0), 0, "zero");
+    expectEq(popcount(1), 1, "one");
+    expectEq(popcount(0xF0F0), 8, "nibbles");
+    expectEq(popcount(-1), 64, "all bits of a negative one");
+    expectEq(popcount(1 << 63), 1, "sign bit alone");
+}
+
+func test_lowest_set_bit(): void {
+    expect(lowestSetBit(0).is_none(), "no bits set");
+    expectEq(lowestSetBit(12) ?? -1, 2, "12 = 0b1100");
+    expectEq(lowestSetBit(1 << 63) ?? -1, 63, "top bit");
+}
+@@@END
+
+@@@ROW c8f84dba-f55c-5a61-891c-2ba37df6e9e3
+@@@LOUP_TOPIC testing fixed-step interpolation tables built from ranges
+@@@LIB_NAME softstart
+@@@CHECK test
+@@@INSTRUCTION
+For a motor soft-start, `RampTable(start, target, steps)` precomputes `steps` duty values with a range loop into a fixed table, so nothing is computed at runtime. Design unit tests that pin the endpoints, monotonicity, table length and the degenerate one-step case.
+@@@EXPLANATION
+The table fills entry `i` with `start + (target - start) * i // (steps - 1)` for `i` in `0..steps`: the half-open range gives exactly `steps` entries and the `steps - 1` divisor makes the last entry hit the target (§1-6.4). One step is special-cased to avoid dividing by zero, and the storage is a fixed `buffer[int, 32]`. `RampTable` is the motor controller's code, a `unique class` in a `@mode(portable)` library compiled into the firmware, and the `loup test` file imports the same source (§1-2.4.7). The tests check length, first and last values, that the ramp never decreases when rising (and never increases when falling), and the one-step table; `from` is a reserved word, so the parameters are `start` and `target`.
+@@@LIB
+@mode(portable)
+
+pub unique class RampTable {
+    var duty: buffer[int, 32];
+    pub let steps: int;
+
+    new(start: int, target: int, steps: int) {
+        this.steps = steps;
+        if (steps == 1) {
+            this.duty[0] = target;
+        } else {
+            for (i in 0..steps) {
+                this.duty[i] = start + (target - start) * i // (steps - 1);
+            }
+        }
+    }
+
+    pub func at(i: int): int {
+        return this.duty[i];
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from softstart import (RampTable);
+
+func test_endpoints_and_length(): void {
+    let t = RampTable(0, 1000, 11);
+    expectEq(t.steps, 11, "length");
+    expectEq(t.at(0), 0, "starts at start");
+    expectEq(t.at(10), 1000, "ends at target");
+    expectEq(t.at(5), 500, "midpoint");
+}
+
+func test_monotonic(): void {
+    let up = RampTable(100, 900, 17);
+    let down = RampTable(900, 100, 17);
+    for (i in 1..17) {
+        expect(up.at(i) >= up.at(i - 1), i"rising step {$ i $}");
+        expect(down.at(i) <= down.at(i - 1), i"falling step {$ i $}");
+    }
+}
+
+func test_single_step(): void {
+    let t = RampTable(0, 700, 1);
+    expectEq(t.steps, 1, "one entry");
+    expectEq(t.at(0), 700, "one step jumps to the target");
+}
+@@@END
+
+@@@ROW d5fbd69d-f419-504f-b51f-f876ff07f840
+@@@LOUP_TOPIC testing threaded range reductions against sequential ones
+@@@CHECK test
+@@@TEST_NAME parallel_sum
+@@@INSTRUCTION
+Implement `parallelSum(xs, threads)` that splits the index space into half-open ranges for `Thread.spawnWith`, and write tests showing it equals the sequential sum for thread counts 1 through 8, for lists shorter than the thread count, and for an empty list.
+@@@EXPLANATION
+The implementation gives each thread `(lo, hi)` bounds with the remainder folded into the last range, so the ranges tile `0..n` (§1-6.4); each thread returns an `int`, so no memory is shared (§2-1.8.1). The tests compare against a plain loop for every thread count from 1 to 8, which exercises even and uneven splits, then cover `n < threads` (some empty ranges) and `n == 0`.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func sumRange(xs: list[int], lo: int, hi: int): int {
+    var s = 0;
+    for (i in lo..hi) {
+        s = s + xs[i];
+    }
+    return s;
+}
+
+func parallelSum(xs: list[int], threads: int): int {
+    let n = xs.length();
+    let per = n // threads;
+    let handles = [Thread.spawnWith(func() => sumRange(xs, t * per, if (t == threads - 1) {
+        n
+    } else {
+        (t + 1) * per
+    })) for t in 0..threads];
+    return handles.reduce(0, func(acc: int, h: ThreadHandle[int]) => acc + h.join());
+}
+
+func test_all_thread_counts(): void {
+    let data = [(i * 37) % 101 - 50 for i in 0..1003];
+    let expected = sumRange(data, 0, data.length());
+    for (t in 1..9) {
+        expectEq(parallelSum(data, t), expected, i"{$ t $} threads");
+    }
+}
+
+func test_fewer_items_than_threads(): void {
+    expectEq(parallelSum([5, 6, 7], 8), 18, "3 items, 8 threads");
+}
+
+func test_empty(): void {
+    expectEq(parallelSum([], 4), 0, "empty list");
+}
+@@@END
+
+@@@ROW fcd9e19a-b665-5d57-800c-69ef425d6665
+@@@LOUP_TOPIC testing the range planner behind an async fetch wrapper
+@@@CHECK test
+@@@TEST_NAME offsets
+@@@INSTRUCTION
+Our async feed fetcher wraps a pure helper `offsets(total, pageSize, maxPages)` that decides which page offsets to request. Write robust unit tests for that helper (caps, exact multiples, zero total), so the async wrapper only has to await what it returns.
+@@@EXPLANATION
+Keeping the range arithmetic in a pure function makes it testable without awaiting anything: `offsets` returns `[p * pageSize for p in 0..pages]`, where `pages` is the ceiling division capped at `maxPages` (§1-5.2, §1-6.4). The async wrapper (included) just awaits a fetch per offset. The tests cover the cap, an exact multiple, a remainder, and a zero total, which yields an empty range and therefore no requests.
+@@@CODE
+@mode(host.scripted)
+
+from debug.assert import (expectEq);
+
+func offsets(total: int, pageSize: int, maxPages: int): list[int] {
+    let needed = (total + pageSize - 1) // pageSize;
+    let pages = if (needed > maxPages) { maxPages } else { needed };
+    return [p * pageSize for p in 0..pages];
+}
+
+async func fetchPage(offset: int): Task[int] {
+    return offset;
+}
+
+async func fetchAll(total: int): Task[int] {
+    var requests = 0;
+    for (off in offsets(total, 50, 10)) {
+        await fetchPage(off);
+        requests = requests + 1;
+    }
+    return requests;
+}
+
+func test_remainder_page(): void {
+    expectEq(offsets(120, 50, 10).join(","), "0,50,100", "120 items in pages of 50");
+}
+
+func test_exact_multiple(): void {
+    expectEq(offsets(100, 50, 10).join(","), "0,50", "no empty trailing page");
+}
+
+func test_cap(): void {
+    expectEq(offsets(10000, 50, 3).length(), 3, "capped at maxPages");
+}
+
+func test_zero_total(): void {
+    expectEq(offsets(0, 50, 10).length(), 0, "nothing to fetch");
+}
+@@@END
+
+@@@ROW 04dfff24-58a6-52c9-9b74-3265a1f7ae14
+@@@LOUP_TOPIC refactoring index juggling into ranges and slices in a merge
+@@@CHECK run
+@@@INSTRUCTION
+Write a snippet refactoring the tail-handling of a merge step (from a merge sort in a systems toolkit): after the main two-pointer loop, the old code copied leftovers with two more `while` loops. Replace those with slices and keep the main loop readable.
+@@@EXPLANATION
+The two-pointer loop has to stay a `while`, since the two indexes advance independently. Once one input is exhausted, the remainder of the other is exactly `a[i:]` or `b[j:]`, and slices clamp, so the exhausted side contributes an empty list (§1-5.3). That replaces two loops and their index bookkeeping with one expression. The snippet checks the refactor against the old version on several inputs.
+@@@CODE
+@mode(host.scripted)
+
+func mergeOld(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    while (i < a.length() and j < b.length()) {
+        if (a[i] <= b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else {
+            out.push(b[j]);
+            j = j + 1;
+        }
+    }
+    while (i < a.length()) {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    while (j < b.length()) {
+        out.push(b[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+func merge(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    while (i < a.length() and j < b.length()) {
+        if (a[i] <= b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else {
+            out.push(b[j]);
+            j = j + 1;
+        }
+    }
+    return out + a[i:] + b[j:];
+}
+
+for ((a, b) in [([1, 4, 9], [2, 3, 10, 11]), ([], [5, 6]), ([7, 8], []), ([1, 1], [1])]) {
+    let m = merge(a, b);
+    println(i"{$ a $} + {$ b $} -> {$ m $} (same as old: {$ m.join(",") == mergeOld(a, b).join(",") $})");
+}
+@@@END
+
+@@@ROW 07820ca9-f4b2-5a41-b7cd-09adc1057ec0
+@@@LOUP_TOPIC validating contiguous sequence numbers with range loops
+@@@CHECK run
+@@@INSTRUCTION
+Write an imperative validator for a production invoice batch: invoice numbers must be strictly consecutive starting at the batch's declared first number. Use a range over positions, stop at the first problem, and say exactly which position and value broke the sequence.
+@@@EXPLANATION
+Position `k` must hold `first + k`, so a single `for (k in 0..batch.length())` loop compares each value with its expected number and returns on the first mismatch (§1-6.4). The error names the position, the expected number and the actual one, which is what an operator needs. Duplicates, gaps and out-of-order numbers all show up as a mismatch at the first affected position.
+@@@CODE
+@mode(host.scripted)
+
+func validate(first: int, batch: list[int]): string {
+    if (batch.length() == 0) {
+        return i"ok: empty batch at {$ first $}";
+    }
+    for (k in 0..batch.length()) {
+        let expected = first + k;
+        if (batch[k] != expected) {
+            return i"position {$ k $}: expected {$ expected $}, found {$ batch[k] $}";
+        }
+    }
+    return i"ok: {$ batch.length() $} invoices {$ first $}..{$ first + batch.length() - 1 $}";
+}
+
+let batches = [
+    (10400, [10400, 10401, 10402, 10403]),
+    (10404, [10404, 10405, 10407, 10408]),
+    (10500, [10500, 10500, 10501]),
+    (10600, [10601, 10602]),
+    (10700, []),
+];
+for ((first, batch) in batches) {
+    println(validate(first, batch));
+}
+@@@END
+
+@@@ROW 1864c946-e250-5a5d-9f7e-48f5b1c5ae1c
+@@@LOUP_TOPIC declarative transposition of ragged rows with range comprehensions
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer wants our survey-results transposer rewritten declaratively. Write a snippet that transposes question-by-respondent rows into respondent-by-question columns with comprehensions over ranges, handling respondents who skipped trailing questions by filling `"-"`.
+@@@EXPLANATION
+The output has one row per column index `c in 0..width`, where `width` is the longest input row; each output row is `[row[c] if present else "-" for row in rows]`, written with an `if` expression inside the comprehension (§1-5.2, §1-6.4). Reading `row[c]` only when `c < row.length()` keeps every index in range, so ragged input is handled rather than throwing `IndexError`. The whole transpose is one nested comprehension.
+@@@CODE
+@mode(host.scripted)
+
+let answers = [
+    ["yes", "no", "maybe"],
+    ["no", "no"],
+    ["yes", "yes", "yes"],
+    ["maybe"],
+];
+
+let width = answers.reduce(0, func(m: int, row: list[string]) => if (row.length() > m) { row.length() } else { m });
+let byQuestion = [[if (c < row.length()) { row[c] } else { "-" } for row in answers] for c in 0..width];
+
+for (q in 0..byQuestion.length()) {
+    println(i"Q{$ q + 1 $}: {$ byQuestion[q].join(" ") $}");
+}
+@@@END

@@ -1,0 +1,1491 @@
+@@@ROW 24ae5b15-e783-57ab-84fd-b92d30f68dd9
+@@@LOUP_TOPIC cheap error propagation in thread workers with ?
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` help a multithreaded log deduplicator stay fast when some input chunks are malformed? I'd like to understand what happens at runtime in a worker when `?` hits an error, compared with throwing.
+@@@EXPLANATION
+In a worker, `?` on an `Err` is just a return of that value from the function (§1-5.7): no exception object is built and no stack trace is captured, and the thread then finishes normally with its `Err`, which `join()` hands back as a value. Throwing would construct an exception with a trace (§1-18.1) and `join()` would rethrow it, so the main loop would need a `try` for every handle. For chunks that are expected to be malformed now and then, returning errors keeps both the worker and the collector on the cheap path.
+@@@CODE
+@mode(host.scripted)
+
+func lineKey(line: string): Result[string, string] {
+    let parts = line.split(" ");
+    if (parts.length() < 3) {
+        return Err(i"short line '{$ line $}'");
+    }
+    return Ok(parts[1] + " " + parts[2]);
+}
+
+func dedupeChunk(lines: list[string]): Result[int, string] {
+    var seen: list[string] = [];
+    for (l in lines) {
+        let key = lineKey(l)?;
+        if (not seen.contains(key)) {
+            seen.push(key);
+        }
+    }
+    return Ok(seen.length());
+}
+
+let chunks = [
+    ["t1 GET /a", "t2 GET /a", "t3 GET /b"],
+    ["t4 POST /c", "t5 ???"],
+    ["t6 GET /d", "t7 GET /d"],
+];
+var handles: list[ThreadHandle[Result[int, string]]] = [];
+for (c in chunks) {
+    handles.push(Thread.spawnWith(func() => dedupeChunk(c)));
+}
+var distinctTotal = 0;
+for (h in handles) {
+    match h.join() {
+        Ok(n) => { distinctTotal = distinctTotal + n; },
+        Err(e) => println(i"skipped chunk: {$ e $}"),
+    }
+}
+println(i"unique requests: {$ distinctTotal $}");
+@@@END
+@@@ROW 26167af1-c9db-5173-849b-20923eefdce4
+@@@LOUP_TOPIC Result plus ? making ignored errors impossible
+@@@CHECK run
+@@@INSTRUCTION
+In a review of our metrics serializer, a bug turned out to be a C-style status code that someone forgot to check. How does Loup's `Result` plus `?` make that kind of silently ignored error much harder, and what does a robust serializer look like?
+@@@EXPLANATION
+A function returning `Result[string, string]` does not hand back a string: to get the text you must unwrap the `Result`, either with `match`, a method like `unwrap_or`, or `?` (§1-5.7). There is no way to use the value while forgetting the error the way an unchecked int status can be forgotten. `?` makes the correct choice, propagating, the shortest one to type, so the robust code is also the concise code. The serializer below either returns full output or an error naming the metric.
+@@@CODE
+@mode(host.scripted)
+
+struct Metric {
+    name: string;
+    value: float;
+}
+
+func encodeMetric(m: Metric): Result[string, string] {
+    if (m.name.contains(" ")) {
+        return Err(i"metric name '{$ m.name $}' contains a space");
+    }
+    if (m.value < 0.0) {
+        return Err(i"metric {$ m.name $} is negative");
+    }
+    return Ok(i"{$ m.name $} {$ m.value $}");
+}
+
+func serializeAll(ms: list[Metric]): Result[string, string] {
+    var out = "";
+    for (m in ms) {
+        # `out = out + encodeMetric(m);` does not compile: the Result must be unwrapped.
+        out = out + encodeMetric(m)? + "\n";
+    }
+    return Ok(out);
+}
+
+let good = [Metric(name = "http_requests", value = 1520.0), Metric(name = "queue_depth", value = 3.0)];
+let bad = [Metric(name = "http_requests", value = 1520.0), Metric(name = "cpu load", value = 0.7)];
+match serializeAll(good) {
+    Ok(text) => print(text),
+    Err(e) => println(e),
+}
+match serializeAll(bad) {
+    Ok(text) => print(text),
+    Err(e) => println(i"not exported: {$ e $}"),
+}
+@@@END
+@@@ROW 28101038-6ddc-5adc-a8c8-3ba010880c88
+@@@LOUP_TOPIC From conversions letting new error sources plug into ?
+@@@CHECK run
+@@@INSTRUCTION
+Our telemetry uplink serializes readings on worker threads, and every few months a new sensor family with its own error type is added. How do `?` and `From` make that extensible, so the uplink's code doesn't change for each new family?
+@@@EXPLANATION
+The uplink's functions return `Result[_, UplinkError]` and use `?` on calls into sensor code (§1-5.7). Supporting a new sensor family means writing its error type and one `From` implementation for it on `UplinkError`; the uplink's existing `?` sites are unchanged. The example routes every family through one shared `SensorFault` struct that new families construct, so a single `From[E]` covers them all. Errors are plain values, so they cross the thread boundary via `join()` without special handling.
+@@@CODE
+@mode(host.scripted)
+
+struct SensorFault {
+    family: string;
+    code: int;
+}
+
+class UplinkError implements From[SensorFault] {
+    pub let line: string;
+
+    new(line: string) {
+        this.line = line;
+    }
+
+    pub static func from(f: SensorFault): UplinkError {
+        return UplinkError(i"E,{$ f.family $},{$ f.code $}");
+    }
+}
+
+func readThermal(id: int): Result[int, SensorFault] {
+    return if (id == 2) { Err(SensorFault(family = "thermal", code = 17)) } else { Ok(21 + id) };
+}
+
+# A family added later only needs to report a SensorFault.
+func readLidar(id: int): Result[int, SensorFault] {
+    return if (id == 9) { Err(SensorFault(family = "lidar", code = 4)) } else { Ok(id * 100) };
+}
+
+func frame(thermalId: int, lidarId: int): Result[string, UplinkError] {
+    let t = readThermal(thermalId)?;
+    let l = readLidar(lidarId)?;
+    return Ok(i"R,{$ t $},{$ l $}");
+}
+
+var handles: list[ThreadHandle[Result[string, UplinkError]]] = [];
+for (ids in [(1, 3), (2, 3), (1, 9)]) {
+    let (a, b) = ids;
+    handles.push(Thread.spawnWith(func() => frame(a, b)));
+}
+for (h in handles) {
+    match h.join() {
+        Ok(line) => println(line),
+        Err(e) => println(e.line),
+    }
+}
+@@@END
+@@@ROW 46c4aded-c98e-5fc8-9c05-c5faef53ce61
+@@@LOUP_TOPIC concise thread work functions built on ?
+@@@CHECK run
+@@@INSTRUCTION
+Briefly, how does `?` keep a parallel unit-converter's worker function concise? Show a design with one thread per input batch.
+@@@EXPLANATION
+The worker is a few lines: each conversion is `convert(x)?`, so the first bad input ends the batch with its error and the thread returns it as a value (§1-5.7). The main thread prints each batch's `Result` after `join()`.
+@@@CODE
+@mode(host.scripted)
+
+func toKelvin(c: float): Result[float, string] {
+    return if (c < -273.15) { Err(i"{$ c $} C is below absolute zero") } else { Ok(c + 273.15) };
+}
+
+func batch(values: list[float]): Result[float, string] {
+    var sum = 0.0;
+    for (v in values) {
+        sum = sum + toKelvin(v)?;
+    }
+    return Ok(sum);
+}
+
+var handles: list[ThreadHandle[Result[float, string]]] = [];
+for (b in [[0.0, 100.0], [20.0, -300.0]]) {
+    handles.push(Thread.spawnWith(func() => batch(b)));
+}
+for (h in handles) {
+    println(repr(h.join()));
+}
+@@@END
+@@@ROW 56694d40-845d-573c-b4ce-418bf3ed6ec2
+@@@LOUP_TOPIC low-level binary field validation with ?
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` keep a low-level library that validates a binary network packet header (version nibble, header length, total length, TTL) both readable and precise about which byte offset is wrong?
+@@@EXPLANATION
+Each field gets a tiny reader that validates one offset and returns `Result[int, HeaderError]`, where the error records the byte offset and the raw value. The header validator is then a column of `?` lines (§1-5.7), and the first bad field returns its precise location to the caller. Indexing is bounds-checked, so a truncated packet is caught explicitly by the length check rather than by reading past the buffer.
+@@@CODE
+@mode(host.scripted)
+
+struct HeaderError {
+    offset: int;
+    value: int;
+    reason: string;
+}
+
+func byteAt(p: list[int], offset: int): Result[int, HeaderError] {
+    if (offset >= p.length()) {
+        return Err(HeaderError(offset = offset, value = -1, reason = "packet truncated"));
+    }
+    return Ok(p[offset]);
+}
+
+func checkVersion(p: list[int]): Result[int, HeaderError] {
+    let b = byteAt(p, 0)?;
+    return if (b / 16 == 4) {
+        Ok(b % 16)
+    } else {
+        Err(HeaderError(offset = 0, value = b, reason = "version is not 4"))
+    };
+}
+
+func checkTotalLength(p: list[int]): Result[int, HeaderError] {
+    let hi = byteAt(p, 2)?;
+    let lo = byteAt(p, 3)?;
+    let total = hi * 256 + lo;
+    return if (total >= 20) {
+        Ok(total)
+    } else {
+        Err(HeaderError(offset = 2, value = total, reason = "total length below 20"))
+    };
+}
+
+func checkTtl(p: list[int]): Result[int, HeaderError] {
+    let ttl = byteAt(p, 8)?;
+    return if (ttl > 0) { Ok(ttl) } else { Err(HeaderError(offset = 8, value = ttl, reason = "TTL expired")) };
+}
+
+func validate(p: list[int]): Result[string, HeaderError] {
+    let ihl = checkVersion(p)?;
+    let total = checkTotalLength(p)?;
+    let ttl = checkTtl(p)?;
+    return Ok(i"ihl={$ ihl $} total={$ total $} ttl={$ ttl $}");
+}
+
+let packets = [[69, 0, 0, 60, 0, 0, 0, 0, 64], [96, 0, 0, 60], [69, 0, 0, 60, 0, 0, 0, 0, 0], [69, 0]];
+for (p in packets) {
+    match validate(p) {
+        Ok(s) => println(s),
+        Err(e) => println(i"offset {$ e.offset $}: {$ e.reason $} (value {$ e.value $})"),
+    }
+}
+@@@END
+@@@ROW 5d0e180d-7b27-5eb1-8488-64526e72c550
+@@@LOUP_TOPIC Result signatures documenting failure for maintainability
+@@@CHECK run
+@@@INSTRUCTION
+How does using `Result` return types with `?` make a long-lived `notes` CLI easier to maintain than functions that print an error and return a dummy value? Show the managed version.
+@@@EXPLANATION
+A signature like `func loadNote(id): Result[Note, string]` tells every reader and the compiler that the call can fail, and callers must handle it; a function that prints and returns a dummy hides the failure and pushes bad values downstream. With `?` (§1-5.7) the handling stays one token per call, so functions remain short, and the only place that prints is the top-level command handler. New commands follow the same shape, which is what keeps the code maintainable as it grows.
+@@@CODE
+@mode(host.scripted)
+
+struct Note {
+    id: int;
+    title: string;
+    tags: list[string];
+}
+
+let store = {1: Note(id = 1, title = "Groceries", tags = ["home"]), 2: Note(id = 2, title = "Sprint goals", tags = [])};
+
+func loadNote(id: int): Result[Note, string] {
+    return match store.get(id) {
+        Some(n) => Ok(n),
+        None => Err(i"no note #{$ id $}"),
+    };
+}
+
+func requireTags(n: Note): Result[Note, string] {
+    return if (n.tags.length() > 0) { Ok(n) } else { Err(i"note #{$ n.id $} has no tags; add one with 'notes tag'") };
+}
+
+func cmdShowTagged(id: int): Result[string, string] {
+    let note = loadNote(id)?;
+    let tagged = requireTags(note)?;
+    return Ok(i"#{$ tagged.id $} {$ tagged.title $} {$ tagged.tags $}");
+}
+
+for (id in [1, 2, 7]) {
+    match cmdShowTagged(id) {
+        Ok(line) => println(line),
+        Err(e) => println(i"notes: {$ e $}"),
+    }
+}
+@@@END
+@@@ROW 623a77b6-fa67-526c-8ee9-0a62b001afac
+@@@LOUP_TOPIC one From per dependency to wrap growing error sources
+@@@CHECK run
+@@@INSTRUCTION
+Our PDF-signing library keeps adding dependencies (a key store, a timestamp service). How do `?` and `From` let the library wrap each dependency's error into the library's own error type in a way that scales, and what does a new dependency cost?
+@@@EXPLANATION
+The library's public functions all return `Result[_, SignError]`. For each dependency there is one conversion into `SignError`, written once, and every `?` on that dependency's calls uses it (§1-5.7). A new dependency costs one conversion and zero changes to existing call sites. The example implements `From` for the key store, the common case, and wraps the timestamp service with `map_err`; both feed the same `?`-based code.
+@@@CODE
+@mode(host.scripted)
+
+struct KeyStoreError {
+    alias: string;
+}
+
+class SignError implements From[KeyStoreError] {
+    pub let reason: string;
+
+    new(reason: string) {
+        this.reason = reason;
+    }
+
+    pub static func from(e: KeyStoreError): SignError {
+        return SignError(i"signing key '{$ e.alias $}' unavailable");
+    }
+}
+
+func loadKey(alias: string): Result[string, KeyStoreError] {
+    return if (alias == "prod-2025") { Err(KeyStoreError(alias = alias)) } else { Ok(i"key:{$ alias $}") };
+}
+
+func timestamp(doc: string): Result[int, string] {
+    return if (doc.length() > 20) { Err("TSA rejected oversized digest") } else { Ok(1763452800) };
+}
+
+func signDocument(doc: string, alias: string): Result[string, SignError] {
+    let key = loadKey(alias)?;
+    let ts = timestamp(doc).map_err(func(e: string): SignError { return SignError(i"timestamp failed: {$ e $}"); })?;
+    return Ok(i"signed '{$ doc $}' with {$ key $} at {$ ts $}");
+}
+
+for (job in [
+    ("invoice-7.pdf", "prod-2026"),
+    ("invoice-8.pdf", "prod-2025"),
+    ("annual-report-2026-final.pdf", "prod-2026")
+]) {
+    let (doc, alias) = job;
+    match signDocument(doc, alias) {
+        Ok(s) => println(s),
+        Err(e) => println(i"{$ doc $}: {$ e.reason $}"),
+    }
+}
+@@@END
+@@@ROW 672613dc-c72b-5b6d-b8a6-788221039780
+@@@LOUP_TOPIC Sendable Result values crossing spawnBlocking
+@@@CHECK run
+@@@INSTRUCTION
+Implement a thumbnail endpoint for a web server that offloads image validation to `spawnBlocking`, where the blocking closure uses `?` internally. Explain why passing the `Result` back across the thread boundary is thread-safe.
+@@@EXPLANATION
+The closure given to `spawnBlocking` may capture only `Sendable` values (§2-1.9.3); here it captures a string and an int, and returns a `Result[string, string]`, which is itself made of `Sendable` values. Inside, `?` short-circuits the validation steps (§1-5.7). Awaiting the task delivers that `Result` to the handler, which turns it into a response; no mutable state is shared, so there is nothing to race on.
+@@@CODE
+@mode(host.scripted)
+
+func checkFormat(name: string): Result[string, string] {
+    return if (name.endsWith(".png") or name.endsWith(".jpg")) {
+        Ok(name)
+    } else {
+        Err(i"{$ name $}: unsupported format")
+    };
+}
+
+func checkSize(bytes: int): Result[int, string] {
+    return if (bytes <= 5000000) { Ok(bytes) } else { Err(i"{$ bytes $} bytes exceeds 5 MB") };
+}
+
+func validateUpload(name: string, bytes: int): Result[string, string] {
+    let n = checkFormat(name)?;
+    let b = checkSize(bytes)?;
+    return Ok(i"{$ n $} ({$ b / 1000 $} kB)");
+}
+
+async func thumbnailEndpoint(name: string, bytes: int): Task[string] {
+    let verdict = await spawnBlocking(func() => validateUpload(name, bytes));
+    return match verdict {
+        Ok(info) => i"202 thumbnail queued for {$ info $}",
+        Err(e) => i"415 {$ e $}",
+    };
+}
+
+for (req in [("cat.png", 120000), ("cat.gif", 1000), ("huge.jpg", 9000000)]) {
+    let (name, bytes) = req;
+    println(await thumbnailEndpoint(name, bytes));
+}
+@@@END
+@@@ROW 724ec292-92e8-5c5e-91be-f01c0b82b1ed
+@@@LOUP_TOPIC map-reduce with ? at both the map and reduce steps
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` scale a parallel word-frequency map-reduce over many documents, so that a bad document fails the job cleanly from both the map (per-thread) and reduce (main thread) phases?
+@@@EXPLANATION
+Map: each thread tokenizes one document with `?` on its validation step and returns `Result[dict[string, int], string]`. Reduce: the main thread merges the joined results, applying `?` to each so the first failed document ends the reduction with that document's error (§1-5.7). Both phases share one error type and one control-flow idea, so adding documents or phases does not add new error plumbing.
+@@@CODE
+@mode(host.scripted)
+
+func checkText(doc: string): Result[string, string] {
+    return if (doc.length() == 0) { Err("empty document") } else { Ok(doc) };
+}
+
+func mapDoc(doc: string): Result[dict[string, int], string] {
+    let text = checkText(doc)?;
+    var counts: dict[string, int] = {};
+    for (w in text.split(" ")) {
+        counts[w] = (counts.get(w) ?? 0) + 1;
+    }
+    return Ok(counts);
+}
+
+func reduceAll(handles: list[ThreadHandle[Result[dict[string, int], string]]]): Result[dict[string, int], string] {
+    var total: dict[string, int] = {};
+    for (h in handles) {
+        let part = h.join()?;
+        for (w in part.keys()) {
+            total[w] = (total.get(w) ?? 0) + part[w];
+        }
+    }
+    return Ok(total);
+}
+
+for (docs in [["to be or not", "to be"], ["to be", "", "or not"]]) {
+    var handles: list[ThreadHandle[Result[dict[string, int], string]]] = [];
+    for (d in docs) {
+        handles.push(Thread.spawnWith(func() => mapDoc(d)));
+    }
+    println(repr(reduceAll(handles)));
+}
+@@@END
+@@@ROW 77cec461-83a2-54e1-ace1-81fe3e6de136
+@@@LOUP_TOPIC wrapping driver errors via From only on the failure path
+@@@LIB_NAME pwmctl
+@@@CHECK run
+@@@INSTRUCTION
+In a motor-controller firmware layer, how does wrapping low-level PWM errors into controller errors with `?` and `From` affect performance on the success path? Show the wrapping.
+@@@EXPLANATION
+`?` checks the `Result` tag; only when it is `Err` does it call the target type's `from` to convert the error and return (§1-5.7). On the success path the conversion code never runs, so wrapping adds nothing there but the tag check. The conversion itself is a small struct construction, with no exception or stack capture. The controller layer is a `@mode(portable)` library (§1-2.4.7), the firmware's code, with `ControlError` a struct implementing `From[PwmError]`; the host harness sends four commands, and only the one with an out-of-range duty produces a converted error.
+@@@LIB
+@mode(portable)
+
+pub struct PwmError {
+    pub let channel: int;
+    pub let duty: int;
+}
+
+pub enum Side {
+    Left;
+    Right;
+}
+
+pub struct ControlError implements From[PwmError] {
+    pub let side: Side;
+    pub let duty: int;
+
+    pub static func from(e: PwmError): ControlError {
+        var side = Side.Left;
+        if (e.channel == 1) {
+            side = Side.Right;
+        }
+        return ControlError(side = side, duty = e.duty);
+    }
+}
+
+pub func setDuty(channel: int, duty: int): Result[int, PwmError] {
+    if (duty > 100) {
+        return Err(PwmError(channel = channel, duty = duty));
+    }
+    return Ok(duty);
+}
+
+pub func drive(left: int, right: int): Result[(int, int), ControlError] {
+    let l = setDuty(0, left)?;
+    let r = setDuty(1, right)?;
+    return Ok((l, r));
+}
+@@@CODE
+@mode(host.scripted)
+
+from pwmctl import (ControlError, Side, drive);
+
+for (cmd in [(50, 50), (80, 70), (40, 140), (10, 20)]) {
+    let (l, r) = cmd;
+    match drive(l, r) {
+        Ok(d) => println(i"duty {$ d $}"),
+        Err(e) => println(i"rejected: {$ e.side $} motor PWM refused duty {$ e.duty $}%"),
+    }
+}
+@@@END
+@@@ROW 7f5c6cf8-ee08-56b2-9be7-c50c0b9ddabb
+@@@LOUP_TOPIC ? on awaited results costs the same as a match
+@@@CHECK run
+@@@INSTRUCTION
+Does using `?` on awaited results in async code add overhead compared with matching manually? Explain using an async pricing service that starts lookups for several products and then combines them.
+@@@EXPLANATION
+`(await t)?` waits for the task and then does exactly what a hand-written `match` with an early `return` does: unwrap `Ok` or return the `Err` (§1-5.7). There is no extra allocation, and the awaiting itself is the same either way (§2-1.1). The program combines the same cart twice: `totalQ` starts all lookups first and applies `?` to each awaited result, `totalMatch` awaits each lookup in turn and matches by hand; the results are identical.
+@@@CODE
+@mode(host.scripted)
+
+let catalog = {"desk": 24900, "chair": 12900};
+
+async func price(sku: string): Task[Result[int, string]] {
+    return match catalog.get(sku) {
+        Some(p) => Ok(p),
+        None => Err(i"unknown sku {$ sku $}"),
+    };
+}
+
+async func totalQ(skus: list[string]): Task[Result[int, string]] {
+    var tasks: list[Task[Result[int, string]]] = [];
+    for (s in skus) {
+        tasks.push(price(s));
+    }
+    var sum = 0;
+    for (t in tasks) {
+        sum = sum + (await t)?;
+    }
+    return Ok(sum);
+}
+
+async func totalMatch(skus: list[string]): Task[Result[int, string]] {
+    var sum = 0;
+    for (s in skus) {
+        match await price(s) {
+            Ok(p) => { sum = sum + p; },
+            Err(e) => { return Err(e); },
+        }
+    }
+    return Ok(sum);
+}
+
+for (cart in [["desk", "chair"], ["desk", "lamp"]]) {
+    println(i"{$ cart $}: ? -> {$ repr(await totalQ(cart)) $}, match -> {$ repr(await totalMatch(cart)) $}");
+}
+@@@END
+@@@ROW 8627a999-a094-5700-a517-0fc009ef769b
+@@@LOUP_TOPIC uniform Result-returning subcommands managed with ?
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` keep a growing `pkgtool` CLI extensible when every subcommand (install, remove, verify) returns `Result[string, CliError]`? Show how a new subcommand plugs in.
+@@@EXPLANATION
+All subcommands share one signature, `fn(list[string]): Result[string, CliError]`, so they live in a dict and the dispatcher handles every outcome with one `match`. Inside each subcommand, `?` passes helper errors up unchanged (§1-5.7), so a new subcommand is just another function using the same helpers. `CliError` is a small enum, and the dispatcher maps each variant to an exit status in one place.
+@@@CODE
+@mode(host.scripted)
+
+enum CliError {
+    Usage(text: string),
+    NotInstalled(pkg: string),
+    Corrupt(pkg: string),
+}
+
+let installed = {"curl": "8.5", "jq": "1.7"};
+
+func needArg(args: list[string]): Result[string, CliError] {
+    return if (args.length() == 1) {
+        Ok(args[0])
+    } else {
+        Err(CliError.Usage(text = "expected exactly one package name"))
+    };
+}
+
+func needInstalled(pkg: string): Result[string, CliError] {
+    return match installed.get(pkg) {
+        Some(v) => Ok(v),
+        None => Err(CliError.NotInstalled(pkg = pkg)),
+    };
+}
+
+let commands: dict[string, fn(list[string]): Result[string, CliError]] = {
+    "remove": func(args: list[string]): Result[string, CliError] {
+        let pkg = needArg(args)?;
+        let v = needInstalled(pkg)?;
+        return Ok(i"removed {$ pkg $} {$ v $}");
+    },
+    # Added later: same helpers, same ? style.
+    "verify": func(args: list[string]): Result[string, CliError] {
+        let pkg = needArg(args)?;
+        needInstalled(pkg)?;
+        return if (pkg == "jq") { Err(CliError.Corrupt(pkg = pkg)) } else { Ok(i"{$ pkg $} ok") };
+    },
+};
+
+func runCommand(argv: list[string]): int {
+    let cmd = commands[argv[0]];
+    return match cmd(argv.slice(1, argv.length())) {
+        Ok(msg) => { println(msg); 0 },
+        Err(Usage(t)) => { println(i"pkgtool: {$ t $}"); 64 },
+        Err(NotInstalled(p)) => { println(i"pkgtool: {$ p $} is not installed"); 1 },
+        Err(Corrupt(p)) => { println(i"pkgtool: {$ p $} failed verification"); 2 },
+    };
+}
+
+for (argv in [["remove", "curl"], ["remove"], ["verify", "jq"], ["verify", "git"]]) {
+    println(i"  exit {$ runCommand(argv) $}");
+}
+@@@END
+@@@ROW 945d1a9f-84a4-59b0-9daf-dc42dd141f63
+@@@LOUP_TOPIC short-circuiting packet decoding with ?
+@@@LIB_NAME gwpacket
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` help a sensor-gateway firmware decode packets efficiently, so that a packet with a bad sync byte never reaches the more expensive CRC and payload decoding?
+@@@EXPLANATION
+Order the checks from cheapest to most expensive and chain them with `?` (§1-5.7): the first failure returns immediately, so later, costlier steps simply do not run. The decoder is a `@mode(portable)` library (§1-2.4.7), the gateway firmware itself, so packets sit in a fixed `buffer[int, 8]` and the CRC counter is a `Stats` struct the caller passes with `edits`, since device code keeps no module-level state. The host harness decodes four packets and prints how many CRC computations actually happened, showing that rejected packets skip them; the errors are a unit enum, so the rejection path builds nothing.
+@@@LIB
+@mode(portable)
+
+pub enum PacketError {
+    BadSync;
+    BadLength;
+    BadCrc;
+}
+
+pub struct Packet {
+    pub var bytes: buffer[int, 8];
+    pub var len: int = 0;
+}
+
+pub struct Stats {
+    pub var crcRuns: int;
+}
+
+pub func emptyPacket(): Packet {
+    var b: buffer[int, 8];
+    return Packet(bytes = b);
+}
+
+pub func append(edits p: Packet, byte: int): void {
+    p.bytes[p.len] = byte;
+    p.len = p.len + 1;
+}
+
+func checkSync(p: Packet): Result[int, PacketError] {
+    if (p.len > 0 and p.bytes[0] == 170) {
+        return Ok(1);
+    }
+    return Err(PacketError.BadSync);
+}
+
+func checkLength(p: Packet): Result[int, PacketError] {
+    if (p.len >= 3 and p.bytes[1] == p.len - 3) {
+        return Ok(p.bytes[1]);
+    }
+    return Err(PacketError.BadLength);
+}
+
+func checkCrc(p: Packet, edits s: Stats): Result[int, PacketError] {
+    s.crcRuns = s.crcRuns + 1;
+    var crc = 0;
+    for (i in 2..p.len - 1) {
+        crc = (crc * 7 + p.bytes[i]) % 256;
+    }
+    if (crc == p.bytes[p.len - 1]) {
+        return Ok(crc);
+    }
+    return Err(PacketError.BadCrc);
+}
+
+## Payload length of a valid packet.
+pub func decode(p: Packet, edits s: Stats): Result[int, PacketError] {
+    checkSync(p)?;
+    let n = checkLength(p)?;
+    checkCrc(p, edits: s)?;
+    return Ok(n);
+}
+@@@CODE
+@mode(host.scripted)
+
+from gwpacket import (PacketError, Packet, Stats, emptyPacket, append, decode);
+
+let raw = [[170, 2, 5, 6, 41], [0, 2, 5, 6, 41], [170, 9, 1], [170, 2, 5, 6, 99]];
+var stats = Stats(crcRuns = 0);
+for (bytes in raw) {
+    var p = emptyPacket();
+    for (b in bytes) {
+        append(edits: p, b);
+    }
+    println(i"{$ bytes $} -> {$ repr(decode(p, edits: stats)) $}");
+}
+println(i"CRC computed {$ stats.crcRuns $} times for {$ raw.length() $} packets");
+@@@END
+@@@ROW 9dda690b-5011-5793-b626-fd8b615cbcc5
+@@@LOUP_TOPIC declarative middleware chains built on ?
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` let a web server express its request pipeline declaratively, as a list of middleware functions (auth, rate limit, body size) each of which may reject the request? Show the handling.
+@@@EXPLANATION
+Each middleware has the same type, `fn(Request): Result[Request, Rejection]`, and returns the possibly enriched request or a rejection. The pipeline is a list, and the runner applies `?` to each stage in order (§1-5.7), so the first rejection becomes the result and later stages never run. Reordering or adding middleware is a change to data, and the final response mapping is a single `match`.
+@@@CODE
+@mode(host.scripted)
+
+struct Request {
+    user: string;
+    token: string;
+    bodySize: int;
+}
+
+struct Rejection {
+    status: int;
+    reason: string;
+}
+
+let middleware: list[fn(Request): Result[Request, Rejection]] = [
+    func(r: Request): Result[Request, Rejection] {
+        return if (r.token == "valid") { Ok(r) } else { Err(Rejection(status = 401, reason = "bad token")) };
+    },
+    func(r: Request): Result[Request, Rejection] {
+        return if (r.user != "spammer") { Ok(r) } else { Err(Rejection(status = 429, reason = "rate limited")) };
+    },
+    func(r: Request): Result[Request, Rejection] {
+        return if (r.bodySize <= 1024) {
+            Ok(r)
+        } else {
+            Err(Rejection(status = 413, reason = i"body {$ r.bodySize $} bytes too large"))
+        };
+    },
+];
+
+func runPipeline(req: Request): Result[Request, Rejection] {
+    var r = req;
+    for (m in middleware) {
+        r = m(r)?;
+    }
+    return Ok(r);
+}
+
+for (req in [
+    Request(user = "ada", token = "valid", bodySize = 300),
+    Request(user = "ada", token = "nope", bodySize = 1),
+    Request(user = "spammer", token = "valid", bodySize = 1),
+    Request(user = "bo", token = "valid", bodySize = 9000)
+]) {
+    match runPipeline(req) {
+        Ok(r) => println(i"200 handled for {$ r.user $}"),
+        Err(rej) => println(i"{$ rej.status $} {$ rej.reason $}"),
+    }
+}
+@@@END
+@@@ROW a7166eb5-9bd5-57c9-84dd-da09bbbddc43
+@@@LOUP_TOPIC skipping expensive work after a cheap failing check
+@@@HOST_SIDE the image verifier is a workstation-side systems tool that checks firmware images before release
+@@@CHECK run
+@@@INSTRUCTION
+In a systems tool that verifies firmware images, how does `?` contribute to doing the least work possible: when the cheap size check fails, the expensive hash over the whole image should never run. Show the effect.
+@@@EXPLANATION
+`?` returns at the first `Err` (§1-5.7), so arranging checks from cheap to expensive means a failure in a cheap check prevents the expensive ones from running at all, at the cost of a single branch. The program records how many bytes the hash step read; rejected images read none. Nothing about this requires exceptions or extra bookkeeping.
+@@@CODE
+@mode(host.scripted)
+
+var bytesHashed = 0;
+
+func checkSize(image: list[int], expected: int): Result[int, string] {
+    return if (image.length() == expected) {
+        Ok(expected)
+    } else {
+        Err(i"size {$ image.length() $} != {$ expected $}")
+    };
+}
+
+func checkHash(image: list[int], expected: int): Result[int, string] {
+    var h = 17;
+    for (b in image) {
+        h = (h * 31 + b) % 1000003;
+        bytesHashed = bytesHashed + 1;
+    }
+    return if (h == expected) { Ok(h) } else { Err(i"hash {$ h $} != {$ expected $}") };
+}
+
+func verify(image: list[int], size: int, hash: int): Result[string, string] {
+    checkSize(image, size)?;
+    checkHash(image, hash)?;
+    return Ok("image verified");
+}
+
+let image = [1, 2, 3, 4, 5, 6, 7, 8];
+println(repr(verify(image, 9, 0)));
+println(i"bytes hashed so far: {$ bytesHashed $}");
+println(repr(verify(image, 8, 0)));
+println(i"bytes hashed so far: {$ bytesHashed $}");
+@@@END
+@@@ROW bbc2f289-d4a2-505a-ada6-ec0e4ae33943
+@@@LOUP_TOPIC map_err closures run only on the failure path
+@@@CHECK run
+@@@INSTRUCTION
+In a CLI that imports thousands of contacts, I wrap every `parseInt` with `map_err` to add the column name before `?`. Does building that context slow down the lines that parse fine? Show what actually runs.
+@@@EXPLANATION
+`map_err(f)` only calls `f` when the `Result` is an `Err`; on `Ok` the value passes through untouched, so the context-building closure never runs for good lines (§1-5.7 for the `?` that follows). The program counts how many times the closure ran while importing a mostly clean file, and it equals the number of bad lines. That makes rich error context essentially free on the success path.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+var contextBuilt = 0;
+
+func ageOf(row: string): Result[int, string] {
+    let cols = row.split(",");
+    return parseInt(cols[1]).map_err(func(e: string): string {
+        global contextBuilt;
+        contextBuilt = contextBuilt + 1;
+        return i"column 'age' of '{$ cols[0] $}': {$ e $}";
+    });
+}
+
+func importContacts(rows: list[string]): Result[int, string] {
+    var sum = 0;
+    for (r in rows) {
+        sum = sum + ageOf(r)?;
+    }
+    return Ok(sum);
+}
+
+let clean = ["ana,31", "bo,45", "cy,29", "di,52"];
+println(repr(importContacts(clean)));
+println(i"context closures run: {$ contextBuilt $}");
+println(repr(importContacts(["ana,31", "bo,forty", "cy,29"])));
+println(i"context closures run: {$ contextBuilt $}");
+@@@END
+@@@ROW c2d7e443-a91f-5b9b-8d37-c177149f82f9
+@@@LOUP_TOPIC declarative per-shard stage pipelines with ? on threads
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` let a production ETL job describe its per-shard stages declaratively (decode → enrich → validate) and run shards in parallel, while still reporting exactly which shard and stage failed?
+@@@EXPLANATION
+Stages are a list of `(name, fn(int): Result[int, string])` entries; the shard runner folds over them with `?`, tagging the error with the stage name via `map_err` (§1-5.7). Each shard runs on its own thread and returns its `Result`; the main thread reports per shard after `join()`. The pipeline definition is data shared by all shards, and only `Sendable` values (ints, strings, function values) are captured.
+@@@CODE
+@mode(host.scripted)
+
+func decodeStage(x: int): Result[int, string] {
+    return if (x >= 0) { Ok(x) } else { Err("negative raw value") };
+}
+
+func enrichStage(x: int): Result[int, string] {
+    return Ok(x * 10);
+}
+
+func validateStage(x: int): Result[int, string] {
+    return if (x <= 500) { Ok(x) } else { Err(i"value {$ x $} above 500") };
+}
+
+func runShard(values: list[int]): Result[int, string] {
+    let stages: list[(string, fn(int): Result[int, string])] = [
+        ("decode", decodeStage),
+        ("enrich", enrichStage),
+        ("validate", validateStage)
+    ];
+    var total = 0;
+    for (v in values) {
+        var x = v;
+        for (s in stages) {
+            let (name, stage) = s;
+            x = stage(x).map_err(func(e: string): string { return i"stage {$ name $}: {$ e $}"; })?;
+        }
+        total = total + x;
+    }
+    return Ok(total);
+}
+
+let shards = [[1, 2, 3], [4, -5], [10, 70]];
+var handles: list[ThreadHandle[Result[int, string]]] = [];
+for (s in shards) {
+    handles.push(Thread.spawnWith(func() => runShard(s)));
+}
+for (i in 0..handles.length()) {
+    println(i"shard {$ i $}: {$ repr(handles[i].join()) $}");
+}
+@@@END
+@@@ROW cdd45845-c861-55df-af64-66ea84342fba
+@@@LOUP_TOPIC streaming conversion with ? and constant memory
+@@@CHECK run
+@@@INSTRUCTION
+How does `?` help a CLI that converts a large TSV export to CSV keep memory flat, compared with collecting every row's error into a list? Show the streaming version.
+@@@EXPLANATION
+The converter handles one row at a time and emits it immediately; `?` stops at the first bad row with that row's error (§1-5.7), so memory holds one row and one error at most, never a list of all failures or all rows. For a file where any error means the export must be fixed and rerun, that is all the information needed. The output already emitted before the failure is clearly marked as incomplete by the error that follows.
+@@@CODE
+@mode(host.scripted)
+
+func toCsvRow(line: string, n: int): Result[string, string] {
+    let cells = line.split("\t");
+    if (cells.length() != 3) {
+        return Err(i"row {$ n $}: expected 3 tab-separated fields, found {$ cells.length() $}");
+    }
+    var out = "";
+    for (c in cells) {
+        if (c.contains(",")) {
+            return Err(i"row {$ n $}: field '{$ c $}' contains a comma");
+        }
+        out = if (out.length() == 0) { c } else { out + "," + c };
+    }
+    return Ok(out);
+}
+
+func convert(lines: list[string]): Result[int, string] {
+    for (i in 0..lines.length()) {
+        println(toCsvRow(lines[i], i + 1)?);
+    }
+    return Ok(lines.length());
+}
+
+println(repr(convert(["id\tname\tqty", "1\tbolt\t100", "2\tnut\t250"])));
+println(repr(convert(["id\tname\tqty", "1\tbolt, hex\t100", "2\tnut\t250"])));
+@@@END
+@@@ROW d59750b2-e362-5d42-bd77-acda43ea1ee6
+@@@LOUP_TOPIC orchestrating per-item work with ? and a run summary
+@@@CHECK run
+@@@INSTRUCTION
+I'm building a CLI that runs `fetch, rebase, test` across 50 repositories. How does `?` keep the per-repo logic short while the orchestrator still processes every repo and prints a summary that scales to large workspaces?
+@@@EXPLANATION
+Per repo, a function chains the three steps with `?`, so it returns the first failing step's error (§1-5.7). The orchestrator does not use `?` across repos: it matches each repo's `Result`, records successes and failures, and moves on, so one broken repo does not stop the other 49. That split, `?` inside a unit of work and `match` at the loop over units, is what keeps the code small as the workspace grows.
+@@@CODE
+@mode(host.scripted)
+
+func fetch(repo: string): Result[string, string] {
+    return if (repo == "legacy-api") { Err("fetch: remote 'origin' not found") } else { Ok("fetched") };
+}
+
+func rebase(repo: string): Result[string, string] {
+    return if (repo == "web") { Err("rebase: conflict in package.json") } else { Ok("rebased") };
+}
+
+func test(repo: string): Result[string, string] {
+    return Ok("tests passed");
+}
+
+func update(repo: string): Result[string, string] {
+    fetch(repo)?;
+    rebase(repo)?;
+    let t = test(repo)?;
+    return Ok(t);
+}
+
+let repos = ["core", "web", "legacy-api", "docs"];
+var ok: list[string] = [];
+var failed: list[string] = [];
+for (r in repos) {
+    match update(r) {
+        Ok(_) => ok.push(r),
+        Err(e) => failed.push(i"{$ r $} ({$ e $})"),
+    }
+}
+println(i"updated {$ ok.length() $}/{$ repos.length() $}: {$ ok $}");
+for (f in failed) {
+    println(i"  needs attention: {$ f $}");
+}
+@@@END
+@@@ROW db62f1b2-d375-52dc-b3db-e6b62fdf203f
+@@@LOUP_TOPIC refactoring sentinel return codes into Result and ?
+@@@CHECK run
+@@@INSTRUCTION
+Concise refactor, please: my memory-tight parser returns `-1` on error from three helpers and every caller checks `if (x < 0) { return -1; }`. Convert it to `Result` and `?`.
+@@@EXPLANATION
+Each helper returns `Result[int, string]` instead of `-1`, and every `if (x < 0) { return -1; }` becomes a `?` (§1-5.7). The error now explains itself, and a legitimately negative value can no longer be mistaken for failure. No extra memory is involved; the error is a short string built only on failure.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func hours(t: string): Result[int, string] {
+    let h = parseInt(t.substring(0, 2))?;
+    return if (h < 24) { Ok(h) } else { Err(i"hour {$ h $} invalid") };
+}
+
+func minutes(t: string): Result[int, string] {
+    let m = parseInt(t.substring(3, 5))?;
+    return if (m < 60) { Ok(m) } else { Err(i"minute {$ m $} invalid") };
+}
+
+func shape(t: string): Result[string, string] {
+    return if (t.length() == 5 and t.substring(2, 3) == ":") { Ok(t) } else { Err(i"'{$ t $}' is not HH:MM") };
+}
+
+func minutesSinceMidnight(t: string): Result[int, string] {
+    let s = shape(t)?;
+    return Ok(hours(s)? * 60 + minutes(s)?);
+}
+
+for (t in ["07:45", "25:00", "7:45", "12:61", "ab:cd"]) {
+    println(i"{$ t $} -> {$ repr(minutesSinceMidnight(t)) $}");
+}
+@@@END
+@@@ROW fb2e7c0b-d585-50cb-bdf1-032b1ce5db90
+@@@LOUP_TOPIC fixed-point parsing with ? and a compact error enum
+@@@CHECK run
+@@@INSTRUCTION
+Implement a fixed-point decimal parser (two decimal places, stored as an int of hundredths) for a cash register with very little RAM, using `?` so each parsing step stays small and the error type stays tiny.
+@@@EXPLANATION
+The value is kept as an integer number of cents, avoiding floats entirely. Each sub-step (sign, whole part, fraction) is a function returning `Result[int, MoneyError]` with a unit-only enum, and `parseCents` chains them with `?` (§1-5.7). The error values are tags, so failures cost no allocation, and the same unit-enum `Result` shape is what a freestanding build would use, since it has no exceptions.
+@@@CODE
+@mode(host.scripted)
+
+enum MoneyError {
+    Empty;
+    BadDigit;
+    TooManyDecimals;
+}
+
+func digits(s: string): Result[int, MoneyError] {
+    var n = 0;
+    for (ch in s.chars()) {
+        if (not "0123456789".contains(ch)) {
+            return Err(MoneyError.BadDigit);
+        }
+        n = n * 10 + ch.toInt();
+    }
+    return Ok(n);
+}
+
+func fraction(s: string): Result[int, MoneyError] {
+    if (s.length() > 2) {
+        return Err(MoneyError.TooManyDecimals);
+    }
+    let f = digits(s)?;
+    return Ok(if (s.length() == 1) { f * 10 } else { f });
+}
+
+func parseCents(text: string): Result[int, MoneyError] {
+    if (text.length() == 0) {
+        return Err(MoneyError.Empty);
+    }
+    let negative = text.startsWith("-");
+    let body = if (negative) { text.substring(1, text.length()) } else { text };
+    let parts = body.split(".");
+    let whole = digits(parts[0])?;
+    let frac = if (parts.length() > 1) { fraction(parts[1])? } else { 0 };
+    let cents = whole * 100 + frac;
+    return Ok(if (negative) { -cents } else { cents });
+}
+
+for (t in ["12.50", "-3.5", "7", "1.999", "4,20", ""]) {
+    println(i"'{$ t $}' -> {$ repr(parseCents(t)) $}");
+}
+@@@END
+@@@ROW fd890e97-f0ee-5105-92a8-d3194638d72c
+@@@LOUP_TOPIC mapping internal error enums to numeric codes at the edge
+@@@LIB_NAME charger
+@@@CHECK run
+@@@INSTRUCTION
+Our battery charger firmware must report failures to the host as one-byte status codes. How should we manage that so internal code uses expressive errors with `?`, and the numeric codes exist only at the boundary?
+@@@EXPLANATION
+Inside the firmware, functions return `Result[_, ChargeError]` with a descriptive payload enum and chain with `?` (§1-5.7). A single `statusCode` function, an exhaustive `match`, maps each variant to its byte at the host interface; a new variant cannot be added without assigning it a code. Internal code never sees magic numbers, and the host protocol stays stable. The charger logic and the boundary mapping are a `@mode(portable)` library (§1-2.4.7), the firmware's code; the host harness plays the host side, printing the internal error next to the byte it would receive.
+@@@LIB
+@mode(portable)
+
+pub enum ChargeError {
+    NoBattery,
+    OverTemp(celsius: int),
+    CellImbalance(mv: int),
+}
+
+pub func statusCode(e: ChargeError): int {
+    return match e {
+        NoBattery => 1,
+        OverTemp(_) => 2,
+        CellImbalance(_) => 3,
+    };
+}
+
+func detect(present: bool): Result[bool, ChargeError] {
+    if (present) {
+        return Ok(true);
+    }
+    return Err(ChargeError.NoBattery);
+}
+
+func thermal(c: int): Result[int, ChargeError] {
+    if (c <= 45) {
+        return Ok(c);
+    }
+    return Err(ChargeError.OverTemp(celsius = c));
+}
+
+func balance(spread: int): Result[int, ChargeError] {
+    if (spread <= 50) {
+        return Ok(spread);
+    }
+    return Err(ChargeError.CellImbalance(mv = spread));
+}
+
+pub func startCharge(present: bool, temp: int, spread: int): Result[int, ChargeError] {
+    detect(present)?;
+    thermal(temp)?;
+    balance(spread)?;
+    return Ok(0);
+}
+
+## The host interface: one byte per outcome.
+pub func reply(present: bool, temp: int, spread: int): int {
+    return match startCharge(present, temp, spread) {
+        Ok(code) => code,
+        Err(e) => statusCode(e),
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from charger import (ChargeError, startCharge, reply);
+
+for (s in [(true, 30, 10), (false, 30, 10), (true, 52, 10), (true, 30, 90)]) {
+    let (p, t, sp) = s;
+    println(i"internal: {$ repr(startCharge(p, t, sp)) $} -> status byte to host: {$ reply(p, t, sp) $}");
+}
+@@@END
+@@@ROW fe2b5384-d23f-5921-937c-c2d504cb173d
+@@@LOUP_TOPIC errno-style integer errors propagated with ? across joins
+@@@CHECK run
+@@@INSTRUCTION
+At a low level, how can a multithreaded file-scanner keep errno-like integer error codes (2 = not found, 13 = permission denied) while still using `?` in worker code and handling the codes on the main thread?
+@@@EXPLANATION
+`Result[int, int]` is a perfectly good type: the error is just the integer code, and `?` propagates it like any other error (§1-5.7). Integers are `Sendable`, so a worker can return its `Result` through `join()`, and the main thread matches on the code to choose a message or a retry. The codes stay in one small `describe` function.
+@@@CODE
+@mode(host.scripted)
+
+const ENOENT = 2;
+const EACCES = 13;
+let fs = {"/etc/hosts": 0, "/etc/shadow": EACCES};
+
+func openFile(path: string): Result[int, int] {
+    return match fs.get(path) {
+        None => Err(ENOENT),
+        Some(err) => if (err == 0) {
+            Ok(3)
+        } else {
+            Err(err)
+        },
+    };
+}
+
+func scan(path: string): Result[int, int] {
+    let fd = openFile(path)?;
+    return Ok(fd * 100);
+}
+
+func describe(code: int): string {
+    if (code == ENOENT) {
+        return "no such file";
+    }
+    if (code == EACCES) {
+        return "permission denied";
+    }
+    return i"errno {$ code $}";
+}
+
+let paths = ["/etc/hosts", "/etc/shadow", "/etc/missing"];
+var handles: list[ThreadHandle[Result[int, int]]] = [];
+for (p in paths) {
+    handles.push(Thread.spawnWith(func() => scan(p)));
+}
+
+for (i in 0..handles.length()) {
+    match handles[i].join() {
+        Ok(bytes) => println(i"{$ paths[i] $}: scanned {$ bytes $} bytes"),
+        Err(code) => println(i"{$ paths[i] $}: {$ describe(code) $} ({$ code $})"),
+    }
+}
+@@@END
+@@@ROW 05e8765a-721e-553d-b68b-d89f543cabeb
+@@@LOUP_TOPIC board-specific boot steps orchestrated with ?
+@@@LIB_NAME boardboot
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a firmware boot sequence where common steps run first and each board variant registers extra steps, all using `?`, so adding a new board never touches the orchestrator?
+@@@EXPLANATION
+Steps are an enum, and each step returns `Result[Step, BootFault]` where the fault names the step that failed. The orchestrator runs the common steps with `?`, then asks `extraStep(board, i)` for the board's i-th extra step until it gets `None`, running each with `?` too (§1-5.7). A new board only adds arms to `extraStep`; the orchestrator never changes. The boot code is a `@mode(portable)` library (§1-2.4.7), the firmware itself, so the registration table is a `match` rather than a dict of closures; the host harness boots two boards and prints the outcome.
+@@@LIB
+@mode(portable)
+
+pub enum Board {
+    Devkit;
+    Outdoor;
+}
+
+pub enum Step {
+    Clocks;
+    Ram;
+    Usb;
+    LoraRadio;
+    Gps;
+}
+
+pub enum Reason {
+    NoResponse;
+    NoNmeaWithin2s;
+}
+
+pub struct BootFault {
+    pub let step: Step;
+    pub let reason: Reason;
+}
+
+## The board registry: each board lists its extra steps here.
+pub func extraStep(board: Board, i: int): Option[Step] {
+    return match board {
+        Devkit => if (i == 0) { Some(Step.Usb) } else { None },
+        Outdoor => if (i == 0) { Some(Step.LoraRadio) } else if (i == 1) { Some(Step.Gps) } else { None },
+    };
+}
+
+## Simulated hardware: the outdoor board's GPS is silent.
+pub func runStep(s: Step): Result[Step, BootFault] {
+    return match s {
+        Gps => Err(BootFault(step = s, reason = Reason.NoNmeaWithin2s)),
+        _ => Ok(s),
+    };
+}
+
+pub func boot(board: Board): Result[int, BootFault] {
+    runStep(Step.Clocks)?;
+    runStep(Step.Ram)?;
+    var count = 2;
+    var i = 0;
+    while (true) {
+        match extraStep(board, i) {
+            Some(s) => {
+                runStep(s)?;
+                count = count + 1;
+            },
+            None => { return Ok(count); },
+        }
+        i = i + 1;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from boardboot import (Board, Step, BootFault, boot);
+
+for (b in [Board.Devkit, Board.Outdoor]) {
+    match boot(b) {
+        Ok(n) => println(i"{$ b $}: booted, {$ n $} steps ok"),
+        Err(f) => println(i"{$ b $}: boot failed at {$ f.step $}: {$ f.reason $}"),
+    }
+}
+@@@END
+@@@ROW 1dc170f4-f72c-5075-988c-b950361989af
+@@@LOUP_TOPIC rejecting corrupt input before expensive decompression with ?
+@@@CHECK run
+@@@INSTRUCTION
+How do you structure a systems-level archive reader so that a header checksum failure, detected with `?`, stops processing before the costly decompression step, and how can I confirm the decompressor never ran?
+@@@EXPLANATION
+Put the cheap integrity checks first and chain all steps with `?` (§1-5.7); the decompression step only executes if every earlier step returned `Ok`. A counter inside the decompressor confirms it ran only for the valid archive. This is an optimization by structure: no flags, no extra checks, just the order of `?` lines.
+@@@CODE
+@mode(host.scripted)
+
+var decompressCalls = 0;
+
+func headerChecksum(archive: list[int]): Result[int, string] {
+    var s = 0;
+    for (i in 0..3) {
+        s = s + archive[i];
+    }
+    return if (s % 256 == archive[3]) { Ok(s) } else { Err(i"header checksum {$ s % 256 $} != {$ archive[3] $}") };
+}
+
+func decompress(archive: list[int]): Result[list[int], string] {
+    decompressCalls = decompressCalls + 1;
+    var out: list[int] = [];
+    for (b in archive.slice(4, archive.length())) {
+        out.push(b);
+        out.push(b);
+    }
+    return Ok(out);
+}
+
+func readArchive(archive: list[int]): Result[int, string] {
+    headerChecksum(archive)?;
+    let data = decompress(archive)?;
+    return Ok(data.length());
+}
+
+println(repr(readArchive([1, 2, 3, 6, 9, 9, 9])));
+println(repr(readArchive([1, 2, 3, 7, 9, 9, 9])));
+println(i"decompressor ran {$ decompressCalls $} time(s)");
+@@@END
+@@@ROW 245ad13e-07bf-5280-ac37-b50a808c84c9
+@@@LOUP_TOPIC hiding internal error details while propagating with ?
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage `?` in web handlers so that internal failures (SQL text, file paths) never leak to clients, while still giving clients a useful error and keeping the details in logs?
+@@@EXPLANATION
+Give the client-facing layer its own error type, `PublicError`, holding a status, a safe message and a private log detail. Its `From[DbError]` conversion copies the sensitive text only into the log field, so every `?` on a database call converts safely by construction (§1-5.7). The response writer prints only the public part; the log line includes the detail. No handler can forget the redaction, because there is no other path from `DbError` to a response.
+@@@CODE
+@mode(host.scripted)
+
+struct DbError {
+    sql: string;
+    reason: string;
+}
+
+class PublicError implements From[DbError] {
+    pub let status: int;
+    pub let publicMessage: string;
+    pub let logDetail: string;
+
+    new(status: int, publicMessage: string, logDetail: string) {
+        this.status = status;
+        this.publicMessage = publicMessage;
+        this.logDetail = logDetail;
+    }
+
+    pub static func from(e: DbError): PublicError {
+        return PublicError(500, "the service is temporarily unavailable", i"{$ e.reason $} in `{$ e.sql $}`");
+    }
+}
+
+func queryOrders(user: string): Result[int, DbError] {
+    if (user == "eve") {
+        return Err(DbError(sql = "SELECT * FROM orders WHERE owner = 'eve'", reason = "relation \"orders\" is locked"));
+    }
+    return Ok(3);
+}
+
+func ordersHandler(user: string): Result[string, PublicError] {
+    let n = queryOrders(user)?;
+    return Ok(i"{$ n $} orders");
+}
+
+for (u in ["ana", "eve"]) {
+    match ordersHandler(u) {
+        Ok(body) => println(i"200 {$ body $}"),
+        Err(e) => {
+            println(i"{$ e.status $} {$ e.publicMessage $}");
+            println(i"  [log only] {$ e.logDetail $}");
+        },
+    }
+}
+@@@END
+@@@ROW 24d58468-8f64-56ec-9f9f-6090a92cbaed
+@@@LOUP_TOPIC adapting throwing APIs into Result for gradual ? adoption
+@@@CHECK run
+@@@INSTRUCTION
+How do you gradually refactor a production codebase from exceptions to `Result` and `?`, when some functions you call (like a legacy `loadInvoice` that throws) can't be changed yet?
+@@@EXPLANATION
+Wrap each legacy throwing call in a small adapter that catches the specific exception and returns `Err` (and `Ok` otherwise); new code calls the adapter and uses `?` (§1-5.7). The adapter is the only place that knows about the old exception, so when `loadInvoice` is eventually rewritten to return a `Result`, the adapter disappears and callers do not change. Catch only the documented exception type so genuine bugs still surface.
+@@@CODE
+@mode(host.scripted)
+
+class InvoiceMissing : Exception {}
+
+## Legacy code: throws, cannot be changed yet.
+func loadInvoice(id: string): int {
+    let invoices = {"INV-1": 12000, "INV-2": 8000};
+    match invoices.get(id) {
+        Some(v) => return v,
+        None => throw InvoiceMissing(i"invoice {$ id $} not on file"),
+    }
+}
+
+## Adapter: the only place that knows about the exception.
+func tryLoadInvoice(id: string): Result[int, string] {
+    try {
+        return Ok(loadInvoice(id));
+    } catch (InvoiceMissing as e) {
+        return Err(e.message);
+    }
+}
+
+## New code: Result and ? only.
+func statementTotal(ids: list[string]): Result[int, string] {
+    var total = 0;
+    for (id in ids) {
+        total = total + tryLoadInvoice(id)?;
+    }
+    return Ok(total);
+}
+
+println(repr(statementTotal(["INV-1", "INV-2"])));
+println(repr(statementTotal(["INV-1", "INV-9"])));
+@@@END
+@@@ROW 3b12768a-9053-5b65-849d-82de29fc91df
+@@@LOUP_TOPIC refactoring flag-based validation into a ? chain
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor this memory-conscious validator for a smart-lock PIN, which tracks `var ok = true; var why = "";` through a series of ifs, into a declarative `?` chain?
+
+```
+func checkPin(pin: string): string {
+    var ok = true; var why = "";
+    if (pin.length() != 6) { ok = false; why = "length"; }
+    if (ok and pin == "123456") { ok = false; why = "too simple"; }
+    return if (ok) { "ok" } else { why };
+}
+```
+@@@EXPLANATION
+Each `if` that sets the flag becomes its own rule function returning `Result[string, string]`, and the validator lists the rules with `?` (§1-5.7). The shared mutable flags disappear, the return type now distinguishes success from failure instead of overloading a string, and adding a rule is one function and one line. The first failing rule wins, as in the original.
+@@@CODE
+@mode(host.scripted)
+
+func lengthIsSix(pin: string): Result[string, string] {
+    return if (pin.length() == 6) { Ok(pin) } else { Err("PIN must have 6 digits") };
+}
+
+func digitsOnly(pin: string): Result[string, string] {
+    for (ch in pin.chars()) {
+        if (not "0123456789".contains(ch)) {
+            return Err("PIN may contain digits only");
+        }
+    }
+    return Ok(pin);
+}
+
+func notTrivial(pin: string): Result[string, string] {
+    let banned = ["123456", "000000", "111111", "654321"];
+    return if (banned.contains(pin)) { Err("PIN is too simple") } else { Ok(pin) };
+}
+
+func checkPin(pin: string): Result[string, string] {
+    lengthIsSix(pin)?;
+    digitsOnly(pin)?;
+    notTrivial(pin)?;
+    return Ok("ok");
+}
+
+for (pin in ["428915", "1234", "12a456", "123456"]) {
+    println(i"{$ pin $}: {$ repr(checkPin(pin)) $}");
+}
+@@@END
+@@@ROW 40d7cb1e-60e5-5e71-8a9e-edbc8cf0b942
+@@@LOUP_TOPIC per-thread reduction with ? to avoid holding partial outputs
+@@@CHECK run
+@@@INSTRUCTION
+How do you process a large sensor log in parallel chunks with `?` for validation, without keeping every chunk's parsed samples in memory at once on a 256 MB edge box?
+@@@EXPLANATION
+Have each thread reduce its chunk to a single summary (here a sum and a count) while validating with `?` (§1-5.7), and return only that summary as `Result[(int, int), string]`. The parsed samples live only inside the worker's loop, so peak memory is one chunk per thread plus a few ints, never all samples. The main thread combines the summaries after `join()`.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func sample(text: string): Result[int, string] {
+    let v = parseInt(text)?;
+    return if (v >= 0 and v <= 1023) { Ok(v) } else { Err(i"sample {$ v $} outside 10-bit range") };
+}
+
+func reduceChunk(lines: list[string]): Result[(int, int), string] {
+    var sum = 0;
+    var count = 0;
+    for (l in lines) {
+        sum = sum + sample(l)?;
+        count = count + 1;
+    }
+    return Ok((sum, count));
+}
+
+func average(chunks: list[list[string]]): Result[int, string] {
+    var handles: list[ThreadHandle[Result[(int, int), string]]] = [];
+    for (c in chunks) {
+        handles.push(Thread.spawnWith(func() => reduceChunk(c)));
+    }
+    var sum = 0;
+    var count = 0;
+    for (h in handles) {
+        let (s, n) = h.join()?;
+        sum = sum + s;
+        count = count + n;
+    }
+    return Ok(sum / count);
+}
+
+println(repr(average([["100", "200"], ["300", "400", "500"]])));
+println(repr(average([["100", "200"], ["300", "4000"]])));
+@@@END
+@@@ROW 415b9d4c-e37e-58ef-8460-1a484fde9a81
+@@@LOUP_TOPIC a high-level async library API returning Result built with ?
+@@@CHECK run
+@@@INSTRUCTION
+How do you expose a high-level library function `fetchDashboard(user)` that starts several async data fetches, uses `?` internally, and returns a single `Result` so callers never deal with tasks or partial data?
+@@@EXPLANATION
+The public function is an `async func` returning `Task[Result[Dashboard, string]]`. Internally it starts each fetch, awaits them, and unwraps each with `?` (§1-5.7, §2-1.1); if any fails, the caller receives that error and no half-filled dashboard. Callers write one `await` and one `match`. Starting every fetch before awaiting any expresses that they are independent.
+@@@CODE
+@mode(host.scripted)
+
+struct Dashboard {
+    unread: int;
+    tasks: int;
+    plan: string;
+}
+
+async func unreadCount(user: string): Task[Result[int, string]] {
+    return Ok(user.length());
+}
+
+async func openTasks(user: string): Task[Result[int, string]] {
+    return if (user == "mallory") { Err("task service: 403 forbidden") } else { Ok(7) };
+}
+
+async func plan(user: string): Task[Result[string, string]] {
+    return Ok(if (user == "ada") { "pro" } else { "free" });
+}
+
+pub async func fetchDashboard(user: string): Task[Result[Dashboard, string]] {
+    let a = unreadCount(user);
+    let b = openTasks(user);
+    let c = plan(user);
+    let unread = (await a)?;
+    let tasks = (await b)?;
+    let p = (await c)?;
+    return Ok(Dashboard(unread = unread, tasks = tasks, plan = p));
+}
+
+for (u in ["ada", "mallory"]) {
+    match await fetchDashboard(u) {
+        Ok(d) => println(i"{$ u $}: {$ d $}"),
+        Err(e) => println(i"{$ u $}: dashboard unavailable ({$ e $})"),
+    }
+}
+@@@END

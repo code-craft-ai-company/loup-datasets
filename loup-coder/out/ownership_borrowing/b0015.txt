@@ -1,0 +1,1625 @@
+@@@ROW a343a7bb-ffd5-587c-b5a8-2c14538fe478
+@@@LOUP_TOPIC value-captured inputs for declarative parallel maps
+@@@CHECK run
+@@@INSTRUCTION
+I'd like to express a bioinformatics k-mer count declaratively: "split the reads into chunks, count 3-mers per chunk in parallel, merge the dictionaries". How does Loup's stance on dangling references make that parallel style safe by default, without me reasoning about buffer lifetimes?
+@@@EXPLANATION
+In the declarative style each parallel step is a function from input values to an output value. Loup matches that model at the thread boundary: a `Thread.spawnWith` closure may only capture Sendable values, such as strings and lists, which the thread receives as its own values (§2-1.8.1), and ordinary class instances are rejected (`E_NON_SENDABLE_CAPTURE`). There are no raw pointers into the spawning frame, so the "chunk" a thread reads cannot be freed while it works, and the merged result arrives through `join()` as a value. The program counts 3-mers in two chunks of DNA reads in parallel and merges them.
+@@@CODE
+@mode(host.scripted)
+
+func countKmers(seqs: list[string], k: int): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (r in seqs) {
+        for (i in 0..r.length() - k + 1) {
+            let kmer = r.substring(i, i + k);
+            counts[kmer] = (counts.get(kmer) ?? 0) + 1;
+        }
+    }
+    return counts;
+}
+
+func merge(a: dict[string, int], b: dict[string, int]): dict[string, int] {
+    var out = a;
+    for (key in b.keys()) {
+        out[key] = (out.get(key) ?? 0) + b[key];
+    }
+    return out;
+}
+
+let sequences = ["ACGTAC", "GTACGT", "ACGACG", "TTACGA"];
+let chunks = [sequences[0:2], sequences[2:4]];
+var handles: list[ThreadHandle[dict[string, int]]] = [];
+for (c in chunks) {
+    handles.push(Thread.spawnWith(func() => countKmers(c, 3)));
+}
+var total: dict[string, int] = {};
+for (h in handles) {
+    total = merge(total, h.join());
+}
+for (kmer in ["ACG", "GTA", "TAC", "CGA"]) {
+    println(i"{$ kmer $}: {$ total.get(kmer) ?? 0 $}");
+}
+@@@END
+@@@ROW ac986db7-51ce-58fb-aecd-6903d8b440d4
+@@@LOUP_TOPIC validators that read input and return values instead of retaining it
+@@@CHECK run
+@@@INSTRUCTION
+Code review on an insurance-claims validator: the author's `ClaimValidator` stores a reference to the last claim it saw "for error messages", and mutates a shared errors list. Using Loup's rules, what's the cleaner, declarative design, and how does it avoid holding on to claims longer than needed?
+@@@EXPLANATION
+A validator that only judges its input should take it with the default `reads` verb, which lends the claim for the call and forbids changing it (§3-2.4.9), and should return its findings as a new value. Then nothing outlives the call: no stored "last claim", no shared mutable list that another caller can clear. If a component really must keep a claim, the `shares` verb makes that visible at every call site; in ARC terms that reference also keeps the claim alive (§1-8.1.1), which is exactly the extra lifetime the review should question. The declarative version composes rules as a list of functions, each returning an optional message, and the program validates two claims.
+@@@CODE
+@mode(host.scripted)
+
+struct Claim {
+    id: string;
+    amount: int;
+    policyActive: bool;
+    diagnosisCode: string;
+}
+
+let rules: list[fn(Claim): Option[string]] = [
+    func(c: Claim): Option[string] {
+        if (c.amount <= 0) {
+            return Some("amount must be positive");
+        }
+        return None;
+    },
+    func(c: Claim): Option[string] {
+        if (not c.policyActive) {
+            return Some("policy is not active");
+        }
+        return None;
+    },
+    func(c: Claim): Option[string] {
+        if (c.diagnosisCode.length() != 5) {
+            return Some(i"bad diagnosis code '{$ c.diagnosisCode $}'");
+        }
+        return None;
+    },
+];
+
+func validate(c: Claim): list[string] {
+    var errors: list[string] = [];
+    for (rule in rules) {
+        match rule(c) {
+            Some(msg) => errors.push(i"{$ c.id $}: {$ msg $}"),
+            None => {},
+        }
+    }
+    return errors;
+}
+
+let claims = [
+    Claim(id = "CLM-1", amount = 4200, policyActive = true, diagnosisCode = "J45.9"),
+    Claim(id = "CLM-2", amount = 0, policyActive = false, diagnosisCode = "X1"),
+];
+for (c in claims) {
+    let errs = validate(c);
+    if (errs.length() == 0) {
+        println(i"{$ c.id $}: ok");
+    } else {
+        for (e in errs) {
+            println(e);
+        }
+    }
+}
+@@@END
+@@@ROW b581f342-d246-5019-9b41-08b72b02b723
+@@@LOUP_TOPIC value snapshots for serialization on worker threads
+@@@CHECK run
+@@@INSTRUCTION
+In production, we want to serialize order audit records on a background thread so the request path isn't slowed down. The `Order` is a class that the request handler keeps mutating. How do I hand the data to the thread in Loup so serialization is thread-safe and can't race with, or outlive, the live order?
+@@@EXPLANATION
+Take a value snapshot. Copy the fields the serializer needs into a struct; structs are values and may not hold class references (`E_STRUCT_CLASS_FIELD`, §1-10.3.1), so the snapshot is fully independent of the live `Order`. A struct is Sendable, so a `Thread.spawnWith` closure may capture it, while capturing the `Order` itself is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The handler can then keep mutating its order, and the thread serializes the snapshot as it was at the moment of capture. The program snapshots an order, changes the live order, and shows the thread's output reflecting the snapshot.
+@@@CODE
+@mode(host.scripted)
+
+class Order {
+    pub let id: string;
+    pub var status: string = "new";
+    pub var items: list[string] = [];
+    new(id: string) {
+        this.id = id;
+    }
+}
+
+struct AuditRecord {
+    id: string;
+    status: string;
+    items: list[string];
+}
+
+func snapshot(o: Order): AuditRecord {
+    return AuditRecord(id = o.id, status = o.status, items = o.items);
+}
+
+func serialize(r: AuditRecord): string {
+    return i"{$ r.id $}|{$ r.status $}|{$ r.items.join(";") $}";
+}
+
+let order = Order("ORD-9001");
+safe {
+    order.items.push("keyboard");
+    order.items.push("mouse");
+    order.status = "paid";
+}
+let record = snapshot(order);
+let writer = Thread.spawnWith(func() => serialize(record));
+
+safe {
+    order.status = "shipped";
+    order.items.push("gift wrap");
+}
+println(i"audit line: {$ writer.join() $}");
+println(i"live order: {$ order.status $}, {$ order.items.length() $} items");
+@@@END
+@@@ROW bacef807-9f73-50c5-b3f6-f08d276d030d
+@@@LOUP_TOPIC unique ownership of a large scratch arena
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-capped thermal camera, frame decoding uses one large scratch arena that is passed from the decoder to the denoiser to the encoder. Explain how wrapping it in a `unique let` binding (and `takes` hand-offs) makes the pipeline robust: no stage can keep a stale alias to an arena a later stage is reusing.
+@@@EXPLANATION
+`unique let` declares the only reference to an object; assigning it moves ownership and the old binding is dead (`E_USE_AFTER_MOVE`), and passing it to a `takes` parameter consumes it (`E_USE_AFTER_TAKE`) (§3-2.4.7, §3-2.4.9). So at any moment exactly one stage owns the arena, and the compiler rejects any attempt to keep using it after handing it on, which is precisely the stale-alias bug. Each stage returns the arena when done, transferring ownership back. In native builds a move needs no reference counting, so the guarantee is free. The program pushes one arena through three stages.
+@@@CODE
+@mode(host.scripted)
+
+class Arena {
+    pub var bytes: list[int] = [];
+    pub var owner: string = "none";
+}
+
+safe func decode(takes a: Arena, frame: int): Arena {
+    a.owner = "decoder";
+    a.bytes = [];
+    for (i in 0..16) {
+        a.bytes.push((frame * 31 + i * 7) % 256);
+    }
+    return a;
+}
+
+safe func denoise(takes a: Arena): Arena {
+    a.owner = "denoiser";
+    for (i in 1..a.bytes.length()) {
+        a.bytes[i] = (a.bytes[i] + a.bytes[i - 1]) / 2;
+    }
+    return a;
+}
+
+safe func encode(takes a: Arena): string {
+    var sum = 0;
+    for (b in a.bytes) {
+        sum = sum + b;
+    }
+    return i"encoded by {$ a.owner $}-pipeline, checksum {$ sum $}";
+}
+
+unique let arena = Arena();
+safe {
+    let decoded = decode(takes: arena, 7);
+    # arena.bytes.length();   // E_USE_AFTER_TAKE: the decoder owns the arena now
+    let clean = denoise(takes: decoded);
+    println(encode(takes: clean));
+}
+@@@END
+@@@ROW c4adc64f-96ee-54d8-b493-cdd30b22ce3b
+@@@LOUP_TOPIC spawnBlocking over captured values in a CLI
+@@@CHECK run
+@@@INSTRUCTION
+For `dupfind`, a CLI that finds duplicate files by hashing their contents, I want the hashing to be expressed declaratively and offloaded with `spawnBlocking`. Explain how Loup keeps the offloaded closures from referring to data that might be gone by the time they run.
+@@@EXPLANATION
+`spawnBlocking(body)` sends a synchronous closure to a worker pool and returns a `Task` for its result. Everything the closure captures must be Sendable, and capturing a class instance is a compile error (`E_BLOCKING_CAPTURE`, §2-1.9.3), so the closure works on its own string and number values. It therefore cannot refer to an object that the CLI mutates or drops in the meantime. The results come back through `await`. The declarative shape is a mapping from file name to hash, followed by a grouping step. The capture rules hold however the pool schedules the closure, so the code is correct whether or not the work overlaps. The program hashes five in-memory files and reports the duplicates.
+@@@CODE
+@mode(host.scripted)
+
+let ALPHABET = " !abcdefghijklmnopqrstuvwxyz";
+
+func djb2(text: string): int {
+    var h = 5381;
+    for (i in 0..text.length()) {
+        h = (h * 33 + ALPHABET.indexOf(text[i]) + 1) % 1000000007;
+    }
+    return h;
+}
+
+let files: dict[string, string] = {
+    "a.txt": "hello world",
+    "b.txt": "goodbye",
+    "copy-of-a.txt": "hello world",
+    "c.txt": "hello world!",
+    "old/b.txt": "goodbye",
+};
+
+var byHash: dict[int, list[string]] = {};
+for (name in files.keys()) {
+    let content = files[name];
+    let h = await spawnBlocking(func() => djb2(content));
+    var group = byHash.get(h) ?? [];
+    group.push(name);
+    byHash[h] = group;
+}
+for (h in byHash.keys()) {
+    let group = byHash[h];
+    if (group.length() > 1) {
+        group.sort(func(a: string, b: string) => a.compareTo(b));
+        println(i"duplicates: {$ group.join(", ") $}");
+    }
+}
+@@@END
+@@@ROW c800eed0-2e57-53ea-ac75-8f194c72b104
+@@@LOUP_TOPIC replacing labelled borrows in async signatures with owned buffers
+@@@CHECK run
+@@@INSTRUCTION
+Low-level refactor: my async DNS resolver had `async func parseAnswer[lifetime ~p](borrow[~p] packet: list[int]): Task[string]` so it could parse without copying, and the compiler rejected it. How should I refactor it, and what does that restriction protect me from?
+@@@EXPLANATION
+The restriction (`E_BORROW_ASYNC`, §3-2.4.2 rule 5) exists because a task can suspend at an `await` and resume after the caller's frame is gone; a borrow labelled with a region of that frame could then point at freed memory, the async form of a dangling pointer. The refactor gives the task ownership instead: `takes packet: list[int]` moves the buffer into the task with no copy, and the caller can no longer touch it (`E_USE_AFTER_TAKE`). A plain `reads` parameter is also accepted when the caller should keep the buffer. Low-level parsing inside the task still uses checked indexing, so a truncated packet throws `IndexError` rather than reading beyond the buffer. The program parses one well-formed and one truncated answer.
+@@@CODE
+@mode(host.scripted)
+
+# Before (rejected): async func parseAnswer[lifetime ~p](borrow[~p] packet: list[int]): Task[string]
+
+async func parseAnswer(takes packet: list[int]): Task[string] {
+    let rdlength = packet[0] * 256 + packet[1];
+    if (rdlength != 4) {
+        return i"unsupported rdata length {$ rdlength $}";
+    }
+    return i"{$ packet[2] $}.{$ packet[3] $}.{$ packet[4] $}.{$ packet[5] $}";
+}
+
+var good = [0, 4, 93, 184, 216, 34];
+println(await parseAnswer(takes: good));
+
+var truncated = [0, 4, 10, 0];
+try {
+    println(await parseAnswer(takes: truncated));
+} catch (IndexError as e) {
+    println(i"truncated packet rejected: {$ e.message $}");
+}
+@@@END
+@@@ROW ce995168-21ce-5b53-a9e7-661ef404c4d8
+@@@LOUP_TOPIC lifetime-labelled views over byte buffers for validation without copies
+@@@CHECK run
+@@@INSTRUCTION
+I validate chunk headers in PNG files in a systems tool and want it fast: no copying the 8 KiB buffer per chunk. How do Loup's lifetime labels let a `ChunkView` struct point into the buffer safely, and what would the compiler do if a view outlived the buffer?
+@@@EXPLANATION
+A struct can hold a borrow of a list if it declares the region the borrow comes from: `struct ChunkView[lifetime ~buf] { borrow[~buf] data: list[int]; offset: int; }` (§1-10.11). A function returning `ChunkView[~b]` from `borrow[~b] data` ties each view to the buffer, so building views costs nothing and nothing is copied. The compiler checks that no view is used beyond the buffer's scope; with an unlabelled, inferred-lifetime struct, returning or storing it outward is rejected (`E_INFERRED_LIFETIME_RETURN`, `E_INFERRED_LIFETIME_ESCAPE`). All reads go through checked indexing, so a lying length field throws instead of reading past the buffer. The program walks the chunk headers of a small synthetic PNG body.
+@@@CODE
+@mode(host.scripted)
+
+let LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+struct ChunkView[lifetime ~buf] {
+    borrow[~buf] data: list[int];
+    offset: int;
+
+    pub func length(): int {
+        let d = this.data;
+        let o = this.offset;
+        return ((d[o] * 256 + d[o + 1]) * 256 + d[o + 2]) * 256 + d[o + 3];
+    }
+
+}
+
+func kindOf[lifetime ~s](c: ChunkView[~s]): string {
+    var s = "";
+    for (i in 4..8) {
+        s = s + LETTERS[c.data[c.offset + i] - 65];
+    }
+    return s;
+}
+
+func chunkAt[lifetime ~b](borrow[~b] data: list[int], offset: int): ChunkView[~b] {
+    return ChunkView(data = data, offset = offset);
+}
+
+func append(edits out: list[int], values: list[int]): void {
+    for (v in values) {
+        out.push(v);
+    }
+}
+
+func appendAscii(edits out: list[int], s: string): void {
+    for (i in 0..s.length()) {
+        out.push(LETTERS.indexOf(s[i]) + 65);
+    }
+}
+
+var body: list[int] = [];
+append(edits: body, [0, 0, 0, 2]);
+appendAscii(edits: body, "IHDR");
+append(edits: body, [1, 2, 0, 0, 0, 0]);
+appendAscii(edits: body, "IEND");
+var offset = 0;
+while (offset < body.length()) {
+    let c = chunkAt(body, offset);
+    println(i"chunk {$ kindOf(c) $} at {$ offset $}, {$ c.length() $} data bytes");
+    offset = offset + 8 + c.length();
+}
+@@@END
+@@@ROW d28b2d6d-d5a4-5f23-aa4e-99494716dfc9
+@@@LOUP_TOPIC borrowed token checks with owned cache entries
+@@@CHECK run
+@@@INSTRUCTION
+Our API gateway validates bearer tokens on every request and caches the verdict. How does Loup let the validation path stay allocation-free (no token copies) while the cache still never holds a reference into a request that has finished?
+@@@EXPLANATION
+The hot path takes the token through a `borrow` parameter: the function reads the request's string where it lies, with no copy, and a plain borrow is limited to the call, so it is never retained (§3-2.4.1). The cache stores owned data: a dict keyed by string holds its own key and value (collections copy what they store, §1-10.3), so after the request is gone the cache refers to nothing of it. The verdict is a small struct, also a value. Only cache misses pay for the full check. The program validates five requests, three of which hit the cache.
+@@@CODE
+@mode(host.scripted)
+
+struct Verdict {
+    ok: bool;
+    subject: string;
+}
+
+var cache: dict[string, Verdict] = {};
+var fullChecks = 0;
+
+func check(borrow token: string): Verdict {
+    fullChecks = fullChecks + 1;
+    let parts = token.split(".");
+    if (parts.length() != 3 or parts[2] != "sig") {
+        return Verdict(ok = false, subject = "");
+    }
+    return Verdict(ok = true, subject = parts[1]);
+}
+
+func authorize(borrow token: string): Verdict {
+    match cache.get(token) {
+        Some(v) => return v,
+        None => {
+            let v = check(borrow token);
+            cache[token] = v;
+            return v;
+        },
+    }
+}
+
+for (t in ["hdr.alice.sig", "hdr.bob.sig", "hdr.alice.sig", "hdr.eve.forged", "hdr.alice.sig"]) {
+    let v = authorize(t);
+    println(i"{$ t $}: {$ if (v.ok) { "allow " + v.subject } else { "deny" } $}");
+}
+println(i"full checks: {$ fullChecks $}, cache entries: {$ cache.length() $}");
+@@@END
+@@@ROW df6b1e60-c78b-5dd7-bdcc-f5a57edb0d94
+@@@LOUP_TOPIC dictionary values as copies rather than live references
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing a `tagctl rename OLD NEW` command over an index `dict[string, list[string]]` of tag → file names. In Python I'd grab the list, delete the old key, and still mutate the list. What happens in Loup, and how does the language's value semantics keep the implementation safe from referring to a removed entry?
+@@@EXPLANATION
+In Loup a list is a value, and reading one out of a dict into a binding copies it (§1-10.3, "collection values"). So `var files = index[old]` gives you an independent list: removing `old` afterwards cannot leave you holding a reference into a deleted entry, and changing `files` does not change the index until you store it under the new key. To change a list where it lives, write through the dict element itself, as in `index[tag].push(x)`. The safe rename is: copy out, store under the new key (merging if it exists), remove the old key. The program renames one tag, merges another, and shows the old key is gone.
+@@@CODE
+@mode(host.scripted)
+
+var index: dict[string, list[string]] = {
+    "draft": ["intro.md", "plan.md"],
+    "wip": ["api.md"],
+    "review": ["faq.md"],
+};
+
+func rename(edits idx: dict[string, list[string]], oldTag: string, newTag: string): string {
+    if (not idx.contains(oldTag)) {
+        return i"no tag '{$ oldTag $}'";
+    }
+    var files = idx[oldTag];
+    var target = idx.get(newTag) ?? [];
+    for (f in files) {
+        if (not target.contains(f)) {
+            target.push(f);
+        }
+    }
+    idx[newTag] = target;
+    idx.remove(oldTag);
+    files.push("not-stored.md");
+    return i"renamed '{$ oldTag $}' -> '{$ newTag $}' ({$ target.length() $} files)";
+}
+
+println(rename(edits: index, "draft", "proposal"));
+println(rename(edits: index, "wip", "review"));
+println(rename(edits: index, "gone", "x"));
+index["proposal"].push("budget.md");
+for (tag in ["proposal", "review", "draft"]) {
+    println(i"{$ tag $}: {$ index.get(tag) ?? [] $}");
+}
+@@@END
+@@@ROW e1d5cd09-a213-5b82-b802-73d83e7ab4f5
+@@@LOUP_TOPIC owning supervisors with weak back-references to children's parent
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a process supervisor (like a tiny systemd) in Loup: the supervisor owns `Child` objects, each child needs to notify its supervisor when it exits, and retired children are handed to a reaper. What's the idiomatic ownership layout so nothing ends up pointing at a supervisor or child that's gone?
+@@@EXPLANATION
+Ownership flows one way: the supervisor's list holds strong references to its children, and each child's link back to the supervisor is a `weak` field typed `Supervisor?`, so the two never form a counting cycle (§1-8.6, §3-2.4). Notifications go through the weak link with a `match`, which forces the `None` case to be handled. Retiring a child removes it from the supervisor's list and hands it to the reaper with `takes`, so the orchestration code cannot touch it afterwards (`E_USE_AFTER_TAKE`). The program starts three services, one exits and is restarted, and one is retired to the reaper.
+@@@CODE
+@mode(host.scripted)
+
+class Supervisor {
+    pub var children: list[Child] = [];
+    pub var restarts: int = 0;
+    pub modifier func childExited(name: string): void {
+        this.restarts = this.restarts + 1;
+        println(i"supervisor: {$ name $} exited, restarting");
+    }
+}
+
+class Child {
+    pub let name: string;
+    pub weak var parent: Supervisor? = None;
+    new(name: string) {
+        this.name = name;
+    }
+    pub func exit(): void {
+        match this.parent {
+            Some(s) => {
+                safe {
+                    s.childExited(this.name);
+                }
+            },
+            None => println(i"{$ this.name $}: no supervisor to notify"),
+        }
+    }
+}
+
+func reap(takes c: Child): void {
+    println(i"reaper: collected {$ c.name $}");
+}
+
+safe func spawnChild(edits sup: Supervisor, name: string): void {
+    let c = Child(name);
+    c.parent = Some(sup);
+    sup.children.push(c);
+}
+
+let sup = Supervisor();
+safe {
+    spawnChild(edits: sup, "sshd");
+    spawnChild(edits: sup, "cron");
+    spawnChild(edits: sup, "logd");
+}
+sup.children[1].exit();
+safe {
+    let retired = sup.children.remove(2);
+    reap(takes: retired);
+}
+println(i"{$ sup.children.length() $} children supervised, {$ sup.restarts $} restart(s)");
+@@@END
+@@@ROW e29ebf4f-ba99-537f-a0f6-e143827114d8
+@@@LOUP_TOPIC interning tables that hand out ids instead of references
+@@@CHECK run
+@@@INSTRUCTION
+Design question for a memory-tight compiler front end: I want to intern identifier strings so each distinct name is stored once. Should callers get references to the stored strings or integer ids? Explain the idiomatic Loup design and how it avoids dangling handles if the table is ever reset.
+@@@EXPLANATION
+Hand out integer ids. An id is a plain value, so tokens and AST nodes stay small structs (and structs may not hold class references anyway, §1-10.3.1). The table keeps one copy of each string, and resolving an id goes through a lookup that is bounds-checked: an id from a table that was reset cannot read garbage; the `name` method returns an `Option`, so a stale id surfaces as `None` instead of a crash. If callers held references into the table instead, ARC would keep the strings alive after a reset, defeating the memory saving. A generation number on the table catches stale ids from an earlier generation. The program interns a token stream, resets the table, and resolves an old id.
+@@@CODE
+@mode(host.scripted)
+
+struct Sym {
+    id: int;
+    generation: int;
+}
+
+class Interner {
+    var names: list[string] = [];
+    var ids: dict[string, int] = {};
+    var generation: int = 0;
+
+    pub modifier func intern(name: string): Sym {
+        match this.ids.get(name) {
+            Some(id) => return Sym(id = id, generation = this.generation),
+            None => {
+                this.names.push(name);
+                this.ids[name] = this.names.length() - 1;
+                return Sym(id = this.names.length() - 1, generation = this.generation);
+            },
+        }
+    }
+
+    pub func name(s: Sym): Option[string] {
+        if (s.generation != this.generation or s.id >= this.names.length()) {
+            return None;
+        }
+        return Some(this.names[s.id]);
+    }
+
+    pub modifier func reset(): void {
+        this.names = [];
+        this.ids = {};
+        this.generation = this.generation + 1;
+    }
+
+    pub func size(): int {
+        return this.names.length();
+    }
+}
+
+let table = Interner();
+var syms: list[Sym] = [];
+safe {
+    for (word in "let x = x + y * x".split(" ")) {
+        syms.push(table.intern(word));
+    }
+}
+println(i"{$ syms.length() $} tokens, {$ table.size() $} distinct names");
+println(i"token 3 is '{$ table.name(syms[3]) ?? "?" $}'");
+safe {
+    table.reset();
+}
+println(i"after reset, token 3 resolves to: {$ table.name(syms[3]) ?? "<stale id>" $}");
+@@@END
+@@@ROW e7cc5f9d-246c-5f03-9a42-adc0404596b3
+@@@LOUP_TOPIC Result values for configuration validation without retained references
+@@@CHECK run
+@@@INSTRUCTION
+How do I validate a `deployctl` config file declaratively in Loup — each key parsed into a typed value, with every problem reported — and why does returning `Result` values rather than handing out references into the parsed text avoid lifetime headaches?
+@@@EXPLANATION
+Each parse function takes the raw text with the default `reads` verb and returns `Result[T, string]`: `Ok(value)` with an owned value, or `Err(message)`. Because the results are values (ints, strings, structs), the parsed config does not refer back into the input text, so the text can be discarded and nothing dangles; no lifetime annotations are needed. The validation step collects every `Err` instead of stopping at the first, which is the declarative part: rules are data, applied uniformly. The program validates one good and one bad config.
+@@@CODE
+@mode(host.scripted)
+
+struct Config {
+    replicas: int;
+    region: string;
+}
+
+func parseReplicas(raw: string): Result[int, string] {
+    let n = raw.toInt();
+    if (n < 1 or n > 50) {
+        return Err(i"replicas must be 1..50, got {$ raw $}");
+    }
+    return Ok(n);
+}
+
+func parseRegion(raw: string): Result[string, string] {
+    if (not ["eu-west", "us-east", "ap-south"].contains(raw)) {
+        return Err(i"unknown region '{$ raw $}'");
+    }
+    return Ok(raw);
+}
+
+func load(text: string): Result[Config, list[string]] {
+    var kv: dict[string, string] = {};
+    for (line in text.split("\n")) {
+        let parts = line.split("=");
+        if (parts.length() == 2) {
+            kv[parts[0].trim()] = parts[1].trim();
+        }
+    }
+    var errors: list[string] = [];
+    var replicas = 0;
+    var region = "";
+    match parseReplicas(kv.get("replicas") ?? "0") {
+        Ok(n) => { replicas = n; },
+        Err(e) => errors.push(e),
+    }
+    match parseRegion(kv.get("region") ?? "") {
+        Ok(r) => { region = r; },
+        Err(e) => errors.push(e),
+    }
+    if (errors.length() > 0) {
+        return Err(errors);
+    }
+    return Ok(Config(replicas = replicas, region = region));
+}
+
+for (text in ["replicas = 3\nregion = eu-west", "replicas = 99\nregion = mars-1"]) {
+    match load(text) {
+        Ok(c) => println(i"ok: {$ c.replicas $} replicas in {$ c.region $}"),
+        Err(errs) => println(i"invalid: {$ errs.join("; ") $}"),
+    }
+}
+@@@END
+@@@ROW ec562096-9802-5ae2-b7c2-58b28ab106d0
+@@@LOUP_TOPIC giving each thread only its slice of the data
+@@@CHECK run
+@@@INSTRUCTION
+Memory question for a multi-threaded tick-data analyzer: I have one large list of trades and want 4 threads to compute VWAP per segment. If each thread captures the whole list, does each get its own copy? How should I orchestrate this in Loup to keep memory down while still never sharing anything that could dangle?
+@@@EXPLANATION
+A list captured by a thread closure is a Sendable value, and the specification says the thread receives a copy (§2-1.8.1); the runtime may share storage until a write, but you should not design around that. The memory-efficient orchestration is to hand each thread only its segment, `trades[a:b]`, a slice that produces a new list of just that range (§1-5.3), so the total data handed out equals the original once, not four times. Each thread returns a small result struct through `join()`, and nothing mutable is shared, so there is nothing to dangle or race. The program computes VWAP for four segments of a 16-trade list.
+@@@CODE
+@mode(host.scripted)
+
+struct Trade {
+    price: int;
+    qty: int;
+}
+
+struct Vwap {
+    notional: int;
+    volume: int;
+}
+
+func vwap(trades: list[Trade]): Vwap {
+    var notional = 0;
+    var volume = 0;
+    for (t in trades) {
+        notional = notional + t.price * t.qty;
+        volume = volume + t.qty;
+    }
+    return Vwap(notional = notional, volume = volume);
+}
+
+var trades: list[Trade] = [];
+for (i in 0..16) {
+    trades.push(Trade(price = 100 + i % 5, qty = 10 + i));
+}
+
+let segment = trades.length() / 4;
+var handles: list[ThreadHandle[Vwap]] = [];
+for (s in 0..4) {
+    let part = trades[s * segment:(s + 1) * segment];
+    handles.push(Thread.spawnWith(func() => vwap(part)));
+}
+var notional = 0;
+var volume = 0;
+for (s in 0..4) {
+    let v = handles[s].join();
+    println(i"segment {$ s $}: vwap {$ v.notional / v.volume $}");
+    notional = notional + v.notional;
+    volume = volume + v.volume;
+}
+println(i"overall vwap: {$ notional / volume $}");
+@@@END
+@@@ROW ef3f8252-b04f-574c-9670-211f199792b4
+@@@LOUP_TOPIC synchronized progress reporting shared by worker threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+My `host.native` image-resizing CLI runs four worker threads and shows a progress line. All workers need to update one progress object. How does Loup make that thread-safe, and why can't a worker ever update a progress object that the CLI has already torn down?
+@@@EXPLANATION
+Declare the progress tracker as a `synchronized class` that `implements Sendable`: each `modifier` method runs under the instance's lock, so concurrent updates cannot interleave, and threads are allowed to capture it (§3-2.4.13, §2-1.8.1). The tracker is a class instance shared by reference, and each thread's captured reference keeps it alive (ARC semantics), so the CLI cannot free it while a worker still holds it; there is no manual delete to get wrong. Reads of `var` fields go through `modifier` methods as well, so the summary is consistent. The program resizes 20 synthetic images across four threads and prints the final progress.
+@@@CODE
+@mode(host.native)
+
+synchronized class Progress implements Sendable {
+    let total: int;
+    var done: int = 0;
+    var failed: int = 0;
+
+    new(total: int) {
+        this.total = total;
+    }
+
+    pub modifier func finished(ok: bool): void {
+        if (ok) {
+            this.done = this.done + 1;
+        } else {
+            this.failed = this.failed + 1;
+        }
+    }
+
+    pub modifier func line(): string {
+        return i"[{$ this.done + this.failed $}/{$ this.total $}] {$ this.failed $} failed";
+    }
+}
+
+func resizeRange(start: int, end: int, p: Progress): void {
+    for (i in start..end) {
+        p.finished(i % 7 != 3);
+    }
+}
+
+func main(): void {
+    let progress = Progress(20);
+    var workers: list[Thread] = [];
+    for (w in 0..4) {
+        workers.push(Thread.spawn(func(): void {
+            resizeRange(w * 5, w * 5 + 5, progress);
+        }));
+    }
+    for (t in workers) {
+        t.join();
+    }
+    println(progress.line());
+}
+@@@END
+@@@ROW 23222f24-7416-5006-bd5f-2af43b60bf8b
+@@@LOUP_TOPIC serializing through value DTOs instead of live objects
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize an API response in Loup when the data lives in class objects that request handlers keep mutating? I want a concise pattern for a web server that guarantees the serialized output is consistent and doesn't hold on to the live objects.
+@@@EXPLANATION
+Convert the live objects into a value DTO first, then serialize the DTO. A struct copy is independent of its source (§1-10.3) and cannot contain a class reference (§1-10.3.1), so the DTO holds no link to the live `Product`; later mutation of the product cannot change half-serialized output, and the DTO does not extend the product's lifetime. The serializer itself takes the DTO by `reads`. The program builds the DTO, mutates the product, and shows the serialized JSON still reflecting the moment of the snapshot.
+@@@CODE
+@mode(host.scripted)
+
+class Product {
+    pub let sku: string;
+    pub var stock: int;
+    pub var priceCents: int;
+    new(sku: string, stock: int, priceCents: int) {
+        this.sku = sku;
+        this.stock = stock;
+        this.priceCents = priceCents;
+    }
+}
+
+struct ProductDto {
+    sku: string;
+    stock: int;
+    priceCents: int;
+}
+
+func q(s: string): string {
+    return "\"" + s + "\"";
+}
+
+func toJson(d: ProductDto): string {
+    return "{" + q("sku") + ": " + q(d.sku) + ", " +
+        q("stock") + i": {$ d.stock $}, " +
+        q("price") + i": {$ d.priceCents $}}";
+}
+
+let p = Product("LAMP-02", 14, 3999);
+let dto = ProductDto(sku = p.sku, stock = p.stock, priceCents = p.priceCents);
+safe {
+    p.stock = p.stock - 1;
+}
+println(toJson(dto));
+println(i"live stock is now {$ p.stock $}");
+@@@END
+@@@ROW 39bf4154-30fc-5161-8171-732d676c021f
+@@@LOUP_TOPIC serializing trees by following owning links only
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize a tree whose nodes have `weak` parent links in Loup without blowing the stack or bloating memory? It's a menu tree for an embedded UI with a tight RAM budget, and I want the output as an indented outline.
+@@@EXPLANATION
+Serialize along the owning direction only: recurse into each node's strong `children` list and never follow the `weak` parent field. The weak link exists precisely so that parent and child don't form a reference cycle (§1-8.6); a serializer that followed it would loop forever, the serialization equivalent of a cycle leak. The recursive function takes each node with the default `reads` verb, so it borrows the tree without copying it and cannot modify it, and it appends to an `edits` output list so a single buffer is reused. The program serializes a four-level menu.
+@@@CODE
+@mode(host.scripted)
+
+class MenuItem {
+    pub let label: string;
+    pub var children: list[MenuItem] = [];
+    pub weak var parent: MenuItem? = None;
+    new(label: string) {
+        this.label = label;
+    }
+}
+
+safe func add(edits parent: MenuItem, label: string): MenuItem {
+    let item = MenuItem(label);
+    item.parent = Some(parent);
+    parent.children.push(item);
+    return item;
+}
+
+func outline(node: MenuItem, depth: int, edits out: list[string]): void {
+    var indent = "";
+    for (i in 0..depth) {
+        indent = indent + "  ";
+    }
+    out.push(indent + node.label);
+    for (child in node.children) {
+        outline(child, depth + 1, edits: out);
+    }
+}
+
+let root = MenuItem("Main");
+safe {
+    let settings = add(edits: root, "Settings");
+    add(edits: settings, "Brightness");
+    let net = add(edits: settings, "Network");
+    add(edits: net, "Wi-Fi");
+    add(edits: root, "About");
+}
+var lines: list[string] = [];
+outline(root, 0, edits: lines);
+println(lines.join("\n"));
+@@@END
+@@@ROW 4c52607e-2881-52a9-8bce-199ac4473ab2
+@@@LOUP_TOPIC borrow parameters on a native hot path
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you optimize a `host.native` fee calculator that is called millions of times with a shared `FeeSchedule` object, so it does no reference-count work per call and yet can't end up using a schedule that's been replaced?
+@@@EXPLANATION
+Declare the schedule parameter `borrow`: the caller's reference is passed as is, with no retain on entry and no release on exit, and the callee cannot mutate or keep it (§3-2.4.1). The caller's binding outlives the call, so the borrowed schedule is valid for the whole computation. Replacing the schedule means assigning a new object to the caller's binding; calls already running keep the old one alive through the caller's reference until they return, and later calls see the new one. The program prices a batch of orders with one schedule, swaps it, and prices again.
+@@@CODE
+@mode(host.native)
+
+class FeeSchedule {
+    pub let name: string;
+    pub let basisPoints: int;
+    pub let minimumCents: int;
+    new(name: string, basisPoints: int, minimumCents: int) {
+        this.name = name;
+        this.basisPoints = basisPoints;
+        this.minimumCents = minimumCents;
+    }
+}
+
+func fee(borrow s: FeeSchedule, amountCents: int): int {
+    let f = amountCents * s.basisPoints / 10000;
+    if (f < s.minimumCents) {
+        return s.minimumCents;
+    }
+    return f;
+}
+
+func totalFees(borrow s: FeeSchedule, amounts: list[int]): int {
+    var t = 0;
+    for (a in amounts) {
+        t = t + fee(borrow s, a);
+    }
+    return t;
+}
+
+func main(): void {
+    let amounts = [1500, 250000, 99, 1200000, 45000];
+    var schedule = FeeSchedule("standard", 29, 30);
+    println(i"{$ schedule.name $}: {$ totalFees(borrow schedule, amounts) $} cents");
+    schedule = FeeSchedule("promo", 15, 10);
+    println(i"{$ schedule.name $}: {$ totalFees(borrow schedule, amounts) $} cents");
+}
+@@@END
+@@@ROW 5d4b6355-81fa-567a-afd6-d19a276db360
+@@@LOUP_TOPIC varint serialization with borrowed input and an edits output buffer
+@@@CHECK run
+@@@INSTRUCTION
+How do you write a zero-copy varint encoder for delta-compressed timestamps in Loup? Input is a list of Unix-millisecond timestamps; output goes into a reusable byte buffer owned by the caller.
+@@@EXPLANATION
+Take the timestamps through a `borrow` parameter, so the encoder reads the caller's list in place without copying and cannot change it (§3-2.4.1), and take the buffer as `edits`, so bytes are appended to the caller's list directly (§3-2.4.9). Neither parameter can be retained past the call, so the encoder never holds a reference to either list afterwards. Delta encoding keeps numbers small, and each delta is written 7 bits at a time with a continuation bit. The program encodes five timestamps and decodes them back to check the round trip.
+@@@CODE
+@mode(host.scripted)
+
+func putVarint(edits out: list[int], value: int): void {
+    var v = value;
+    while (v >= 128) {
+        out.push(v % 128 + 128);
+        v = v // 128;
+    }
+    out.push(v);
+}
+
+func encode(borrow stamps: list[int], edits out: list[int]): void {
+    var prev = 0;
+    for (t in stamps) {
+        putVarint(edits: out, t - prev);
+        prev = t;
+    }
+}
+
+func decode(bytes: list[int]): list[int] {
+    var out: list[int] = [];
+    var prev = 0;
+    var value = 0;
+    var shift = 1;
+    for (b in bytes) {
+        value = value + (b % 128) * shift;
+        if (b < 128) {
+            prev = prev + value;
+            out.push(prev);
+            value = 0;
+            shift = 1;
+        } else {
+            shift = shift * 128;
+        }
+    }
+    return out;
+}
+
+let stamps = [1763400000000, 1763400000250, 1763400001000, 1763400001010, 1763400060000];
+var buffer: list[int] = [];
+encode(borrow stamps, edits: buffer);
+println(i"{$ stamps.length() $} timestamps -> {$ buffer.length() $} bytes");
+let decoded = decode(buffer);
+var same = decoded.length() == stamps.length();
+for (i in 0..decoded.length()) {
+    if (decoded[i] != stamps[i]) {
+        same = false;
+    }
+}
+println(i"round trip ok: {$ same $}");
+@@@END
+@@@ROW 664ed7f7-68c8-5374-9e74-162fe8b62f34
+@@@LOUP_TOPIC claiming work with Atomic compare-exchange
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you implement a thread-safe "next job" counter in `host.native` Loup so four workers each claim distinct job indices from a shared queue, without a mutex and without any worker touching freed state?
+@@@EXPLANATION
+Put the counter in a `Sendable` class as an `Atomic[int]`; threads may capture the object, and the Sendable rule forces its mutable state to be atomic or locked (§2-1.8.1). A worker claims a job with `fetchAdd(1)`, which returns the old value, so every index is handed out exactly once. `compareExchange(expected, desired)` is available when the claim needs a condition; it returns whether it swapped and the value it saw. The shared object stays alive while any worker refers to it. The program has four workers claim and process 12 jobs and checks that each job ran once.
+@@@CODE
+@mode(host.native)
+
+class JobQueue implements Sendable {
+    pub let next: Atomic[int] = Atomic.new(0);
+    pub let processed: Atomic[int] = Atomic.new(0);
+    pub let checksum: Atomic[int] = Atomic.new(0);
+    pub let size: int;
+    new(size: int) {
+        this.size = size;
+    }
+}
+
+func worker(q: JobQueue): int {
+    var mine = 0;
+    while (true) {
+        let job = q.next.fetchAdd(1);
+        if (job >= q.size) {
+            break;
+        }
+        q.checksum.fetchAdd(job);
+        q.processed.fetchAdd(1);
+        mine = mine + 1;
+    }
+    return mine;
+}
+
+func main(): void {
+    let q = JobQueue(12);
+    var handles: list[ThreadHandle[int]] = [];
+    for (w in 0..4) {
+        handles.push(Thread.spawnWith(func(): int { return worker(q); }));
+    }
+    var claimed = 0;
+    for (h in handles) {
+        claimed = claimed + h.join();
+    }
+    println(i"claimed {$ claimed $}, processed {$ q.processed.load() $}, " +
+        i"checksum {$ q.checksum.load() $} (expected 66)");
+    let (swapped, seen) = q.next.compareExchange(99, 0);
+    println(i"reset attempt with wrong expectation: swapped={$ swapped $}, counter at {$ seen $}");
+}
+@@@END
+@@@ROW 71891721-29b9-5326-9f27-7bae616953f8
+@@@LOUP_TOPIC owned returns instead of borrows of locals
+@@@CHECK run
+@@@INSTRUCTION
+How do you design low-level helper functions so a code reviewer can tell at a glance that no returned reference points into a dead local? Our C team keeps asking about `func greeting(): borrow string` patterns in Loup.
+@@@EXPLANATION
+The rule for design and review is simple: return owned values by default, and return a borrow only with a lifetime label that ties it to an argument, as in `func pick[lifetime ~a](borrow[~a] x: string, ...): borrow[~a] string` (§3-2.4.2). A label-free `borrow` return of a local, such as returning `borrow text` from `greeting()`, is forbidden by the specification (`E_BORROW_ESCAPE`, §3-2.4.8); reviewers should reject it on sight. Every other form is safe by construction: owned results are values or ARC references, and labelled borrows are checked. The program shows the reviewed versions: an owned return and a labelled borrow of an argument.
+@@@CODE
+@mode(host.scripted)
+
+# Reject in review (E_BORROW_ESCAPE):
+#   func greeting(): borrow string { let text = "hello, " + "world"; return borrow text; }
+
+## Owned: always safe.
+func greeting(name: string): string {
+    return i"hello, {$ name $}";
+}
+
+## Labelled borrow: the result is one of the arguments, valid as long as they are.
+func shorter[lifetime ~a](borrow[~a] x: string, borrow[~a] y: string): borrow[~a] string {
+    if (x.length() <= y.length()) {
+        return x;
+    }
+    return y;
+}
+
+println(greeting("review team"));
+let primary = "us-east-1.cache.internal";
+let replica = "cache-2.local";
+println(i"connect to {$ shorter(primary, replica) $}");
+@@@END
+@@@ROW 761f5207-0eee-5eba-9ac4-92613cfebaf9
+@@@LOUP_TOPIC generational handles over a slot table
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a handle table in Loup for a production game server's entity system, where entities are destroyed and slots reused, so that an old handle can never silently address the wrong entity?
+@@@EXPLANATION
+Loup already prevents the memory-level failure: slots are list elements, so a bad index throws `IndexError`, and any entity object a system still holds stays alive under ARC (§1-8.1.1). What it cannot know is that slot 3 now holds a different entity. The low-level design is a generational handle: a struct of slot index plus generation, with each slot recording its current generation. Destroying an entity bumps the slot's generation; resolving a handle compares generations and returns `Option[Entity]`, so a stale handle yields `None` rather than the wrong entity. The program creates two entities, destroys one, reuses its slot, and resolves the old and new handles.
+@@@CODE
+@mode(host.scripted)
+
+struct Handle {
+    slot: int;
+    generation: int;
+}
+
+class Entity {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+class EntityTable {
+    var entities: list[Option[Entity]] = [];
+    var generations: list[int] = [];
+    var free: list[int] = [];
+
+    pub modifier func spawn(name: string): Handle {
+        if (this.free.length() > 0) {
+            let slot = this.free.pop();
+            this.entities[slot] = Some(Entity(name));
+            return Handle(slot = slot, generation = this.generations[slot]);
+        }
+        this.entities.push(Some(Entity(name)));
+        this.generations.push(0);
+        return Handle(slot = this.entities.length() - 1, generation = 0);
+    }
+
+    pub modifier func destroy(h: Handle): void {
+        if (this.generations[h.slot] == h.generation) {
+            this.entities[h.slot] = None;
+            this.generations[h.slot] = this.generations[h.slot] + 1;
+            this.free.push(h.slot);
+        }
+    }
+
+    pub func resolve(h: Handle): Option[Entity] {
+        if (h.slot >= this.entities.length() or this.generations[h.slot] != h.generation) {
+            return None;
+        }
+        return this.entities[h.slot];
+    }
+}
+
+func show(t: EntityTable, label: string, h: Handle): void {
+    match t.resolve(h) {
+        Some(e) => println(i"{$ label $} (slot {$ h.slot $}, gen {$ h.generation $}): {$ e.name $}"),
+        None => println(i"{$ label $} (slot {$ h.slot $}, gen {$ h.generation $}): stale"),
+    }
+}
+
+let table = EntityTable();
+safe {
+    let orc = table.spawn("orc");
+    let elf = table.spawn("elf");
+    table.destroy(orc);
+    let troll = table.spawn("troll");
+    show(table, "orc handle", orc);
+    show(table, "troll handle", troll);
+    show(table, "elf handle", elf);
+}
+@@@END
+@@@ROW a4063a0e-babe-590c-8f3b-8b6574e58a3e
+@@@LOUP_TOPIC debugging IndexError in ring-buffer index arithmetic
+@@@LIB_NAME accelring
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug this robustly? Our accelerometer ring buffer occasionally dies with `IndexError: list index 32 out of range (len 32)`. In C the same bug silently overwrote the next variable. Show how to reproduce it in Loup, read the error, and fix the wrap-around.
+@@@EXPLANATION
+Because every index is checked, the off-by-one that C turned into memory corruption becomes an `IndexError` at the exact faulting access, and the message names both the index and the length: index 32 with 32 slots means the write position reached the capacity without wrapping. Reproduce it deterministically by pushing exactly `capacity + 1` samples, catch the error in the host harness to see the state, then fix the update so the position wraps before it is used (`(pos + 1) % capacity`). The ring is a `@mode(portable)` library, so the code you reproduce and fix on the desktop is the code compiled into the accelerometer firmware (§1-2.4.7). The harness reproduces the failure with the buggy push and then runs 100 samples through the fixed one.
+@@@LIB
+@mode(portable)
+
+pub const CAPACITY: int = 32;
+
+pub unique class Ring {
+    pub var pos: int = 0;
+    var slots: buffer[int, 32];
+
+    pub func at(i: int): int {
+        return this.slots[i];
+    }
+
+    ## Bug: wraps only when pos goes past the capacity, one step too late.
+    pub modifier func pushBuggy(sample: int): void {
+        this.slots[this.pos] = sample;
+        this.pos = this.pos + 1;
+        if (this.pos > CAPACITY) {
+            this.pos = 0;
+        }
+    }
+
+    pub modifier func pushFixed(sample: int): void {
+        this.slots[this.pos] = sample;
+        this.pos = (this.pos + 1) % CAPACITY;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from accelring import (Ring, CAPACITY);
+
+unique let buggy = Ring();
+try {
+    for (i in 0..33) {
+        buggy.pushBuggy(i);
+    }
+} catch (IndexError as e) {
+    println(i"reproduced: {$ e.message $} (pos={$ buggy.pos $})");
+}
+
+unique let fixed = Ring();
+for (i in 0..100) {
+    fixed.pushFixed(i);
+}
+println(i"fixed: pos={$ fixed.pos $}, newest={$ fixed.at((fixed.pos + CAPACITY - 1) % CAPACITY) $}");
+@@@END
+@@@ROW ad52b151-2c4a-536f-b153-8b9f755fff77
+@@@LOUP_TOPIC copying borrowed data before it crosses a thread boundary
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you design a `host.native` function that receives a `borrow` of a large config list and needs to process it on a worker thread? I gather the thread closure can't just capture the borrow.
+@@@EXPLANATION
+A borrow is valid only while the caller's frame keeps the value alive, and a thread may outlive that frame, so Loup does not let a thread closure capture a borrowed parameter: a labelled borrow is `E_BORROW_THREAD_CAPTURE`, and an `excl borrow` is `E_EXCL_BORROW_THREAD_CAPTURE` (§3-2.4.2). The design is to make an owned copy at the boundary (`var owned = cfg;` copies a list, §1-10.3) and capture that, or to change the parameter to `takes` so the caller hands the data over. Reads before the hand-off can stay zero-cost borrows. The program counts enabled features on a worker thread from a copied list.
+@@@CODE
+@mode(host.native)
+
+func countEnabled(flags: list[string]): int {
+    var n = 0;
+    for (f in flags) {
+        if (f.endsWith("=on")) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+func analyzeInBackground(borrow cfg: list[string]): int {
+    println(i"first entry (read through the borrow): {$ cfg[0] $}");
+    var owned = cfg;
+    let worker = Thread.spawnWith(func(): int { return countEnabled(owned); });
+    return worker.join();
+}
+
+func main(): void {
+    let cfg = ["cache=on", "tracing=off", "compression=on", "http3=on"];
+    println(i"enabled features: {$ analyzeInBackground(borrow cfg) $}");
+}
+@@@END
+@@@ROW b0cdf060-b67e-5363-8e19-d7b67f6d2345
+@@@LOUP_TOPIC parsing fixed-width records through lifetime-labelled views
+@@@CHECK run
+@@@INSTRUCTION
+How do you deserialize fixed-width bank records (`ACCT(10) NAME(12) BAL(9)`) at speed in Loup without creating three substrings per line, while keeping the views provably tied to the line they came from?
+@@@EXPLANATION
+Define a view struct with a lifetime parameter, `struct Col[lifetime ~rec] { borrow[~rec] line: string; start: int; width: int; }`, and a function that returns `Col[~r]` for a `borrow[~r]` line (§1-10.11, §3-2.4.2). Building views copies nothing; only fields you actually need are materialised with `text()`, and numeric fields can be parsed from the view. The labels guarantee no view is used after its line, and they are erased after checking, so the speed matches index arithmetic. The program parses two records and totals the balances, materialising only the account numbers.
+@@@CODE
+@mode(host.scripted)
+
+struct Col[lifetime ~rec] {
+    borrow[~rec] line: string;
+    start: int;
+    width: int;
+    pub func text(): string {
+        return this.line.substring(this.start, this.start + this.width).trim();
+    }
+}
+
+func col[lifetime ~r](borrow[~r] line: string, start: int, width: int): Col[~r] {
+    return Col(line = line, start = start, width = width);
+}
+
+let records = [
+    "0012345678Ada Lovelace000125050",
+    "0098765432Grace Hopper000009900",
+];
+func money(cents: int): string {
+    let frac = cents % 100;
+    if (frac < 10) {
+        return i"{$ cents / 100 $}.0{$ frac $}";
+    }
+    return i"{$ cents / 100 $}.{$ frac $}";
+}
+
+var totalCents = 0;
+for (rec in records) {
+    let acct = col(rec, 0, 10);
+    let bal = col(rec, 22, 9);
+    let cents = bal.text().toInt();
+    totalCents = totalCents + cents;
+    println(i"account {$ acct.text() $}: {$ money(cents) $}");
+}
+println(i"total: {$ money(totalCents) $}");
+@@@END
+@@@ROW b1bdd1e9-e92b-5730-9296-c5aad4a11c11
+@@@LOUP_TOPIC enum-modelled device states instead of nullable device pointers
+@@@LIB_NAME hubdevices
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage a declarative device table on a smart-home hub where devices can be online (with a signal strength), offline, or never paired, without nullable device pointers? I'd like the state handling to be exhaustive and checked by the compiler.
+@@@EXPLANATION
+Model the state as an enum with payloads, `enum DeviceState { Online(int), Offline, Unpaired }`, and compute changes with a pure `apply(state, event)` that returns the next state. Enums are values (§1-10.3), so a lookup copies the state and nothing refers into the table; a device that is not in the table comes back from `get` as `None`. Handling uses `match`, which makes every state explicit and is checked for completeness, so there is no null to forget to check. The state rules are a `@mode(portable)` library compiled into the hub firmware (§1-2.4.7); the device table and the text output live in the host harness, because the portable subset has no dictionaries or string formatting. The harness applies a few events and prints every device, including one that was never registered.
+@@@LIB
+@mode(portable)
+
+pub enum DeviceState {
+    Online(int),
+    Offline,
+    Unpaired,
+}
+
+pub enum Event { CameOnline(int), WentOffline, Paired }
+
+## Declarative update: the next state from the current state and an event.
+pub func apply(s: DeviceState, e: Event): DeviceState {
+    return match e {
+        Event.CameOnline(rssi) => DeviceState.Online(rssi),
+        Event.WentOffline => match s {
+            DeviceState.Unpaired => DeviceState.Unpaired,
+            DeviceState.Online(_) => DeviceState.Offline,
+            DeviceState.Offline => DeviceState.Offline,
+        },
+        Event.Paired => match s {
+            DeviceState.Unpaired => DeviceState.Offline,
+            DeviceState.Online(r) => DeviceState.Online(r),
+            DeviceState.Offline => DeviceState.Offline,
+        },
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from hubdevices import (DeviceState, Event, apply);
+
+var devices: dict[string, DeviceState] = {
+    "thermostat": DeviceState.Online(-48),
+    "door-lock": DeviceState.Offline,
+    "garage": DeviceState.Unpaired,
+};
+
+func describe(name: string): string {
+    return match devices.get(name) {
+        Some(state) => match state {
+            DeviceState.Online(rssi) => i"{$ name $}: online ({$ rssi $} dBm)",
+            DeviceState.Offline => i"{$ name $}: offline",
+            DeviceState.Unpaired => i"{$ name $}: not paired",
+        },
+        None => i"{$ name $}: unknown device",
+    };
+}
+
+devices["door-lock"] = apply(devices["door-lock"], Event.CameOnline(-62));
+devices["thermostat"] = apply(devices["thermostat"], Event.WentOffline);
+devices["garage"] = apply(devices["garage"], Event.WentOffline);
+for (name in ["thermostat", "door-lock", "garage", "doorbell"]) {
+    println(describe(name));
+}
+@@@END
+@@@ROW b2d83d68-6e53-5d5a-bd31-4ad8bf3a74fd
+@@@LOUP_TOPIC check-in with takes so released connections cannot be reused
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap a database connection pool for a busy web app in Loup so a handler that returns a connection to the pool can't keep using it afterwards? Step-by-step code, please.
+@@@EXPLANATION
+Step 1: the pool owns idle `Conn` objects in a list. Step 2: `checkout()` removes one and returns it, so the handler holds the only working reference. Step 3: `checkin(takes c: Conn)` takes it back; the handler writes `takes: conn`, and any later use of `conn` is `E_USE_AFTER_TAKE` at compile time (§3-2.4.9), so a returned connection cannot be used concurrently with its next borrower. Step 4: the pool resets the connection's state before reusing it. All mutation of the pool goes through `modifier` methods in `safe { }`. The program serves three requests with a pool of two connections.
+@@@CODE
+@mode(host.scripted)
+
+class Conn {
+    pub let id: int;
+    pub var queries: int = 0;
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+class Pool {
+    var idle: list[Conn] = [Conn(1), Conn(2)];
+
+    pub modifier func checkout(): Conn {
+        if (this.idle.length() == 0) {
+            throw RuntimeError("pool exhausted");
+        }
+        return this.idle.pop();
+    }
+
+    pub modifier func checkin(takes c: Conn): void {
+        safe {
+            c.queries = 0;
+        }
+        this.idle.push(c);
+    }
+
+    pub func available(): int {
+        return this.idle.length();
+    }
+}
+
+safe func handle(edits pool: Pool, path: string): void {
+    let conn = pool.checkout();
+    conn.queries = conn.queries + 2;
+    println(i"{$ path $} on conn {$ conn.id $} ({$ conn.queries $} queries), {$ pool.available() $} idle");
+    pool.checkin(takes: conn);
+    # conn.queries = 0;   // E_USE_AFTER_TAKE: the pool owns the connection again
+}
+
+let pool = Pool();
+safe {
+    for (path in ["/users", "/orders", "/stats"]) {
+        handle(edits: pool, path);
+    }
+}
+println(i"{$ pool.available() $} connections idle at the end");
+@@@END
+@@@ROW d25c49f6-301d-5f7b-a138-c3da7b06cf07
+@@@LOUP_TOPIC lost updates and compare-and-swap retry loops
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How do you debug a "lost update" in a `host.native` rate limiter where threads read a shared token count, compute, and write it back? I want to understand why Loup forced me into `Atomic` in the first place and how to make the read-compute-write step correct and fast.
+@@@EXPLANATION
+Loup would not let you share a plain `var` counter between threads: a Sendable class must keep mutable state in `Atomic`, `Mutex` or `RwLock` (`E_SENDABLE_UNPROTECTED_VAR`, §2-1.8.1). But `Atomic` only makes each single operation atomic; `load()` followed by a separate store can still lose updates when two threads interleave. The fix for read-compute-write is a compare-and-swap loop: read the current value, compute the new one, and `compareExchange(current, next)`; if another thread got there first, it returns `false` and you retry with the value it saw. For a pure increment, `fetchAdd` does it in one step. The program has four threads take tokens with a CAS loop and never overdraws the bucket.
+@@@CODE
+@mode(host.native)
+
+class Bucket implements Sendable {
+    pub let tokens: Atomic[int] = Atomic.new(100);
+    pub let denied: Atomic[int] = Atomic.new(0);
+
+    pub func take(n: int): bool {
+        while (true) {
+            let current = this.tokens.load();
+            if (current < n) {
+                this.denied.fetchAdd(1);
+                return false;
+            }
+            let (swapped, seen) = this.tokens.compareExchange(current, current - n);
+            if (swapped) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+func main(): void {
+    let bucket = Bucket();
+    var handles: list[ThreadHandle[int]] = [];
+    for (t in 0..4) {
+        handles.push(Thread.spawnWith(func(): int {
+            var granted = 0;
+            for (i in 0..10) {
+                if (bucket.take(3)) {
+                    granted = granted + 1;
+                }
+            }
+            return granted;
+        }));
+    }
+    var granted = 0;
+    for (h in handles) {
+        granted = granted + h.join();
+    }
+    println(i"granted {$ granted $} requests, {$ bucket.denied.load() $} " +
+        i"denied, {$ bucket.tokens.load() $} tokens left");
+}
+@@@END
+@@@ROW df7782c6-b4bb-5439-a02f-1fe2f256c25b
+@@@LOUP_TOPIC snapshot and restore with ids instead of object references
+@@@CHECK run
+@@@INSTRUCTION
+How do you safely serialize and restore in-memory sessions across a production restart in Loup? Sessions reference their user objects, and after restore those references obviously can't point at the old objects anymore.
+@@@EXPLANATION
+References are a property of one process's memory, so a snapshot should store identities, not references: serialize each session's user id, then on restore rebuild the users first and re-link sessions by id lookup, which returns an `Option` so a session whose user disappeared is dropped rather than left pointing at nothing. Writing and reading the snapshot uses the file helpers (`writeText`, `readText`), and the restored objects are fresh instances held by ARC. Nothing from the old process can dangle, because nothing from it survives except text. The program snapshots two sessions to a file, restores them with one user missing, and removes the file.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+class User {
+    pub let id: string;
+    pub let name: string;
+    new(id: string, name: string) {
+        this.id = id;
+        this.name = name;
+    }
+}
+
+class Session {
+    pub let token: string;
+    pub let user: User;
+    new(token: string, user: User) {
+        this.token = token;
+        this.user = user;
+    }
+}
+
+func save(path: string, sessions: list[Session]): void {
+    var lines: list[string] = [];
+    for (s in sessions) {
+        lines.push(i"{$ s.token $},{$ s.user.id $}");
+    }
+    writeText(path, lines.join("\n"));
+}
+
+func restore(path: string, users: dict[string, User]): list[Session] {
+    var out: list[Session] = [];
+    for (line in readText(path).split("\n")) {
+        let parts = line.split(",");
+        match users.get(parts[1]) {
+            Some(u) => out.push(Session(parts[0], u)),
+            None => println(i"dropping session {$ parts[0] $}: user {$ parts[1] $} no longer exists"),
+        }
+    }
+    return out;
+}
+
+let ada = User("u1", "Ada");
+let lin = User("u2", "Lin");
+save("sessions.snap", [Session("tok-a", ada), Session("tok-b", lin)]);
+
+let reloaded: dict[string, User] = {"u1": User("u1", "Ada")};
+let sessions = restore("sessions.snap", reloaded);
+for (s in sessions) {
+    println(i"restored {$ s.token $} for {$ s.user.name $}");
+}
+remove("sessions.snap");
+@@@END
+@@@ROW 042d9f44-683c-5dd3-b57d-59051bee91d8
+@@@LOUP_TOPIC pitfalls of held positions, existence checks, release points and cleanup on failure
+@@@LIB_NAME valvectl
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls around "references that went stale" when writing firmware-style valve-control loops in Loup, and how do I handle each one? I'm particularly worried about code that looks safe but leaves the controller acting on the wrong valve or skipping cleanup.
+@@@EXPLANATION
+Pitfall 1: holding a position across a removal. The position is still in range but now names a different valve, so hold a stable id and look it up, which yields `None` once the valve is gone. Pitfall 2: treating "the valve exists" as "the valve may be driven"; a valve closed for service still exists, so check its state before acting. Pitfall 3: leaving a release to chance; give the resource one owner, a `unique class`, and release it with a function that takes it, so the release point is explicit and a second use is `E_USE_AFTER_TAKE` (§3-2.4.9). Pitfall 4: putting cleanup after a step that can fail, where an early return skips it; run the step inside a helper that closes the valves after the step returns, whatever it returned. Memory itself never dangles: every index is checked. The device logic is a `@mode(portable)` library, compiled unchanged into the controller firmware and into this host harness (§1-2.4.7). The harness shows each pitfall next to its fix.
+@@@LIB
+@mode(portable)
+
+pub const VALVES: int = 3;
+
+pub enum Fault {
+    PressureSpike
+}
+
+## The valve table: slot ids are stable, positions are not.
+pub unique class ValveTable {
+    pub var count: int = 0;
+    var ids: buffer[int, 3];
+    var closed: buffer[bool, 3];
+
+    pub modifier func add(id: int): void {
+        this.ids[this.count] = id;
+        this.count = this.count + 1;
+    }
+
+    pub func idAt(pos: int): int {
+        return this.ids[pos];
+    }
+
+    ## Removes position 0 and shifts the rest down.
+    pub modifier func removeFirst(): void {
+        for (i in 1..this.count) {
+            this.ids[i - 1] = this.ids[i];
+            this.closed[i - 1] = this.closed[i];
+        }
+        this.count = this.count - 1;
+    }
+
+    ## Lookup by stable id: None when the valve is gone.
+    pub func find(id: int): Option[int] {
+        for (i in 0..this.count) {
+            if (this.ids[i] == id) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    pub modifier func setClosed(pos: int, c: bool): void {
+        this.closed[pos] = c;
+    }
+
+    pub func isClosed(pos: int): bool {
+        return this.closed[pos];
+    }
+}
+
+## A purge line has one owner; draining it consumes it.
+pub unique class PurgeLine {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+pub func drain(takes p: PurgeLine): int {
+    return p.id;
+}
+
+## Runs a step with the valves open and closes them afterwards, whatever the step returns.
+pub func withValvesOpen(edits t: ValveTable, step: noescape fn(): Result[int, Fault]): Result[int, Fault] {
+    for (i in 0..t.count) {
+        t.setClosed(i, false);
+    }
+    let r = step();
+    for (i in 0..t.count) {
+        t.setClosed(i, true);
+    }
+    return r;
+}
+@@@CODE
+@mode(host.scripted)
+
+from valvectl import (Fault, ValveTable, PurgeLine, drain, withValvesOpen);
+
+let names = ["inlet", "bypass", "outlet"];
+unique let t = ValveTable();
+for (id in [0, 1, 2]) {
+    t.add(id);
+}
+
+println("1. stale index");
+let pos = 1;
+let bypassId = t.idAt(pos);
+t.removeFirst();
+println(i"  position {$ pos $} now names {$ names[t.idAt(pos)] $}; the stable " +
+    i"id still finds {$ names[bypassId] $} at {$ t.find(bypassId) ?? -1 $}");
+
+println("2. existence is not a service check");
+match t.find(bypassId) {
+    Some(p) => {
+        t.setClosed(p, true);
+        println(i"  {$ names[bypassId] $} exists; check closed={$ t.isClosed(p) $} before acting");
+    },
+    None => println("  valve gone"),
+}
+
+println("3. explicit release point");
+unique let purge = PurgeLine(9);
+println(i"  purge line {$ drain(takes: purge) $} drained and released");
+
+println("4. cleanup on every path");
+let r = withValvesOpen(edits: t, func(): Result[int, Fault] { return Err(Fault.PressureSpike); });
+println(i"  step failed: {$ r.is_err() $}; valves closed again: {$ t.isClosed(0) $}");
+@@@END
+@@@ROW 08ab190f-3d41-5225-8cb9-95d51bdfd93c
+@@@LOUP_TOPIC pitfalls when serializing object graphs with back links
+@@@CHECK run
+@@@INSTRUCTION
+I keep hitting problems serializing an object graph of `Department` and `Staff` objects to a compact text format on a low-memory box: infinite recursion, duplicated objects, and ids that point nowhere after reload. What are the pitfalls in Loup, and what's the robust approach?
+@@@EXPLANATION
+Pitfall 1: following back links. If `Staff` held a strong `dept` reference and the serializer followed it, the department/staff cycle would recurse forever, and the strong cycle would also never be freed under reference counting; declare the back link `weak` and never serialize through it. Pitfall 2: serializing shared objects by value, which duplicates them; write each object once and refer to it by id. Pitfall 3: ids that do not resolve after reload; resolve through a lookup that returns `Option` and report the dangling id rather than crashing. The program serializes the graph by ids, corrupts one reference in the text, and reloads with the problem reported.
+@@@CODE
+@mode(host.scripted)
+
+class Department {
+    pub let id: string;
+    pub var staff: list[Staff] = [];
+    new(id: string) {
+        this.id = id;
+    }
+}
+
+class Staff {
+    pub let name: string;
+    pub weak var dept: Department? = None;
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+safe func hire(edits d: Department, name: string): void {
+    let s = Staff(name);
+    s.dept = Some(d);
+    d.staff.push(s);
+}
+
+func serialize(depts: list[Department]): list[string] {
+    var out: list[string] = [];
+    for (d in depts) {
+        out.push(i"D {$ d.id $}");
+        for (s in d.staff) {
+            out.push(i"S {$ s.name $} {$ d.id $}");
+        }
+    }
+    return out;
+}
+
+func reload(lines: list[string]): dict[string, int] {
+    var counts: dict[string, int] = {};
+    for (line in lines) {
+        let parts = line.split(" ");
+        if (parts[0] == "D") {
+            counts[parts[1]] = 0;
+        } else {
+            match counts.get(parts[2]) {
+                Some(n) => { counts[parts[2]] = n + 1; },
+                None => println(i"warning: {$ parts[1] $} refers to missing department {$ parts[2] $}"),
+            }
+        }
+    }
+    return counts;
+}
+
+let eng = Department("ENG");
+let ops = Department("OPS");
+safe {
+    hire(edits: eng, "Ana");
+    hire(edits: eng, "Ben");
+    hire(edits: ops, "Cy");
+}
+var lines = serialize([eng, ops]);
+println(lines.join(" | "));
+lines[4] = "S Cy QA";
+let counts = reload(lines);
+for (id in ["ENG", "OPS"]) {
+    println(i"{$ id $}: {$ counts[id] $} staff after reload");
+}
+@@@END

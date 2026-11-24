@@ -1,0 +1,1298 @@
+@@@ROW 042f8c5d-9f25-5ddd-8b7b-e21324c4b007
+@@@LOUP_TOPIC env() Option lookup with Result-based startup validation
+@@@CHECK run
+@@@INSTRUCTION
+We are shipping a payments API to production and it reads PAYMENTS_DB_URL and PAYMENTS_TIMEOUT_MS from the environment. What are the best practices in Loup for making a missing or malformed variable stop the service at startup, with one message that lists every problem, instead of failing halfway through the first request?
+@@@EXPLANATION
+In Loup `env(name)` returns `Option[string]`, so the compiler already forces you to decide what an absent variable means; the remaining work is to do all of those decisions in one place at startup. The program reads every variable once in `loadConfig`, parses numbers with `system.text.parseInt` (which returns a `Result` instead of silently giving 0 like `"abc".toInt()`), and collects every problem into a list before deciding. If anything is wrong it returns `Err` with all the messages, so an operator fixes the whole deployment in one pass; a real service would then `printErr` the list and `exit(2)`. Defaults are only used for variables where a default is safe (the timeout), never for the connection string. On the test machine neither variable is set, so the run shows the aggregated failure report.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct PaymentsConfig {
+    dbUrl: string;
+    timeoutMs: int;
+}
+
+## Read and validate every setting once; report all problems together.
+func loadConfig(): Result[PaymentsConfig, list[string]] {
+    var problems: list[string] = [];
+
+    let dbUrl = env("PAYMENTS_DB_URL") ?? "";
+    if (dbUrl.length() == 0) {
+        problems.push("PAYMENTS_DB_URL is required (no safe default for a database)");
+    } else if (not dbUrl.startsWith("postgres://")) {
+        problems.push("PAYMENTS_DB_URL must start with postgres://");
+    }
+
+    var timeoutMs = 2500;
+    match env("PAYMENTS_TIMEOUT_MS") {
+        Some(raw) => {
+            match parseInt(raw) {
+                Ok(n) => { timeoutMs = n; }
+                Err(msg) => { problems.push(i"PAYMENTS_TIMEOUT_MS: {$ msg $}"); }
+            }
+        }
+        None => {}
+    }
+    if (timeoutMs < 100 or timeoutMs > 30000) {
+        problems.push(i"PAYMENTS_TIMEOUT_MS={$ timeoutMs $} is outside 100..30000");
+    }
+
+    if (problems.length() > 0) {
+        return Err(problems);
+    }
+    return Ok(PaymentsConfig(dbUrl = dbUrl, timeoutMs = timeoutMs));
+}
+
+match loadConfig() {
+    Ok(cfg) => println(i"starting with timeout {$ cfg.timeoutMs $}ms"),
+    Err(problems) => {
+        println(i"refusing to start: {$ problems.length() $} configuration problem(s)");
+        for (p in problems) {
+            println(i"  - {$ p $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 0f8dfcbd-20e6-5c06-ae0c-d78a3597aef6
+@@@LOUP_TOPIC system.env getOrDefault read once into a typed settings struct
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a log-rotation daemon as a Loup script: it reads ROTATE_DIR, ROTATE_KEEP and ROTATE_MAX_MB, and right now each of those env() calls is sprinkled through a long imperative main loop. How should I manage these settings so the loop stays readable and a typo in a variable name can't hide?
+@@@EXPLANATION
+The practice is "read at the edge, use typed values inside". All environment access moves into one function that returns a `RotateSettings` struct; the main loop only sees `settings.keep` and `settings.maxBytes`, which the type checker verifies, so a misspelled field is a compile error rather than a silently missing variable. Keeping the variable names in one list (`KNOWN`) also lets the daemon print which settings it understood, which is the first thing you want in a log when debugging a box you can't log into. `getOrDefault` from `system.env` expresses "optional with default" in one call, and the numeric conversion happens once instead of on every loop iteration. The loop itself then reads like plain imperative code over values, not over strings.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (getOrDefault);
+from system.text import (parseInt);
+
+struct RotateSettings {
+    dir: string;
+    keep: int;
+    maxBytes: int;
+}
+
+let KNOWN = ["ROTATE_DIR", "ROTATE_KEEP", "ROTATE_MAX_MB"];
+
+func readSettings(): RotateSettings {
+    let dir = getOrDefault("ROTATE_DIR", "/var/log/app");
+    let keep = parseInt(getOrDefault("ROTATE_KEEP", "5")).unwrap_or(5);
+    let maxMb = parseInt(getOrDefault("ROTATE_MAX_MB", "10")).unwrap_or(10);
+    return RotateSettings(dir = dir, keep = keep, maxBytes = maxMb * 1024 * 1024);
+}
+
+let settings = readSettings();
+for (name in KNOWN) {
+    let source = if (env(name).is_some()) { "environment" } else { "default" };
+    println(i"{$ name $}: {$ source $}");
+}
+
+# The imperative loop only touches typed fields.
+let sizes = [3_000_000, 12_000_000, 9_000_000, 15_000_000];
+var rotated = 0;
+for (size in sizes) {
+    if (size > settings.maxBytes) {
+        rotated = rotated + 1;
+    }
+}
+println(i"{$ rotated $} of {$ sizes.length() $} logs exceed {$ settings.maxBytes $} bytes in {$ settings.dir $}; "
+    + i"keeping {$ settings.keep $}");
+@@@END
+
+@@@ROW 11df9417-b998-5289-ab00-8f29152ec668
+@@@LOUP_TOPIC environment snapshot struct passed into async tasks
+@@@CHECK run
+@@@INSTRUCTION
+In a Loup script I fan out several async jobs (fetch inventory, price update, email digest) and every job calls env("SHOP_REGION") and env("SHOP_DRY_RUN") itself. Is that a good way to orchestrate configuration across async tasks, or should the values be passed in? Show the recommended shape.
+@@@EXPLANATION
+Each `env()` call is a host call through the runtime's capability layer, and its answer can in principle change between calls (a `loadDotenv` merges new keys into the process environment). Reading the variables once before the tasks start and passing an immutable struct into each `async func` gives every task the same view of the configuration, makes the tasks pure functions of their inputs, and makes them testable without touching the environment. Because structs are values in Loup, each task receives its own copy, so no task can change another's settings. The orchestration code at the top level is then the only place that knows variable names.
+@@@CODE
+@mode(host.scripted)
+
+struct JobConfig {
+    region: string;
+    dryRun: bool;
+}
+
+func readJobConfig(): JobConfig {
+    let region = env("SHOP_REGION") ?? "eu-west";
+    let dry = (env("SHOP_DRY_RUN") ?? "true").toLowerCase();
+    return JobConfig(region = region, dryRun = dry == "true" or dry == "1");
+}
+
+async func syncInventory(cfg: JobConfig): Task[string] {
+    return i"inventory synced for {$ cfg.region $}";
+}
+
+async func updatePrices(cfg: JobConfig): Task[string] {
+    if (cfg.dryRun) {
+        return "prices: dry run, 0 rows written";
+    }
+    return "prices: 42 rows written";
+}
+
+async func sendDigest(cfg: JobConfig): Task[string] {
+    let verb = if (cfg.dryRun) { "would send" } else { "sent" };
+    return i"digest {$ verb $} to {$ cfg.region $} subscribers";
+}
+
+async func runAll(): Task[void] {
+    let cfg = readJobConfig();          # one read, one consistent snapshot
+    let results = [
+        await syncInventory(cfg),
+        await updatePrices(cfg),
+        await sendDigest(cfg),
+    ];
+    for (r in results) {
+        println(r);
+    }
+}
+
+await runAll();
+@@@END
+
+@@@ROW 19d73b9d-5d31-5bab-945d-f64a40a52f96
+@@@LOUP_TOPIC thin typed env() helper functions
+@@@CHECK run
+@@@INSTRUCTION
+A teammate wants to wrap every environment lookup in tiny helpers like envInt("WORKERS", 4) and envFlag("VERBOSE"), but another worries the wrappers add overhead in our production ingest service. In Loup, is wrapping env access free enough to be the default practice, and what should the helpers look like?
+@@@EXPLANATION
+A Loup helper function is an ordinary call; the real cost is the host lookup behind `env()`, which is the same with or without the wrapper. What matters for performance is calling the helpers once at startup, not inside the ingest loop. The helpers pay for themselves in correctness: `envInt` uses `parseInt`'s `Result` so `WORKERS=four` is reported instead of becoming 0, and `envFlag` accepts a fixed vocabulary. The program counts how many lookups happen to show that the hot loop of 10,000 records performs none.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+var lookups = 0;
+
+func envInt(name: string, fallback: int): int {
+    lookups = lookups + 1;
+    match env(name) {
+        None => { return fallback; }
+        Some(raw) => {
+            match parseInt(raw) {
+                Ok(n) => { return n; }
+                Err(_) => {
+                    printErr(i"warning: {$ name $}={$ raw $} is not an integer; using {$ fallback $}");
+                    return fallback;
+                }
+            }
+        }
+    }
+}
+
+func envFlag(name: string): bool {
+    lookups = lookups + 1;
+    let raw = (env(name) ?? "").toLowerCase();
+    return raw == "1" or raw == "true" or raw == "yes" or raw == "on";
+}
+
+# Read once, at startup.
+let workers = envInt("INGEST_WORKERS", 4);
+let verbose = envFlag("INGEST_VERBOSE");
+
+var accepted = 0;
+for (i in 0..10000) {
+    if (i % workers == 0) {
+        accepted = accepted + 1;
+    }
+}
+if (verbose) {
+    println("verbose mode");
+}
+println(i"workers={$ workers $} accepted={$ accepted $} env lookups={$ lookups $}");
+@@@END
+
+@@@ROW 27277555-4db2-539a-b283-23b8aa6b4fe1
+@@@LOUP_TOPIC named feature-flag lookups via env() into a set or bitmask
+@@@CHECK run
+@@@INSTRUCTION
+Our edge proxy runs on a 64 MB VM and is controlled by about forty FEATURE_* environment variables. Right now it copies all of them into a dict[string, string] at startup and keeps that dict around forever. What's a leaner practice in Loup for managing that many on/off flags?
+@@@EXPLANATION
+Loup has no call that lists the whole environment, which is a good thing here: the program has to name the flags it understands, and that list doubles as documentation. Instead of keeping forty strings, the proxy reads each name once and records only the enabled ones, either in a `set[string]` (a hashed membership test with `contains`) or, tighter still, as bits in a single `int`. The raw strings returned by `env` are dropped as soon as the loop iteration ends, so the only long-lived state is a small set or one integer. The program shows both representations and the membership test the request path would use.
+@@@CODE
+@mode(host.scripted)
+
+let FLAGS = ["FEATURE_GZIP", "FEATURE_HTTP3", "FEATURE_CACHE", "FEATURE_WAF", "FEATURE_TRACE"];
+
+func isOn(name: string): bool {
+    let v = env(name) ?? "off";
+    return v == "1" or v == "on" or v == "true";
+}
+
+# Representation 1: only the enabled names survive.
+var enabled: set[string] = {};
+# Representation 2: one bit per known flag.
+var mask = 0;
+var bit = 1;
+for (name in FLAGS) {
+    if (isOn(name) or name == "FEATURE_GZIP") {    # gzip is on by policy
+        enabled.add(name);
+        mask = mask | bit;
+    }
+    bit = bit << 1;
+}
+
+func flagBit(name: string): int {
+    let idx = FLAGS.indexOf(name);
+    return if (idx < 0) { 0 } else { 1 << idx };
+}
+
+println(i"enabled set: {$ enabled $}");
+println(i"mask: {$ mask $}");
+let gzipOn = enabled.contains("FEATURE_GZIP");
+println(i"gzip via set: {$ gzipOn $}");
+println(i"http3 via mask: {$ (mask & flagBit("FEATURE_HTTP3")) != 0 $}");
+@@@END
+
+@@@ROW 35986dcb-1696-5e42-a734-9d9ec73dc3ec
+@@@LOUP_TOPIC env() with ?? defaults (no environment in freestanding mode)
+@@@HOST_SIDE a script on the Raspberry Pi's Linux OS reading its process environment; the explanation contrasts freestanding firmware
+@@@CHECK run
+@@@INSTRUCTION
+On a Raspberry Pi greenhouse controller I run a Loup script that reads SENSOR_PIN, POLL_SECONDS and ALERT_EMAIL. I'd like the handling to be short but still safe. What's the most concise correct way to handle optional variables with defaults, and does the same code work if we later move the controller to freestanding firmware?
+@@@EXPLANATION
+For optional variables the concise form is `env(name) ?? default`: one expression, and the compiler will not let you use the `Option` without deciding the default. For numbers, chain `parseInt(...)` with `.unwrap_or(...)` so a bad value falls back instead of becoming 0. A required variable should not get a default; the script checks it once and exits with a clear message. On the second question: freestanding mode has no process environment and no `runtime` host capabilities at all (§3-3), so firmware would receive these values as `const` build settings instead; keeping the reads in one small block makes that later swap a single edit.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let pin = parseInt(env("SENSOR_PIN") ?? "17").unwrap_or(17);
+let pollSeconds = parseInt(env("POLL_SECONDS") ?? "30").unwrap_or(30);
+let alertEmail = env("ALERT_EMAIL") ?? "";
+
+println(i"pin={$ pin $} poll={$ pollSeconds $}s");
+if (alertEmail.length() == 0) {
+    println("alerts disabled: ALERT_EMAIL not set");
+} else {
+    println(i"alerts go to {$ alertEmail $}");
+}
+
+# Simulated readings for one poll cycle.
+let readings = [21.5, 22.0, 31.2];
+for (r in readings) {
+    let status = if (r > 30.0) { "HOT" } else { "ok" };
+    println(i"pin {$ pin $}: {$ r $} C {$ status $}");
+}
+@@@END
+
+@@@ROW 3b3f19bd-e991-5e42-81ba-7938bfdd5926
+@@@LOUP_TOPIC environment read once and captured by Thread.spawnWith closures
+@@@CHECK run
+@@@INSTRUCTION
+Code review comment I received: "each worker thread calls env("THUMB_QUALITY") on its own; read it once and hand it to the workers." Is the reviewer right for a Loup script that resizes images on several threads, and what does the maintainable version look like?
+@@@EXPLANATION
+The reviewer is right. A thread started with `Thread.spawnWith` runs a closure; if that closure reads the environment, every worker repeats the lookup and the parsing, and the threads depend on global process state rather than on their inputs. The maintainable version parses `THUMB_QUALITY` once on the main thread and lets each closure capture the resulting `int`. Captured values are copied into the closure, so nothing is shared between workers. The worker function `resize` now takes the quality as a parameter, which also makes it trivial to test.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+func resize(file: string, quality: int): string {
+    return i"{$ file $} -> thumb q{$ quality $}";
+}
+
+# Read and validate once, on the main thread.
+var quality = parseInt(env("THUMB_QUALITY") ?? "80").unwrap_or(80);
+if (quality < 10 or quality > 100) {
+    quality = 80;
+}
+
+let files = ["cat.png", "dog.jpg", "map.webp"];
+var handles: list[ThreadHandle[string]] = [];
+for (f in files) {
+    handles.push(Thread.spawnWith(func() => resize(f, quality)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 3bf81ef2-1213-519f-a1e0-b8a67515de49
+@@@LOUP_TOPIC system.env.validate schema for library configuration
+@@@CHECK run
+@@@INSTRUCTION
+I'm publishing a small Loup library module for sending SMS through a gateway. Should the library itself read SMS_API_KEY and SMS_SENDER from the environment? Describe the declarative practice you'd recommend for a library and show how an application would wire it up.
+@@@EXPLANATION
+A library should not reach into the process environment: that hides a dependency, makes the library hard to test, and surprises an application that loads its secrets from somewhere else. The recommended practice is to declare what the library needs as a schema and accept a plain configuration value; the application decides where values come from. Here the schema is a `dict[string, Any]` of key to type name, and `system.env.validate` checks a configuration dict against it, returning `Result`. The application builds that dict from `env()` at its own edge, so the library stays pure and the wiring is a few declarative lines.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (validate);
+
+# --- library side: declares its needs, never calls env() ---
+let SMS_SCHEMA: dict[string, Any] = {"apiKey": "string", "sender": "string", "retries": "int"};
+
+func sendSms(config: dict[string, Any], to: string, text: string): string {
+    let sender = config["sender"] as? string;
+    return i"[{$ sender ?? "?" $} -> {$ to $}] {$ text $}";
+}
+
+# --- application side: decides where values come from ---
+let appConfig: dict[string, Any] = {
+    "apiKey": env("SMS_API_KEY") ?? "test-key",
+    "sender": env("SMS_SENDER") ?? "ACME",
+    "retries": 3,
+};
+
+match validate(SMS_SCHEMA, appConfig) {
+    Ok(cfg) => println(sendSms(cfg, "+15550100", "Your code is 4821")),
+    Err(msg) => println(i"bad SMS config: {$ msg $}"),
+}
+
+# A wrong type is caught by the same declaration.
+let broken: dict[string, Any] = {"apiKey": "k", "sender": "ACME", "retries": "three"};
+match validate(SMS_SCHEMA, broken) {
+    Ok(_) => println("unexpected"),
+    Err(msg) => println(i"bad SMS config: {$ msg $}"),
+}
+@@@END
+
+@@@ROW 53a0b165-8b8f-57ec-b8f5-0238844dac9e
+@@@LOUP_TOPIC system.env.loadDotenv then immutable snapshot for threads
+@@@CHECK run
+@@@INSTRUCTION
+Our Loup job scheduler starts worker threads and, a moment later, calls loadDotenv("ops.env") to pick up late-arriving settings. Occasionally a worker sees the old value of JOB_LIMIT and another sees the new one. What practice makes environment handling robust across threads?
+@@@EXPLANATION
+The fix is to finish all environment mutation (`loadDotenv`) before any worker starts, then take one immutable snapshot and give each worker a copy. `system.env.loadDotenv` merges keys into the process environment without overwriting existing ones, so the order "load files, then snapshot, then spawn" is deterministic. A struct snapshot is copied into each thread's closure, so a later environment change cannot reach a running worker. The program writes a temporary `.env` file, loads it, snapshots, and shows that all workers agree on the limit.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (loadDotenv, getOrDefault);
+from system.text import (parseInt);
+from io.fs import (remove);
+
+struct JobSnapshot {
+    limit: int;
+    queue: string;
+}
+
+# 1. All mutation of the environment happens first.
+writeText("b1_ops.env", "JOBSCHED_LIMIT=25\nJOBSCHED_QUEUE=nightly\n");
+loadDotenv("b1_ops.env");
+remove("b1_ops.env");
+
+# 2. One snapshot.
+let snap = JobSnapshot(
+    limit = parseInt(getOrDefault("JOBSCHED_LIMIT", "10")).unwrap_or(10),
+    queue = getOrDefault("JOBSCHED_QUEUE", "default"),
+);
+
+# 3. Workers only see their copy of the snapshot.
+func work(id: int, s: JobSnapshot): string {
+    return i"worker {$ id $}: limit {$ s.limit $} on {$ s.queue $}";
+}
+
+var handles: list[ThreadHandle[string]] = [];
+for (id in 1..4) {
+    handles.push(Thread.spawnWith(func() => work(id, snap)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 778a6d77-ab01-57e3-b24a-dfdf2252504a
+@@@LOUP_TOPIC parsing and clamping an env-provided parallelism setting
+@@@CHECK run
+@@@INSTRUCTION
+A batch transcoder written in Loup lets operators set TRANSCODE_THREADS. On our 512 MB build agents someone set it to 64 and the box ran out of memory. What are good practices for a parallelism knob that comes from the environment when memory is tight?
+@@@EXPLANATION
+Treat a parallelism variable as untrusted input: parse it with `parseInt` (so garbage is detected), then clamp it to a ceiling derived from the memory budget rather than trusting the number. Here each job is assumed to need 96 MB of a 512 MB budget, so at most 5 threads are allowed no matter what the variable says; the script reports the clamp so operators see why. The work list is then split with `system.collections.chunk` into that many waves, so at most `threads` jobs are alive at once. Values below 1 fall back to 1 so a typo cannot disable the job.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+from system.collections import (chunk);
+
+let BUDGET_MB = 512;
+let PER_JOB_MB = 96;
+let ceiling = BUDGET_MB // PER_JOB_MB;
+
+let requested = parseInt(env("TRANSCODE_THREADS") ?? "64").unwrap_or(1);
+var threads = requested;
+if (threads < 1) {
+    threads = 1;
+}
+if (threads > ceiling) {
+    println(i"TRANSCODE_THREADS={$ requested $} exceeds memory ceiling {$ ceiling $}; clamping");
+    threads = ceiling;
+}
+
+let jobs = ["a.mov", "b.mov", "c.mov", "d.mov", "e.mov", "f.mov", "g.mov"];
+var wave = 1;
+for (group in chunk(jobs, threads)) {
+    var handles: list[ThreadHandle[string]] = [];
+    for (j in group) {
+        handles.push(Thread.spawnWith(func() => j.replace(".mov", ".mp4")));
+    }
+    var done: list[string] = [];
+    for (h in handles) {
+        done.push(h.join());
+    }
+    println(i"wave {$ wave $}: {$ done $}");
+    wave = wave + 1;
+}
+@@@END
+
+@@@ROW 8ef8f7d0-21f4-5a15-98e8-e16aeb537eea
+@@@LOUP_TOPIC table-driven environment settings registry
+@@@CHECK run
+@@@INSTRUCTION
+I'm reviewing a pull request where env("API_BASE"), env("API_KEY") and env("API_RETRIES") are read in nine different functions across a growing Loup CLI. Propose a refactor that will still scale when the tool has fifty settings, and show it.
+@@@EXPLANATION
+Scattered `env()` calls do not scale: each site picks its own default, parsing is duplicated, and nobody can list what the tool depends on. The refactor introduces a single settings table, a list of `Setting` structs with the variable name, a default and a help line, and one resolver that produces a `dict[string, string]` of effective values. Functions receive the values they need as parameters. Adding a fifty-first setting is one row in the table, and the same table generates the `--help` text, so documentation cannot drift from the code.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (padEnd, parseInt);
+
+struct Setting {
+    name: string;
+    fallback: string;
+    help: string;
+}
+
+let SETTINGS = [
+    Setting(name = "API_BASE", fallback = "https://api.example.com", help = "service root URL"),
+    Setting(name = "API_KEY", fallback = "", help = "bearer token (required)"),
+    Setting(name = "API_RETRIES", fallback = "3", help = "retries per request"),
+];
+
+func resolve(table: list[Setting]): dict[string, string] {
+    var out: dict[string, string] = {};
+    for (s in table) {
+        out[s.name] = env(s.name) ?? s.fallback;
+    }
+    return out;
+}
+
+func helpText(table: list[Setting]): string {
+    var lines: list[string] = [];
+    for (s in table) {
+        lines.push(i"  {$ padEnd(s.name, 12, " ") $} {$ s.help $} (default: {$ s.fallback $})");
+    }
+    return lines.join("\n");
+}
+
+# Callers get plain parameters, not env access.
+func fetchUsers(base: string, retries: int): string {
+    return i"GET {$ base $}/users (up to {$ retries $} retries)";
+}
+
+let values = resolve(SETTINGS);
+println("Environment:");
+println(helpText(SETTINGS));
+println(fetchUsers(values["API_BASE"], parseInt(values["API_RETRIES"]).unwrap_or(3)));
+@@@END
+
+@@@ROW 9209b5a8-d110-5037-8409-4021099b59a4
+@@@LOUP_TOPIC declarative per-bus env settings resolved before threads
+@@@CHECK run
+@@@INSTRUCTION
+Design question: a Loup telemetry collector spawns one thread per sensor bus, and each bus has its own settings (BUS_A_RATE, BUS_B_RATE, BUS_C_RATE). How would you declare those per-bus settings declaratively, resolve them up front, and hand each thread only what it needs?
+@@@EXPLANATION
+Declare the buses as data, a list of names, and derive the variable name for each (`BUS_A_RATE`) instead of writing a separate `env()` call per bus. A resolution step builds a `dict[string, int]` from bus name to sample rate before any thread starts. Each thread closure captures only its own bus name and rate, both plain values, so threads never consult the environment and never share mutable state. Adding a fourth bus is one entry in the list.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let BUSES = ["a", "b", "c"];
+let DEFAULT_RATE = 50;
+
+func rateVar(bus: string): string {
+    return i"BUS_{$ bus.toUpperCase() $}_RATE";
+}
+
+func resolveRates(buses: list[string]): dict[string, int] {
+    var rates: dict[string, int] = {};
+    for (bus in buses) {
+        let raw = env(rateVar(bus)) ?? str(DEFAULT_RATE);
+        rates[bus] = parseInt(raw).unwrap_or(DEFAULT_RATE);
+    }
+    return rates;
+}
+
+func collect(bus: string, rateHz: int): string {
+    let samples = rateHz * 2;    # a two-second window
+    return i"bus {$ bus $}: {$ samples $} samples at {$ rateHz $} Hz ({$ rateVar(bus) $})";
+}
+
+let rates = resolveRates(BUSES);
+var handles: list[ThreadHandle[string]] = [];
+for (bus in BUSES) {
+    let hz = rates[bus];
+    handles.push(Thread.spawnWith(func() => collect(bus, hz)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW b0c1a512-8789-5beb-85d7-99dace02a63a
+@@@LOUP_TOPIC masking secret env values in a wrapper struct
+@@@CHECK run
+@@@INSTRUCTION
+Our production deploy logs printed STRIPE_SECRET in plain text because someone did println(config). In Loup, how do I wrap secret environment values so they are usable by the code but never show up when the config struct is printed or interpolated?
+@@@EXPLANATION
+Loup renders a struct as `Name(field: value, ...)` in `println` and in `i"..."` strings, so a secret stored as a plain `string` field leaks the moment someone logs the config. The practice is to wrap it: a `Secret` struct stores the value and offers an explicit `reveal()` for the one place that needs it, plus a `masked()` method for logs. The config's own `describe()` method uses `masked()`, and the review rule becomes "grep for reveal()". The program shows the safe log line and the deliberate reveal used for the auth header length check.
+@@@CODE
+@mode(host.scripted)
+
+struct Secret {
+    value: string;
+
+    pub func reveal(): string {
+        return this.value;
+    }
+
+    pub func masked(): string {
+        if (this.value.length() <= 4) {
+            return "****";
+        }
+        return "****" + this.value[-4:];
+    }
+}
+
+struct StripeConfig {
+    account: string;
+    secret: Secret;
+
+    pub func describe(): string {
+        return i"account={$ this.account $} secret={$ this.secret.masked() $}";
+    }
+}
+
+let cfg = StripeConfig(
+    account = env("STRIPE_ACCOUNT") ?? "acct_demo",
+    secret = Secret(value = env("STRIPE_SECRET") ?? "sk_test_51Habcdef9876"),
+);
+
+println(i"loaded: {$ cfg.describe() $}");
+let header = "Bearer " + cfg.secret.reveal();    # the one deliberate use
+println(i"auth header prepared ({$ header.length() $} chars)");
+@@@END
+
+@@@ROW beca8818-068e-5502-a5d9-ad9415ebbe53
+@@@LOUP_TOPIC redacted JSON serialization of env-derived settings (system.json)
+@@@CHECK run
+@@@INSTRUCTION
+Our Loup service exposes a /debug/config endpoint that serializes the effective settings to JSON, and it is served from an async handler while other tasks run. What's a safe practice for serializing environment-derived settings there, especially the secrets?
+@@@EXPLANATION
+Serialize a snapshot, not the live environment: the handler should turn an already-resolved settings value into JSON, so concurrent tasks all see one consistent view and the handler does no host calls. Build the JSON object explicitly as a `dict[string, Any]` with an allow-list of fields, replacing secrets with a fixed marker before serialization; never stringify a whole environment dump. `system.json.stringifyIndented` turns the dict into readable JSON. The async handler here just receives the snapshot and returns text, so the same function can be unit-tested.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringifyIndented);
+from system.text import (parseInt);
+
+struct EffectiveConfig {
+    port: int;
+    logLevel: string;
+    dbPassword: string;
+}
+
+func snapshot(): EffectiveConfig {
+    return EffectiveConfig(
+        port = parseInt(env("SVC_PORT") ?? "8080").unwrap_or(8080),
+        logLevel = env("SVC_LOG_LEVEL") ?? "info",
+        dbPassword = env("SVC_DB_PASSWORD") ?? "hunter2",
+    );
+}
+
+func redacted(cfg: EffectiveConfig): dict[string, Any] {
+    let out: dict[string, Any] = {
+        "port": cfg.port,
+        "logLevel": cfg.logLevel,
+        "dbPassword": if (cfg.dbPassword.length() > 0) { "<redacted>" } else { "<unset>" },
+    };
+    return out;
+}
+
+async func debugConfigHandler(cfg: EffectiveConfig): Task[string] {
+    return stringifyIndented(redacted(cfg), 2);
+}
+
+let cfg = snapshot();
+println(await debugConfigHandler(cfg));
+@@@END
+
+@@@ROW d21065f0-532c-592f-b9fd-b7be45527e8f
+@@@LOUP_TOPIC system.env.loadDotenv precedence (real env wins)
+@@@CHECK run
+@@@INSTRUCTION
+For local development we keep settings in a .env file, but in staging the real environment must win. How do I wrap that in Loup so async startup code gets the right precedence, and what does loadDotenv do when a variable already exists?
+@@@EXPLANATION
+`system.env.loadDotenv(path)` reads `KEY=VALUE` lines (comments and blank lines are skipped, quotes are stripped) and merges them into the process environment without overwriting keys that already exist. That is exactly the precedence you want: the deployment's real environment wins and the file only fills gaps. The program proves it by starting a child script with `NOTES_DB=prod-db` already set in its environment; the child loads a `.env` that also defines `NOTES_DB` and `NOTES_CACHE`, and only the cache value is taken from the file. Wrapping the load in one async startup function keeps the order explicit: load first, then read.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+let child = """
+@mode(host.scripted)
+from system.env import (loadDotenv, getOrDefault);
+async func startup(): Task[string] {
+    loadDotenv("b1_dev.env");
+    return "db=" + getOrDefault("NOTES_DB", "?") + " cache=" + getOrDefault("NOTES_CACHE", "?");
+}
+println(await startup());
+""";
+
+writeText("b1_dev.env", "# local dev defaults\nNOTES_DB=localhost-db\nNOTES_CACHE=\"redis://localhost\"\n");
+writeText("b1_child.lpscr", child);
+
+let devRun = exec(["loup", "run", "b1_child.lpscr"]);
+print("dev:     " + devRun.stdout.decode());
+let stagingRun = exec(["env", "NOTES_DB=prod-db", "loup", "run", "b1_child.lpscr"]);
+print("staging: " + stagingRun.stdout.decode());
+
+remove("b1_dev.env");
+remove("b1_child.lpscr");
+@@@END
+
+@@@ROW e2a4d1a3-3b50-5210-b8da-f3819ab62a00
+@@@LOUP_TOPIC env settings wrapped in a struct with methods, copied into threads
+@@@CHECK run
+@@@INSTRUCTION
+I want an AppEnv wrapper with helpers like isProduction() and workerCount() that several threads can call. Since I can't hand a class instance to a thread in a Loup script, what's the maintainable way to wrap environment settings for multi-threaded code? Show it working for APP_ENV=production and APP_ENV=dev.
+@@@EXPLANATION
+Make the wrapper a struct with methods instead of a class. A struct is a value, so the closure given to `Thread.spawnWith` captures its own copy, and the methods (`isProduction`, `workerCount`) travel with it. Derived decisions live in one place instead of being re-implemented with string comparisons in every worker. To show both environments deterministically, the program writes a small child script and runs it twice through `exec`, once with `APP_ENV=production` and once with `APP_ENV=dev`.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+let child = """
+@mode(host.scripted)
+struct AppEnv {
+    name: string;
+    pub func isProduction(): bool {
+        return this.name == "production";
+    }
+
+    pub func workerCount(): int {
+        return if (this.isProduction()) { 8 } else { 2 };
+    }
+}
+let appEnv = AppEnv(name = env("APP_ENV") ?? "dev");
+var hs: list[ThreadHandle[string]] = [];
+for (id in 0..2) {
+    hs.push(Thread.spawnWith(func() =>
+        "t" + str(id) + " sees " + appEnv.name + " with " + str(appEnv.workerCount()) + " workers"));
+}
+for (h in hs) {
+    println(h.join());
+}
+""";
+
+writeText("b1_appenv.lpscr", child);
+for (envName in ["production", "dev"]) {
+    let r = exec(["env", "APP_ENV=" + envName, "loup", "run", "b1_appenv.lpscr"]);
+    print(r.stdout.decode());
+}
+remove("b1_appenv.lpscr");
+@@@END
+
+@@@ROW e701c166-cf06-574d-baf0-4c436fdc8312
+@@@LOUP_TOPIC hoisting env() lookups out of hot loops
+@@@CHECK run
+@@@INSTRUCTION
+Review this Loup snippet from a log filter that processes 100,000 lines per run and tell me what the performance problem is:
+
+    for (line in lines) {
+        if (line.contains(env("LOG_FILTER") ?? "ERROR")) { matched = matched + 1; }
+    }
+
+What is the best practice, and can you show the corrected version?
+@@@EXPLANATION
+The loop asks the host for `LOG_FILTER` on every iteration, so 100,000 lines cost 100,000 environment lookups plus 100,000 `Option` unwraps, all producing the same answer. The best practice is to hoist configuration reads out of hot loops: read the variable once, bind it with `let`, and use the plain `string` inside the loop. The program runs both versions over the same synthetic log, counts the lookups each performs through a small wrapper, and shows that the results are identical while the lookup count drops from one per line to one.
+@@@CODE
+@mode(host.scripted)
+
+var lookups = 0;
+func lookup(name: string): Option[string] {
+    lookups = lookups + 1;
+    return env(name);
+}
+
+var lines: list[string] = [];
+for (i in 0..2000) {
+    let level = if (i % 7 == 0) { "ERROR" } else { "INFO" };
+    lines.push(i"{$ level $} request {$ i $}");
+}
+
+# Before: a lookup per line.
+var matchedSlow = 0;
+for (line in lines) {
+    if (line.contains(lookup("LOG_FILTER") ?? "ERROR")) {
+        matchedSlow = matchedSlow + 1;
+    }
+}
+let slowLookups = lookups;
+
+# After: hoisted.
+lookups = 0;
+let filter = lookup("LOG_FILTER") ?? "ERROR";
+var matchedFast = 0;
+for (line in lines) {
+    if (line.contains(filter)) {
+        matchedFast = matchedFast + 1;
+    }
+}
+
+println(i"before: {$ matchedSlow $} matches, {$ slowLookups $} lookups");
+println(i"after:  {$ matchedFast $} matches, {$ lookups $} lookup");
+@@@END
+
+@@@ROW f6d64ad4-c578-5fa4-bb51-d102d5f978a3
+@@@LOUP_TOPIC injected lookup function instead of direct env() calls
+@@@CHECK run
+@@@INSTRUCTION
+How should a reusable Loup module for rate limiting be designed so that its settings can come from environment variables in production but from a plain dictionary in tests, without the module calling env() directly?
+@@@EXPLANATION
+Design the module around an injected lookup function: `limiterFromLookup(lookup: fn(string): Option[string])` reads its settings through whatever function the caller passes. Production passes a closure over `env`, tests pass a closure over a `dict`, and the module's own code is identical in both cases. Function types are first-class in Loup (`fn(string): Option[string]`), and `dict.get` already returns `Option[string]`, so the fake needs no adapter. The module still owns parsing and defaults, which keeps that logic in one tested place.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+struct Limiter {
+    perMinute: int;
+    burst: int;
+
+    pub func allows(requestsThisMinute: int): bool {
+        return requestsThisMinute < this.perMinute + this.burst;
+    }
+}
+
+## The module's only entry point for configuration.
+func limiterFromLookup(lookup: fn(string): Option[string]): Limiter {
+    let perMinute = parseInt(lookup("RATE_PER_MINUTE") ?? "60").unwrap_or(60);
+    let burst = parseInt(lookup("RATE_BURST") ?? "10").unwrap_or(10);
+    return Limiter(perMinute = perMinute, burst = burst);
+}
+
+# Production wiring: the real environment.
+let prod = limiterFromLookup(func(name: string) => env(name));
+println(i"prod limiter: {$ prod $}");
+
+# Test wiring: a fake environment in a dict.
+let fakeEnv = {"RATE_PER_MINUTE": "5", "RATE_BURST": "1"};
+let testLimiter = limiterFromLookup(func(name: string) => fakeEnv.get(name));
+println(i"test limiter: {$ testLimiter $}");
+println(i"6th request allowed: {$ testLimiter.allows(5) $}");
+println(i"7th request allowed: {$ testLimiter.allows(6) $}");
+@@@END
+
+@@@ROW f737c3b3-6a84-50bc-8a5d-dffcd2629e50
+@@@LOUP_TOPIC robust boolean parsing of env flags into Result
+@@@CHECK run
+@@@INSTRUCTION
+Ops keeps setting ENABLE_AUDIT to values like "TRUE", "yes", "0", and once "flase". Write a robust Loup wrapper for boolean environment flags that accepts the usual spellings, rejects anything else with a message naming the variable, and show how it behaves on each of those inputs.
+@@@EXPLANATION
+`system.text.parseBool` only accepts the exact words `true` and `false`, so a production wrapper normalises the text first (trim, lower-case) and maps a fixed vocabulary: `1/true/yes/on` and `0/false/no/off`. Anything else becomes an `Err` that names the variable and the bad value; silently treating `flase` as false is how audit logging gets switched off by accident. The wrapper takes the raw `Option[string]` so the program can exercise it on sample inputs, and a separate `envBool` applies it to the real environment with an explicit default for "unset".
+@@@CODE
+@mode(host.scripted)
+
+func parseFlag(name: string, raw: Option[string], fallback: bool): Result[bool, string] {
+    let text = match raw {
+        Some(t) => t,
+        None => { return Ok(fallback); }
+    };
+    let v = text.trim().toLowerCase();
+    if (v == "1" or v == "true" or v == "yes" or v == "on") {
+        return Ok(true);
+    }
+    if (v == "0" or v == "false" or v == "no" or v == "off") {
+        return Ok(false);
+    }
+    return Err(i"{$ name $}: '{$ text $}' is not a boolean (use true/false, yes/no, on/off, 1/0)");
+}
+
+func envBool(name: string, fallback: bool): Result[bool, string] {
+    return parseFlag(name, env(name), fallback);
+}
+
+let samples: list[Option[string]] = [Some("TRUE"), Some("yes"), Some("0"), Some("flase"), None];
+for (s in samples) {
+    match parseFlag("ENABLE_AUDIT", s, true) {
+        Ok(b) => println(i"{$ repr(s) $} -> {$ b $}"),
+        Err(msg) => println(i"{$ repr(s) $} -> error: {$ msg $}"),
+    }
+}
+println(i"real ENABLE_AUDIT -> {$ envBool("ENABLE_AUDIT", true).unwrap_or(true) $}");
+@@@END
+
+@@@ROW 2abb4cd8-ec93-5e7a-9407-97148721e9ed
+@@@LOUP_TOPIC layered configuration: defaults, data.toml, env(), args()
+@@@CHECK run
+@@@INSTRUCTION
+Compare environment variables, a TOML config file, and command-line arguments as sources of settings for a production Loup service, then refactor a single-source loader into a layered one where defaults < file < environment < arguments.
+@@@EXPLANATION
+Each source has a different strength. Defaults in code document the baseline; a TOML file (`data.toml`) holds structured, reviewable settings that ship with the release; environment variables are the deployment platform's way to inject per-environment values and secrets; command-line arguments (`args()`) are for one-off overrides by a human. A safe production loader applies them in that order so that the most specific source wins and every value has exactly one place it came from. The refactored loader below merges the layers into one `dict[string, string]` and records the source of each key, which is what you want in a startup log.
+@@@CODE
+@mode(host.scripted)
+
+from data.toml import (parse);
+from io.fs import (remove);
+
+var values: dict[string, string] = {"port": "8080", "log": "info", "region": "eu"};
+var origin: dict[string, string] = {"port": "default", "log": "default", "region": "default"};
+
+func applyLayer(edits values: dict[string, string], edits origin: dict[string, string],
+                layer: dict[string, string], name: string): void {
+    for ((k, v) in layer.entries()) {
+        values[k] = v;
+        origin[k] = name;
+    }
+}
+
+# Layer 2: the release's config file.
+writeText("b1_service.toml", "port = 9090\nlog = \"warn\"\n");
+let toml = parse(readText("b1_service.toml"));
+remove("b1_service.toml");
+var fileLayer: dict[string, string] = {};
+for ((k, v) in toml.entries()) {
+    fileLayer[k] = str(v);
+}
+applyLayer(edits: values, edits: origin, fileLayer, "file");
+
+# Layer 3: environment (SVC_PORT, SVC_LOG, SVC_REGION).
+var envLayer: dict[string, string] = {};
+for (k in ["port", "log", "region"]) {
+    match env("SVC_" + k.toUpperCase()) {
+        Some(v) => { envLayer[k] = v; }
+        None => {}
+    }
+}
+applyLayer(edits: values, edits: origin, envLayer, "env");
+
+# Layer 4: --key=value arguments (simulated here; normally args()).
+let argv = ["--region=us"];
+var argLayer: dict[string, string] = {};
+for (a in argv) {
+    let parts = a[2:].split("=");
+    argLayer[parts[0]] = parts[1];
+}
+applyLayer(edits: values, edits: origin, argLayer, "args");
+
+for ((k, v) in values.entries()) {
+    println(i"{$ k $} = {$ v $}  ({$ origin[k] $})");
+}
+@@@END
+
+@@@ROW 3df800cc-d8ca-5bf2-81c7-e99ea4f4ea31
+@@@LOUP_TOPIC env() vs system.env.get vs system.env.getOrDefault
+@@@CHECK run
+@@@INSTRUCTION
+Loup gives me three ways to read a variable: the prelude's env(name), system.env.get(name), and system.env.getOrDefault(name, fallback). When several worker threads each need CRAWL_DEPTH, which one should I reach for, and how do they differ?
+@@@EXPLANATION
+`env(name)` (prelude, entry scripts only) and `system.env.get(name)` both return `Option[string]`; the difference is reach: the prelude is injected only into the script you run, so a library module must import `system.env.get`. `getOrDefault` returns a plain `string` and is the shortest form when a default is acceptable, but it hides whether the value was set, so use `get` plus `match` when you need to report that. For threads, the choice of function matters less than where you call it: resolve once on the main thread and capture the resulting `int`. The program shows all three forms and then fans the parsed depth out to three workers.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (get, getOrDefault);
+from system.text import (parseInt);
+
+let a = env("CRAWL_DEPTH");                  # Option[string], entry scripts only
+let b = get("CRAWL_DEPTH");                  # Option[string], usable from any module
+let c = getOrDefault("CRAWL_DEPTH", "3");    # string; "was it set?" is lost
+
+println(i"env(): {$ repr(a) $}");
+println(i"get(): {$ repr(b) $}");
+println(i"getOrDefault(): {$ repr(c) $}");
+
+match b {
+    Some(v) => println(i"CRAWL_DEPTH set explicitly to {$ v $}"),
+    None => println("CRAWL_DEPTH not set; using the default"),
+}
+
+let depth = parseInt(c).unwrap_or(3);
+let seeds = ["https://a.example", "https://b.example", "https://c.example"];
+var handles: list[ThreadHandle[string]] = [];
+for (s in seeds) {
+    handles.push(Thread.spawnWith(func() => i"{$ s $} crawled to depth {$ depth $}"));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW 3eaa543f-0093-5ba6-b835-a9d358906510
+@@@LOUP_TOPIC env lookups vs JSON blob vs typed struct for async task settings
+@@@CHECK run
+@@@INSTRUCTION
+In an async report generator, compare three ways of getting settings into the tasks: each task calling env() itself, the parent serializing the settings to a JSON string that tasks parse, and the parent passing a typed struct. Which is idiomatic Loup and why?
+@@@EXPLANATION
+Calling `env()` inside each task couples every task to process state and repeats the parsing. Serializing to JSON and re-parsing in each task (`system.json`) works, and is the right tool when the settings must cross a process or worker boundary, but inside one script it throws away static types: the task gets `Any` back and has to check every field. Passing a struct is the idiomatic choice: the compiler checks field names and types, and the struct is copied into each task, so tasks cannot interfere. The program runs all three side by side so you can see the extra unwrapping the JSON route needs.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify, parse, getString);
+
+struct ReportSettings {
+    currency: string;
+    pageSize: int;
+}
+
+# 1. Each task reads the environment.
+async func reportFromEnv(): Task[string] {
+    let cur = env("REPORT_CURRENCY") ?? "EUR";
+    return i"[env] totals in {$ cur $}";
+}
+
+# 2. The parent serializes; each task parses Any back.
+async func reportFromJson(blob: string): Task[string] {
+    match parse(blob) {
+        Ok(doc) => {
+            let cur = getString(doc, "currency").unwrap_or("?");
+            return i"[json] totals in {$ cur $}";
+        }
+        Err(msg) => { return "[json] bad settings"; }
+    }
+}
+
+# 3. The parent passes a typed struct.
+async func reportFromStruct(s: ReportSettings): Task[string] {
+    return i"[struct] totals in {$ s.currency $}, {$ s.pageSize $} rows per page";
+}
+
+let settings = ReportSettings(currency = env("REPORT_CURRENCY") ?? "EUR", pageSize = 50);
+let blob = stringify({"currency": settings.currency});
+
+println(await reportFromEnv());
+println(await reportFromJson(blob));
+println(await reportFromStruct(settings));
+@@@END
+
+@@@ROW 8da88373-86cb-55d2-972d-dd4a3abdbc9f
+@@@LOUP_TOPIC child-process environment via exec and env vs args vs config file
+@@@CHECK run
+@@@INSTRUCTION
+I'm orchestrating a three-step build pipeline from a Loup script, where each step is a separate child program. Compare passing a step its settings via an environment variable, via a command-line argument, and via a config file it reads, and show all three with real child processes.
+@@@EXPLANATION
+Loup has no `setenv`; the script cannot change its own environment, but `exec` can start a child with extra variables by running it through `env NAME=value program ...`. Environment variables are inherited by grandchildren too, which suits global switches like a build profile, but they are invisible in the command line and easy to leak. Arguments are explicit and visible in process listings, which suits per-step inputs. A config file suits large or structured settings and leaves an artefact you can inspect after a failure. The program writes one child script and drives it all three ways.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (remove);
+
+let step = """
+@mode(host.scripted)
+let a = args();
+let fromArg = if (a.length() > 0) { a[0] } else { "-" };
+let fromEnv = env("BUILD_PROFILE") ?? "-";
+let fromFile = if (exists("b1_build.cfg")) { readText("b1_build.cfg").trim() } else { "-" };
+println("env=" + fromEnv + " arg=" + fromArg + " file=" + fromFile);
+""";
+writeText("b1_step.lpscr", step);
+
+# 1. Environment: inherited by the child and anything it starts.
+let viaEnv = exec(["env", "BUILD_PROFILE=release", "loup", "run", "b1_step.lpscr"]);
+print("via env:  " + viaEnv.stdout.decode());
+
+# 2. Argument: explicit, per invocation.
+let viaArg = exec(["loup", "run", "b1_step.lpscr", "release"]);
+print("via arg:  " + viaArg.stdout.decode());
+
+# 3. Config file: structured, leaves an artefact.
+writeText("b1_build.cfg", "release\n");
+let viaFile = exec(["loup", "run", "b1_step.lpscr"]);
+print("via file: " + viaFile.stdout.decode());
+
+remove("b1_build.cfg");
+remove("b1_step.lpscr");
+@@@END
+
+@@@ROW c0c93d71-ee38-59b5-927f-e52132ae63d4
+@@@LOUP_TOPIC const vs env-bound let vs system.env.platform()
+@@@CHECK run
+@@@INSTRUCTION
+For a Loup math library that will be used from many parallel jobs, compare three kinds of "configuration": a const computed at compile time, a let bound from an environment variable at run time, and system.env.platform(). Which ones cost nothing at run time, and which can differ between runs?
+@@@EXPLANATION
+A `const` is evaluated by the compiler (only literals, other consts and const functions are allowed), so it costs nothing at run time and is identical in every run and every thread. `system.env.platform()` is documented as a compile-time constant for the build target (`"cli"` for `loup run`), so it is also fixed per build. A `let` initialised from `env()` is a real host lookup and can differ between runs, which is exactly what deployment settings need. Parallel jobs can read all three freely: they are immutable once bound. The program prints each and uses them from several threads.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (platform);
+from system.text import (parseInt);
+
+const TILE = 64;                    # compiler-evaluated
+const TILE_AREA = TILE * TILE;       # consts may build on consts
+
+let target = platform();            # fixed for this build target
+let precision = parseInt(env("MATHLIB_PRECISION") ?? "6").unwrap_or(6);   # per run
+
+func tileJob(id: int): string {
+    return i"job {$ id $}: tile {$ TILE $}x{$ TILE $} ({$ TILE_AREA $} cells), {$ precision $} digits on {$ target $}";
+}
+
+var handles: list[ThreadHandle[string]] = [];
+for (id in 0..3) {
+    handles.push(Thread.spawnWith(func() => tileJob(id)));
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+
+@@@ROW ce2c760e-a52a-54ef-91f8-71e0f605f63c
+@@@LOUP_TOPIC global mutable var vs immutable env snapshot struct
+@@@CHECK run
+@@@INSTRUCTION
+Here's a pattern from our Loup packet capture tool: a top-level `var captureIface = env("CAP_IFACE") ?? "eth0";` that various functions read and sometimes reassign. Compare that with an immutable settings snapshot passed explicitly, and refactor the tool so threads can't observe a half-updated setting.
+@@@EXPLANATION
+A module-level `var` is global mutable state: any function can reassign it, and a thread that read it a moment earlier is working with a stale value. Immutable snapshots invert this: settings are resolved once into a struct bound with `let`, functions take it as a parameter, and a "change" means building a new snapshot with `with (...)` and handing that new value to new work. Since structs are copied into each thread's closure, a worker can never see half of an update. The program shows the global version's surprise and the snapshot version's stable output.
+@@@CODE
+@mode(host.scripted)
+
+# Before: global mutable setting.
+var captureIface = env("CAP_IFACE") ?? "eth0";
+
+func startCaptureGlobal(): string {
+    return i"capturing on {$ captureIface $}";
+}
+
+let before = startCaptureGlobal();
+captureIface = "wlan0";              # any function could do this
+let after = startCaptureGlobal();
+println(i"global: {$ before $} / then {$ after $}");
+
+# After: immutable snapshot passed explicitly.
+struct CaptureSettings {
+    iface: string;
+    snapLen: int;
+}
+
+func startCapture(s: CaptureSettings): string {
+    return i"capturing on {$ s.iface $} (snaplen {$ s.snapLen $})";
+}
+
+let base = CaptureSettings(iface = env("CAP_IFACE") ?? "eth0", snapLen = 262144);
+let wireless = base with (iface = "wlan0");     # a new value; base is untouched
+
+var handles: list[ThreadHandle[string]] = [];
+for (s in [base, wireless]) {
+    handles.push(Thread.spawnWith(func() => startCapture(s)));
+}
+for (h in handles) {
+    println(i"snapshot: {$ h.join() $}");
+}
+println(i"base still {$ base.iface $}");
+@@@END
+
+@@@ROW dd84accd-66fc-581f-ba67-20ce8c0f5456
+@@@LOUP_TOPIC Option handling of env(): ??, match, unwrap, Result
+@@@CHECK run
+@@@INSTRUCTION
+I want to compare the robust and the fragile ways of handling a missing CACHE_SIZE_KB on a memory-constrained appliance: `?? default`, an explicit match, `.unwrap()`, and returning a Result. What happens in each case when the variable is unset?
+@@@EXPLANATION
+All four start from `env("CACHE_SIZE_KB")`, an `Option[string]`. `?? "256"` supplies a default and never fails, right for optional tuning knobs. `match` does the same but lets you log that the default was used. `.unwrap()` throws `UnwrapError` on `None`; that crashes the appliance at an arbitrary point, so the program catches it only to show the message. A function returning `Result[int, string]` is the robust choice for required values: the caller must handle `Err`, and parsing errors from `parseInt` flow through the same channel. On a box with little memory, the Result version can also enforce an upper bound before any allocation happens.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let raw = env("CACHE_SIZE_KB");
+
+# 1. ?? default
+let viaDefault = parseInt(raw ?? "256").unwrap_or(256);
+println(i"?? default     -> {$ viaDefault $} KB");
+
+# 2. match, with a log line
+var viaMatch = 0;
+match raw {
+    Some(v) => { viaMatch = parseInt(v).unwrap_or(256); }
+    None => {
+        println("match         -> CACHE_SIZE_KB unset, using 256");
+        viaMatch = 256;
+    }
+}
+
+# 3. unwrap(): fragile
+try {
+    let v = raw.unwrap();
+    println(i"unwrap        -> {$ v $}");
+} catch (UnwrapError as e) {
+    println(i"unwrap        -> crashed: {$ e.message $}");
+}
+
+# 4. Result with bounds: robust for required values
+func cacheSize(value: Option[string], maxKb: int): Result[int, string] {
+    let text = match value {
+        Some(t) => t,
+        None => { return Err("CACHE_SIZE_KB is required on this appliance"); }
+    };
+    let n = parseInt(text)?;
+    if (n > maxKb) {
+        return Err(i"CACHE_SIZE_KB={$ n $} exceeds the {$ maxKb $} KB budget");
+    }
+    return Ok(n);
+}
+
+for (candidate in [raw, Some("128"), Some("9000"), Some("lots")]) {
+    match cacheSize(candidate, 1024) {
+        Ok(n) => println(i"Result        -> {$ n $} KB"),
+        Err(msg) => println(i"Result        -> error: {$ msg $}"),
+    }
+}
+@@@END
+
+@@@ROW ddcab17a-b088-54a0-8bd3-573394afafe9
+@@@LOUP_TOPIC string toInt() vs system.text.parseInt for env values
+@@@CHECK run
+@@@INSTRUCTION
+Environment variables are always strings. For a production billing job, compare converting them with the string methods `.toInt()` / `.toFloat()` versus `system.text.parseInt` / `parseFloat`, and explain which one you'd trust for values like MAX_INVOICE_CENTS="12O0" (with a letter O).
+@@@EXPLANATION
+The string methods are convenient but lossy: `"12O0".toInt()` returns `0` rather than failing, so a typo in a production variable silently becomes a valid-looking number. That is how a billing job ends up capping invoices at zero. `system.text.parseInt` and `parseFloat` return `Result`, so the bad value surfaces as an `Err` with a message you can log or abort on. The program puts the same raw strings through both conversions side by side; only the `Result` form tells the good values from the broken ones.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt, parseFloat);
+
+let rawCents = env("MAX_INVOICE_CENTS") ?? "12O0";     # note the letter O
+let rawRate = env("VAT_RATE") ?? "0.2l";               # note the letter l
+
+println(i"method  toInt():   '{$ rawCents $}' -> {$ rawCents.toInt() $}");
+println(i"method  toFloat(): '{$ rawRate $}' -> {$ rawRate.toFloat() $}");
+
+match parseInt(rawCents) {
+    Ok(n) => println(i"parseInt:   {$ n $}"),
+    Err(msg) => println(i"parseInt:   rejected ({$ msg $})"),
+}
+match parseFloat(rawRate) {
+    Ok(f) => println(i"parseFloat: {$ f $}"),
+    Err(msg) => println(i"parseFloat: rejected ({$ msg $})"),
+}
+
+for (good in ["1200", "0.21"]) {
+    let asInt = parseInt(good);
+    let asFloat = parseFloat(good);
+    println(i"'{$ good $}': parseInt ok={$ asInt.is_ok() $}, parseFloat ok={$ asFloat.is_ok() $}");
+}
+@@@END
+
+@@@ROW eefc87c5-1102-5405-9870-b4fd2175ecf6
+@@@LOUP_TOPIC .env (loadDotenv) vs JSON vs TOML configuration files
+@@@CHECK run
+@@@INSTRUCTION
+For a reusable Loup library that ships sample settings, compare two serialized forms of the same configuration: a .env file loaded with loadDotenv and a TOML file read with data.toml. Show what each one gives back to the program and which one a library should accept.
+@@@EXPLANATION
+A `.env` file is flat `KEY=VALUE` text; `loadDotenv` merges it into the process environment, so the values come back as strings through `env()` / `get()` and every type conversion is yours (here `parseInt`, whose `Result` catches a typo). TOML (`data.toml.parse`) returns a `dict[string, Any]` whose values keep their types, so `retries` is already an `int` after an `as?` check, and the file can carry comments and tables, which is why it suits settings people edit. Environment variables are process-wide, which makes `.env` right for deployment overrides and wrong as a library's data format: a library should accept already-parsed values (or a TOML table) and let the application decide where they came from. The program writes both files, loads them, and prints what each `retries` value is.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (loadDotenv, get);
+from system.text import (parseInt);
+from data.toml import (parse);
+from io.fs import (remove);
+
+writeText("b1_lib.env", "LIBDEMO_RETRIES=4\nLIBDEMO_VERBOSE=true\n");
+writeText("b1_lib.toml", "# sample settings\nretries = 4\nverbose = true\n\n[backoff]\nbase_ms = 250\n");
+
+# .env -> process environment -> strings
+loadDotenv("b1_lib.env");
+let envRetries = get("LIBDEMO_RETRIES") ?? "?";
+println(i".env : retries={$ repr(envRetries) $} (a string; parseInt gives {$ repr(parseInt(envRetries)) $})");
+
+# TOML -> dict[string, Any] with typed values and nested tables
+let t = parse(readText("b1_lib.toml"));
+match t["retries"] as? int {
+    Some(n) => println(i"toml : retries={$ n $} (already an int; n + 1 = {$ n + 1 $})"),
+    None => println("toml : retries is not an int"),
+}
+println(i"toml : tables keep their structure: {$ t["backoff"] $}");
+
+remove("b1_lib.env");
+remove("b1_lib.toml");
+@@@END
+
+@@@ROW f347934a-0705-51f9-84c5-fcdbe95ddad8
+@@@LOUP_TOPIC dict snapshot vs typed struct snapshot of the environment
+@@@CHECK run
+@@@INSTRUCTION
+When refactoring a high-traffic Loup web service's startup code, should the environment snapshot be a dict[string, string] keyed by variable name or a typed struct? Compare the two for lookup cost, typo safety and parsing work, with code.
+@@@EXPLANATION
+A `dict[string, string]` snapshot is flexible (you can loop over it and print it), but every use is a hashed string lookup that can throw `KeyError` at run time if a name is misspelled, and every caller re-parses numbers from text. A struct snapshot is resolved and parsed once; afterwards each access is a field read that the compiler has already checked, so `cfg.maxConn` cannot be misspelled without a compile error and the request path does no parsing. The program builds both, shows the dict's runtime typo failure being caught, and uses the struct in the simulated request loop.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+let NAMES = ["WEB_MAX_CONN", "WEB_KEEPALIVE_S"];
+
+# Option A: dict snapshot
+var snap: dict[string, string] = {};
+for (n in NAMES) {
+    snap[n] = env(n) ?? (if (n == "WEB_MAX_CONN") { "512" } else { "15" });
+}
+try {
+    println(snap["WEB_MAX_CONNS"]);    # typo, only found at run time
+} catch (KeyError as e) {
+    println(i"dict typo: {$ e.message $}");
+}
+
+# Option B: typed struct snapshot, parsed once
+struct WebConfig {
+    maxConn: int;
+    keepAliveS: int;
+}
+let cfg = WebConfig(
+    maxConn = parseInt(snap["WEB_MAX_CONN"]).unwrap_or(512),
+    keepAliveS = parseInt(snap["WEB_KEEPALIVE_S"]).unwrap_or(15),
+);
+
+var open = 0;
+var rejected = 0;
+for (i in 0..600) {
+    if (open < cfg.maxConn) {      # field read, no parsing, typo-proof
+        open = open + 1;
+    } else {
+        rejected = rejected + 1;
+    }
+}
+println(i"struct: accepted {$ open $}, rejected {$ rejected $}, keepalive {$ cfg.keepAliveS $}s");
+@@@END
+
+@@@ROW fd7688ad-cc0c-54c8-883b-6783f2844745
+@@@LOUP_TOPIC args() vs env() precedence for CLI settings
+@@@CHECK run
+@@@INSTRUCTION
+For a low-level disk benchmarking CLI written in Loup, compare taking the target device from a command-line argument versus a BENCH_DEVICE environment variable, and implement the usual rule that an explicit argument overrides the environment, which overrides a built-in default.
+@@@EXPLANATION
+Arguments come from `args()`, a `list[string]` of what followed the script name; they are explicit, visible in shell history, and the right place for the thing a user is choosing right now. An environment variable suits a machine-wide setting that many runs share, such as which scratch device a CI host may destroy. The common rule is argument over environment over default, and the tool should say which source won, because benchmarking the wrong disk is expensive. `resolveDevice` takes the argument list and the env value as parameters so the precedence can be shown for several cases in one run.
+@@@CODE
+@mode(host.scripted)
+
+func resolveDevice(argv: list[string], fromEnv: Option[string]): (string, string) {
+    if (argv.length() > 0) {
+        return (argv[0], "argument");
+    }
+    match fromEnv {
+        Some(dev) => { return (dev, "BENCH_DEVICE"); }
+        None => { return ("/dev/null", "default"); }
+    }
+}
+
+# The real invocation.
+let (device, source) = resolveDevice(args(), env("BENCH_DEVICE"));
+println(i"benchmarking {$ device $} (from {$ source $})");
+
+# The precedence rule on sample inputs.
+let cases: list[(list[string], Option[string])] = [
+    (["/dev/nvme1n1"], Some("/dev/sdb")),
+    ([], Some("/dev/sdb")),
+    ([], None),
+];
+for ((argv, e) in cases) {
+    let (d, s) = resolveDevice(argv, e);
+    println(i"args={$ argv $} env={$ repr(e) $} -> {$ d $} ({$ s $})");
+}
+@@@END

@@ -1,0 +1,1629 @@
+@@@ROW a5a30542-3cf1-5d33-be05-d95b2874eeee
+@@@LOUP_TOPIC a mutable builder producing an immutable Sendable value
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, at a high level, the builder refactor for a reporting package: today `Report` is one mutable class that callers fill in and then hand to export threads. How does splitting it into a single-threaded `ReportBuilder` and an immutable `Report` value line up with Loup's `Sendable` rules?
+@@@EXPLANATION
+A mutable class shared with export threads would need every `var` field synchronised before it could declare `implements Sendable` (§2-1.8.1), even though nobody changes the report after it is finished. The builder refactor separates the two phases. `ReportBuilder` is an ordinary class, used by one thread while the report is assembled, so it needs no synchronisation and never crosses a thread boundary. `build()` returns a `Report` struct whose fields are all `Sendable`, so the finished report is implicitly `Sendable` and every export thread receives its own copy. The types now document the lifecycle: mutable while building, immutable and shareable once built. The program builds a report and exports it on two threads.
+@@@CODE
+@mode(host.scripted)
+
+struct ReportLine {
+    label: string;
+    value: int;
+}
+
+struct Report {
+    title: string;
+    lines: list[ReportLine];
+}
+
+class ReportBuilder {
+    var title: string = "";
+    var lines: list[ReportLine] = [];
+
+    pub modifier func withTitle(t: string): ReportBuilder {
+        this.title = t;
+        return this;
+    }
+
+    pub modifier func add(label: string, value: int): ReportBuilder {
+        this.lines.push(ReportLine(label = label, value = value));
+        return this;
+    }
+
+    pub func build(): Report {
+        return Report(title = this.title, lines = this.lines);
+    }
+}
+
+func exportText(r: Report): string {
+    var parts: list[string] = [];
+    for (l in r.lines) {
+        parts.push(i"{$ l.label $}={$ l.value $}");
+    }
+    return i"TXT {$ r.title $}: {$ parts.join(", ") $}";
+}
+
+func exportCsv(r: Report): string {
+    var rows: list[string] = [];
+    for (l in r.lines) {
+        rows.push(l.label + ";" + str(l.value));
+    }
+    return "CSV " + rows.join("|");
+}
+
+let builder = ReportBuilder();
+safe {
+    builder.withTitle("Q3 signups").add("web", 1240).add("mobile", 980);
+}
+let report = builder.build();
+let txt = Thread.spawnWith(func(): string { return exportText(report); });
+let csv = Thread.spawnWith(func(): string { return exportCsv(report); });
+println(txt.join());
+println(csv.join());
+@@@END
+
+@@@ROW ae68cae1-1b99-5582-9345-2743dd8c2cb2
+@@@LOUP_TOPIC thread-owned state driven by Sendable enum messages
+@@@CHECK run
+@@@INSTRUCTION
+Explain the "one owner thread, many senders" design for a toy disk-I/O scheduler: the request queue and head position belong to the scheduler thread, and client threads only send it `Sendable` request messages. Why is that easier to maintain than sharing a locked scheduler object?
+@@@EXPLANATION
+In this design the scheduler's state (queue, head position, statistics) is owned by exactly one thread, so it can be ordinary mutable data with no locks and no `Sendable` declaration; nothing else ever touches it. Clients communicate by sending messages, and the message type is an enum with integer payloads, which is implicitly `Sendable` (§2-1.8.1). The only shared object is the mailbox, a `synchronized class ... implements Sendable` (§3-2.4.13). Maintenance gets easier because the scheduling logic is single-threaded code that can be read and tested as such, and every interaction is visible as a message variant that `match` must handle. The program has two client threads submit reads and writes, then the owner thread schedules them in elevator order.
+@@@CODE
+@mode(host.scripted)
+
+enum IoRequest {
+    Read(int),
+    Write(int, int),
+}
+
+synchronized class Mailbox implements Sendable {
+    var pending: list[IoRequest] = [];
+    pub modifier func send(r: IoRequest): void {
+        this.pending.push(r);
+    }
+    pub modifier func drain(): list[IoRequest] {
+        let out = this.pending;
+        this.pending = [];
+        return out;
+    }
+}
+
+func sectorOf(r: IoRequest): int {
+    return match r {
+        IoRequest.Read(s) => s,
+        IoRequest.Write(s, _) => s,
+    };
+}
+
+func runScheduler(box: Mailbox, startHead: int): list[string] {
+    var head = startHead;
+    var queue = box.drain();
+    queue.sort(func(a: IoRequest, b: IoRequest) => sectorOf(a) - sectorOf(b));
+    var log: list[string] = [];
+    for (r in queue) {
+        let s = sectorOf(r);
+        if (s >= head) {
+            log.push(match r {
+                IoRequest.Read(sec) => i"read sector {$ sec $}",
+                IoRequest.Write(sec, len) => i"write {$ len $} bytes at sector {$ sec $}",
+            });
+            head = s;
+        }
+    }
+    return log;
+}
+
+let box = Mailbox();
+let appA = Thread.spawn(func(): void {
+    box.send(IoRequest.Read(900));
+    box.send(IoRequest.Write(120, 4096));
+});
+let appB = Thread.spawn(func(): void { box.send(IoRequest.Read(400)); });
+appA.join();
+appB.join();
+let owner = Thread.spawnWith(func(): list[string] { return runScheduler(box, 100); });
+for (line in owner.join()) {
+    println(line);
+}
+@@@END
+
+@@@ROW c212496e-87dc-5dbd-a209-4bb870b20073
+@@@LOUP_TOPIC generic helpers bounded by T: Sendable
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-constrained gateway we keep writing the same "start these jobs on threads, collect their results" loop for different result types. Teach me how a generic helper with a `T: Sendable` bound captures that pattern once, and why the bound is needed for the design to scale to new result types safely.
+@@@EXPLANATION
+`Thread.spawnWith` is itself declared as `spawnWith[T: Sendable](body: fn(): T): ThreadHandle[T]` (§2-1.8.3): a thread's result must be `Sendable` because it is handed to whichever thread calls `join()`. A user-written helper that forwards jobs to `spawnWith` must carry the same requirement, so it is declared `func fanOut[T: Sendable](jobs: list[fn(): T]): list[T]`. With the bound in the signature, any new result type works as long as it is `Sendable` (a struct of plain fields, an `int`, a `list[string]`), and an unsuitable type is rejected where the helper is called, not deep inside it. The helper keeps memory bounded by collecting only the results. The program uses one helper for `int` results and for a struct result.
+@@@CODE
+@mode(host.scripted)
+
+func fanOut[T: Sendable](jobs: list[fn(): T]): list[T] {
+    var handles: list[ThreadHandle[T]] = [];
+    for (j in jobs) {
+        handles.push(Thread.spawnWith(j));
+    }
+    var results: list[T] = [];
+    for (h in handles) {
+        results.push(h.join());
+    }
+    return results;
+}
+
+struct LinkStatus {
+    peer: string;
+    rssi: int;
+}
+
+let counts = fanOut([
+    func(): int { return 12; },
+    func(): int { return 7; },
+]);
+println(i"packets per radio: {$ counts $}");
+
+let links = fanOut([
+    func(): LinkStatus { return LinkStatus(peer = "node-a", rssi = -61); },
+    func(): LinkStatus { return LinkStatus(peer = "node-b", rssi = -88); },
+]);
+for (l in links) {
+    let quality = if (l.rssi > -70) { "good" } else { "weak" };
+    println(i"{$ l.peer $}: {$ l.rssi $} dBm ({$ quality $})");
+}
+@@@END
+
+@@@ROW c2c2c6a3-e7c8-574f-a1c1-a44a46c8f094
+@@@LOUP_TOPIC Sendable as a stable public API contract
+@@@CHECK run
+@@@INSTRUCTION
+Teach me why `implements Sendable` on a public class in my pricing package is a promise to users, and how to keep that promise maintainable when a later version needs to add mutable state, such as a hit counter, to the class.
+@@@EXPLANATION
+Once `TaxTable` declares `implements Sendable`, users capture it in their own thread closures (§2-1.8.1), so removing the declaration later would break their code. The structural check is what keeps the promise maintainable: if a later version adds `var lookups: int`, the compiler rejects it (`E_SENDABLE_UNPROTECTED_VAR`) inside the package, before any user sees a racy release. The maintainer then adds the counter as `pub let lookups: Atomic[int]` (§2-1.8.2), keeping the class `Sendable` and the users' code unchanged. Immutable data stays in `let` fields, which the check never restricts. The program shows version 2 of the class used from user threads exactly as version 1 was, with the rejected field as a comment.
+@@@CODE
+@mode(host.scripted)
+
+# v1: class TaxTable implements Sendable { pub let rates: dict[string, int]; }
+# v2 attempt rejected by the compiler:
+#   var lookups: int = 0;   -> E_SENDABLE_UNPROTECTED_VAR
+# v2 as shipped:
+
+class TaxTable implements Sendable {
+    pub let rates: dict[string, int];
+    pub let lookups: Atomic[int] = Atomic.new(0);
+
+    new(rates: dict[string, int]) {
+        this.rates = rates;
+    }
+
+    pub func taxCents(country: string, netCents: int): int {
+        this.lookups.fetchAdd(1);
+        let bp = this.rates.get(country) ?? 0;
+        return netCents * bp / 10000;
+    }
+}
+
+let table = TaxTable({"DE": 1900, "FR": 2000, "CH": 810});
+var hs: list[ThreadHandle[string]] = [];
+for (country in ["DE", "CH", "US"]) {
+    hs.push(Thread.spawnWith(func(): string {
+        return i"{$ country $}: {$ table.taxCents(country, 10000) $} cents tax on 100.00";
+    }));
+}
+for (h in hs) {
+    println(h.join());
+}
+println(i"lookups served by v2: {$ table.lookups.load() $}");
+@@@END
+
+@@@ROW e0f7c13f-16e4-5487-bb65-b36715b2ed52
+@@@LOUP_TOPIC how the compiler inspects closure captures
+@@@CHECK run
+@@@INSTRUCTION
+At a low level, what exactly does the compiler look at when I pass a closure to `Thread.spawnWith`? I'm implementing a parallel test runner where each test is a closure, and I want to understand which of the variables a closure mentions count as captures and how each one is judged.
+@@@EXPLANATION
+The compiler collects the free variables of the closure, the names it uses that are bound outside it, and checks the declared type of each against the `Sendable` rules (§2-1.8.1). Parameters and locals declared inside the closure are not captures, and calls to named functions are not captures either. A capture of a primitive, string, collection, struct, enum or `Option` of `Sendable` types passes; a capture whose type is a class that does not declare `implements Sendable` fails with `E_NON_SENDABLE_CAPTURE`; a `Sendable` class (including `Atomic`, `Mutex`, `RwLock`) passes. The decision is made from declared types at compile time. The program runs three test closures whose captures are an `int`, a struct and an `Atomic`, and comments on a closure that would be rejected.
+@@@CODE
+@mode(host.scripted)
+
+struct Fixture {
+    input: string;
+    expected: int;
+}
+
+class TestLog {
+    pub var lines: list[string] = [];
+}
+
+func wordCount(s: string): int {
+    return s.split(" ").length();
+}
+
+let timeoutMs = 200;
+let fixture = Fixture(input = "the quick brown fox", expected = 4);
+let failures = Atomic.new(0);
+let log = TestLog();
+
+# Rejected: `log` is a TestLog, a class without `implements Sendable`.
+#   Thread.spawnWith(func(): bool { safe { log.lines.push("x"); } return true; })
+
+let tests: list[fn(): string] = [
+    func(): string {
+        return i"timeout configured: {$ timeoutMs $} ms";
+    },
+    func(): string {
+        let got = wordCount(fixture.input);
+        if (got != fixture.expected) {
+            failures.fetchAdd(1);
+        }
+        return i"wordCount: got {$ got $}, expected {$ fixture.expected $}";
+    },
+    func(): string {
+        let localValue = wordCount("");
+        if (localValue != 1) {
+            failures.fetchAdd(1);
+            return "empty string: FAILED";
+        }
+        return "empty string: ok";
+    },
+];
+var hs: list[ThreadHandle[string]] = [];
+for (t in tests) {
+    hs.push(Thread.spawnWith(t));
+}
+for (h in hs) {
+    println(h.join());
+}
+println(i"failures: {$ failures.load() $}");
+@@@END
+
+@@@ROW e53ee184-5600-56c6-99ed-2f4dec3685a6
+@@@LOUP_TOPIC Sendable permits transfer but does not synchronise
+@@@CHECK run
+@@@INSTRUCTION
+Explain a design subtlety for a NIC driver simulation: a `QueueStats` struct is `Sendable`, so I can pass it to every queue thread at zero cost, but the totals I read afterwards are wrong. What does `Sendable` promise and what does it not, and how should the stats be designed instead?
+@@@EXPLANATION
+`Sendable` is a compile-time marker with no run-time machinery: it promises only that a value may be transferred to another thread safely (§2-1.8.1). For a struct that transfer is a copy, so each queue thread updates its own copy of `QueueStats`, and nothing it does is visible to the code that passed it in; that is the defined behaviour, not a race. If threads must contribute to one set of totals, the design needs either explicit results (each thread returns its stats through `join()` and the caller adds them up) or genuinely shared, synchronised state such as a class with `Atomic[int]` fields (§2-1.8.2). The program shows both correct designs: per-thread structs returned and summed, and shared atomic counters.
+@@@CODE
+@mode(host.scripted)
+
+struct QueueStats {
+    var packets: int;
+    var bytes: int;
+}
+
+class SharedStats implements Sendable {
+    pub let packets: Atomic[int] = Atomic.new(0);
+    pub let bytes: Atomic[int] = Atomic.new(0);
+}
+
+let QUEUES = [[64, 1500, 576], [1500, 1500], [40]];
+
+var copies: list[ThreadHandle[QueueStats]] = [];
+for (q in QUEUES) {
+    copies.push(Thread.spawnWith(func(): QueueStats {
+        var mine = QueueStats(packets = 0, bytes = 0);
+        for (size in q) {
+            mine.packets = mine.packets + 1;
+            mine.bytes = mine.bytes + size;
+        }
+        return mine;
+    }));
+}
+var total = QueueStats(packets = 0, bytes = 0);
+for (c in copies) {
+    let s = c.join();
+    total.packets = total.packets + s.packets;
+    total.bytes = total.bytes + s.bytes;
+}
+println(i"returned and summed: {$ total.packets $} packets, {$ total.bytes $} bytes");
+
+let sharedStats = SharedStats();
+var ts: list[Thread] = [];
+for (q in QUEUES) {
+    ts.push(Thread.spawn(func(): void {
+        for (size in q) {
+            sharedStats.packets.fetchAdd(1);
+            sharedStats.bytes.fetchAdd(size);
+        }
+    }));
+}
+for (t in ts) {
+    t.join();
+}
+println(i"shared atomics: {$ sharedStats.packets.load() $} packets, {$ sharedStats.bytes.load() $} bytes");
+@@@END
+
+@@@ROW e811b147-34bd-5495-b5b2-af559a4097b8
+@@@LOUP_TOPIC serialised worker messages versus Sendable thread captures
+@@@CHECK run
+@@@INSTRUCTION
+Teach me how sending data to an isolated worker script differs from capturing it in a thread, using an async translation service that sends sentences to a worker. What gets serialised, what that means for objects with mutable state, and how do I keep it safe?
+@@@EXPLANATION
+A thread closure captures values directly, so the compiler checks that they are `Sendable` (§2-1.8.1). A worker started with `spawnWorker` is a separate script with its own state, and everything sent to it crosses as a serialised message (the worker model of §2-1.10.2, §2-1.10.4): the worker receives a fresh copy of the data, never a reference to the sender's objects, so an object with mutable state cannot be shared through a worker at all; only its data can be sent. The safe practice is to send plain values (here sentences as strings, read with `str(msg)`), and read replies until `receive()` yields `None`, then `join()`. The program writes a small worker script, sends it sentences from an async task, and prints the replies.
+@@@CODE
+@mode(host.scripted)
+
+from io.fs import (writeText);
+
+let WORKER_SRC = "@mode(host.scripted)\n" +
+    "\n" +
+    "pub async func workerMain(channel: WorkerChannel): Task[void] {\n" +
+    "    while (true) {\n" +
+    "        let msg = await channel.receive();\n" +
+    "        if (msg == None) {\n" +
+    "            break;\n" +
+    "        }\n" +
+    "        let text = str(msg);\n" +
+    "        channel.reply(text.replace(\"hello\", \"hallo\").replace(\"world\", \"Welt\"));\n" +
+    "    }\n" +
+    "}\n";
+let WORKER_PATH = "./translate_worker_e811b147.lpscr";
+
+async func translateAll(sentences: list[string]): Task[list[string]] {
+    writeText(WORKER_PATH, WORKER_SRC);
+    let worker = await spawnWorker(WORKER_PATH);
+    for (s in sentences) {
+        worker.send(s);
+    }
+    var replies: list[string] = [];
+    while (true) {
+        let r = await worker.receive();
+        if (r == None) {
+            break;
+        }
+        replies.push(str(r));
+    }
+    await worker.join();
+    return replies;
+}
+
+let out = await translateAll(["hello world", "goodbye world"]);
+for (line in out) {
+    println(line);
+}
+@@@END
+
+@@@ROW fb29e8b3-0332-5f5f-bef0-08470c118429
+@@@LOUP_TOPIC parallel per-record serialisation from Sendable structs
+@@@CHECK run
+@@@INSTRUCTION
+Our production audit exporter serialises 10,000 events per batch, and serialisation is the bottleneck. Teach me the performant pattern of serialising records in parallel when the records are `Sendable` structs, and how the output order stays stable.
+@@@EXPLANATION
+Because each `AuditEvent` struct is implicitly `Sendable`, a thread can capture a chunk of events and serialise them with no locks (§2-1.8.1): every thread works on its own copy of its chunk and produces strings. The work splits into contiguous chunks, one per thread, and each thread returns the serialised lines for its chunk through `join()` (§2-1.8.3); joining the handles in chunk order and concatenating the results reproduces the input order exactly, so the output is deterministic regardless of which thread finished first. Formatting is a pure function, which is what makes it safe and easy to parallelise. The program serialises seven events in three chunks.
+@@@CODE
+@mode(host.scripted)
+
+struct AuditEvent {
+    seq: int;
+    actor: string;
+    action: string;
+}
+
+func serialize(e: AuditEvent): string {
+    return str(e.seq) + "|" + e.actor + "|" + e.action;
+}
+
+func chunked(events: list[AuditEvent], parts: int): list[list[AuditEvent]] {
+    let size = (events.length() + parts - 1) / parts;
+    var out: list[list[AuditEvent]] = [];
+    var start = 0;
+    while (start < events.length()) {
+        var stop = start + size;
+        if (stop > events.length()) {
+            stop = events.length();
+        }
+        out.push(events.slice(start, stop));
+        start = stop;
+    }
+    return out;
+}
+
+var events: list[AuditEvent] = [];
+let actors = ["alice", "bob", "svc-deploy"];
+let actions = ["login", "update-role", "delete-key", "logout"];
+for (i in 1..8) {
+    events.push(AuditEvent(seq = i, actor = actors[i % 3], action = actions[i % 4]));
+}
+
+var hs: list[ThreadHandle[list[string]]] = [];
+for (chunk in chunked(events, 3)) {
+    hs.push(Thread.spawnWith(func(): list[string] { return chunk.map(func(e: AuditEvent) => serialize(e)); }));
+}
+for (h in hs) {
+    for (line in h.join()) {
+        println(line);
+    }
+}
+@@@END
+
+@@@ROW ffd96ffd-7b97-5999-8ea3-118f55d07fcd
+@@@LOUP_TOPIC the three Sendable diagnostics and their one-line fixes
+@@@CHECK run
+@@@INSTRUCTION
+Concise cheat sheet please: on our tiny-RAM data logger, what are the three `Sendable`-related compile errors I'm most likely to hit (in threads, in `spawnBlocking`, and in class declarations), what does each mean, and what is the one-line fix for each? Show the fixed code running.
+@@@EXPLANATION
+`E_NON_SENDABLE_CAPTURE`: a closure passed to `Thread.spawn`/`spawnWith` captures a class instance that is not `Sendable`; fix by capturing the plain values it needs (§2-1.8.1). `E_BLOCKING_CAPTURE`: the same rule for closures passed to `spawnBlocking`, which run on the blocking pool; same fix (§2-1.9.3). `E_SENDABLE_UNPROTECTED_VAR`: a class declares `implements Sendable` but has a plain `var` field; fix by making it a `let` field of type `Atomic[int]` (or `Mutex`/`RwLock`), or by making the class `synchronized` (§2-1.8.1). All three are compile-time checks, so the fixes cost nothing at run time. The program contains the fixed version of each case, with the failing line beside it as a comment.
+@@@CODE
+@mode(host.scripted)
+
+class Channel {
+    pub let id: int;
+    pub var lastValue: int = 0;
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+# 1) E_NON_SENDABLE_CAPTURE:   Thread.spawnWith(func(): int { return ch.id * 2; })
+let ch = Channel(3);
+let chId = ch.id;
+let t = Thread.spawnWith(func(): int { return chId * 2; });
+println(i"thread fix: {$ t.join() $}");
+
+# 2) E_BLOCKING_CAPTURE:       spawnBlocking(func(): int { return ch.lastValue + 1; })
+let last = ch.lastValue;
+let b = await spawnBlocking(func(): int { return last + 1; });
+println(i"spawnBlocking fix: {$ b $}");
+
+# 3) E_SENDABLE_UNPROTECTED_VAR: class Totals implements Sendable { var samples: int = 0; }
+class Totals implements Sendable {
+    pub let samples: Atomic[int] = Atomic.new(0);
+}
+let totals = Totals();
+let w = Thread.spawn(func(): void { totals.samples.fetchAdd(5); });
+w.join();
+println(i"field fix: {$ totals.samples.load() $} samples");
+@@@END
+
+@@@ROW 01a141f8-945d-5595-b50f-9932e6d08077
+@@@LOUP_TOPIC capturing only the fields a thread needs
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's `Sendable` copy semantics help us debug and fix memory spikes in production? Our order-status notifier spawns a thread per order and each closure captures the whole `Order` struct, including its large `lineItems` list, though the thread only needs the order id and the customer's email.
+@@@EXPLANATION
+A struct captured by a thread closure is a `Sendable` value, and the thread receives its own copy of it (§2-1.8.1), so a closure that captures an `Order` carries a copy of every line item into every thread. That makes the memory cost of a capture predictable: it is the size of what the closure mentions. The debugging step is therefore to look at each spawned closure and list what it captures; the fix is to bind the two fields the notifier actually uses to locals before spawning and capture only those, which shrinks each thread's copy to two small values. The behaviour of the notifier is unchanged. The program notifies three orders capturing only the id and the email, and reports how many line items stayed behind.
+@@@CODE
+@mode(host.scripted)
+
+struct LineItem {
+    sku: string;
+    qty: int;
+    cents: int;
+}
+
+struct Order {
+    id: int;
+    email: string;
+    lineItems: list[LineItem];
+}
+
+func notify(orderId: int, email: string): string {
+    return i"mailed {$ email $}: order #{$ orderId $} has shipped";
+}
+
+func makeItems(n: int): list[LineItem] {
+    var items: list[LineItem] = [];
+    for (i in 0..n) {
+        items.push(LineItem(sku = i"SKU-{$ i $}", qty = 1, cents = 999));
+    }
+    return items;
+}
+
+let orders = [
+    Order(id = 5001, email = "ana@example.com", lineItems = makeItems(40)),
+    Order(id = 5002, email = "ben@example.com", lineItems = makeItems(3)),
+    Order(id = 5003, email = "cyd@example.com", lineItems = makeItems(120)),
+];
+
+var hs: list[ThreadHandle[string]] = [];
+var itemsNotCopied = 0;
+for (o in orders) {
+    # Before: Thread.spawnWith(func(): string { return notify(o.id, o.email); })  copies o.lineItems too
+    let id = o.id;
+    let email = o.email;
+    itemsNotCopied = itemsNotCopied + o.lineItems.length();
+    hs.push(Thread.spawnWith(func(): string { return notify(id, email); }));
+}
+for (h in hs) {
+    println(h.join());
+}
+println(i"line items kept out of thread captures: {$ itemsNotCopied $}");
+@@@END
+
+@@@ROW 072783a0-58ff-59e6-bb03-cfaae0680290
+@@@LOUP_TOPIC compile-time prevention of shared session objects in handlers
+@@@CHECK run
+@@@INSTRUCTION
+How does `Sendable` contribute to safety on a high-concurrency web server where request handling is split between the connection thread and background threads? Use a session object with mutable cart state and a background thread that computes shipping quotes.
+@@@EXPLANATION
+The session is an ordinary class with mutable fields, so the compiler refuses to let any thread closure capture it (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1): the class of bug where a background thread reads a cart while the connection thread is changing it cannot be written by accident. The handler instead copies what the quote needs into a struct, which is implicitly `Sendable` and arrives in the background thread as its own copy, and receives the quote back through `join()`. Only the connection thread ever mutates the session. The safety comes at compile time, before the server ever handles a request. The program builds a cart, quotes shipping on a background thread, and keeps modifying the session while the quote is computed.
+@@@CODE
+@mode(host.scripted)
+
+class Session {
+    pub let userId: int;
+    pub var cartWeightsG: list[int] = [];
+    pub var country: string = "DE";
+    new(userId: int) {
+        this.userId = userId;
+    }
+}
+
+struct QuoteInput {
+    weightG: int;
+    country: string;
+}
+
+func quoteCents(q: QuoteInput): int {
+    let base = if (q.country == "DE") { 490 } else { 1290 };
+    return base + q.weightG / 500 * 150;
+}
+
+func totalWeight(ws: list[int]): int {
+    var t = 0;
+    for (w in ws) {
+        t = t + w;
+    }
+    return t;
+}
+
+let session = Session(77);
+safe { session.cartWeightsG = [1200, 350, 800]; }
+
+let input = QuoteInput(weightG = totalWeight(session.cartWeightsG), country = session.country);
+let quoter = Thread.spawnWith(func(): int { return quoteCents(input); });
+safe {
+    session.cartWeightsG.push(5000);
+    session.country = "AT";
+}
+println(i"quote for the cart as submitted: {$ quoter.join() $} cents");
+println(i"session changed meanwhile: {$ session.cartWeightsG.length() $} items, ships to {$ session.country $}");
+@@@END
+
+@@@ROW 12039cd2-b3be-5a6f-af7b-e50c03d3b83f
+@@@LOUP_TOPIC sharing input through a let-field Sendable class and returning compact results
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing a `dedupe-lines` CLI that hashes lines on several threads. How does `Sendable` help keep it memory-efficient: what should the threads receive, and what should they send back, when the input file can be large?
+@@@EXPLANATION
+Two design choices keep memory flat, and both follow from the `Sendable` rules (§2-1.8.1). Input: instead of capturing a slice of lines per thread (each thread would receive its own copy), the lines live once in a class with a `let` field that declares `implements Sendable`, and each thread captures only that reference plus a start and stop index. Output: each thread returns compact results, a list of integer hashes for its range, not copies of the lines, through `join()`; the main thread compares hashes to find duplicates. The only data duplicated per thread is two integers in and a list of integers out. The program finds duplicate lines in a small input.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (toBytes);
+
+class Lines implements Sendable {
+    pub let items: list[string];
+    new(items: list[string]) {
+        this.items = items;
+    }
+}
+
+func hashLine(s: string): int {
+    let data = toBytes(s);
+    var h = 5381;
+    var i = 0;
+    while (i < data.length()) {
+        h = (h * 33 + data[i]) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+let input = Lines(["alpha", "beta", "alpha", "gamma", "beta", "delta"]);
+let per = 2;
+var hs: list[ThreadHandle[list[int]]] = [];
+var start = 0;
+while (start < input.items.length()) {
+    let fromIdx = start;
+    let toIdx = start + per;
+    hs.push(Thread.spawnWith(func(): list[int] {
+        var out: list[int] = [];
+        for (i in fromIdx..toIdx) {
+            out.push(hashLine(input.items[i]));
+        }
+        return out;
+    }));
+    start = toIdx;
+}
+var hashes: list[int] = [];
+for (h in hs) {
+    for (x in h.join()) {
+        hashes.push(x);
+    }
+}
+var seen: set[int] = set[int]();
+for (i in 0..hashes.length()) {
+    if (seen.contains(hashes[i])) {
+        println(i"line {$ i + 1 $} duplicates an earlier line: {$ input.items[i] $}");
+    } else {
+        seen.add(hashes[i]);
+    }
+}
+@@@END
+
+@@@ROW 1a0c73f5-4ced-5f1f-ac2a-fcf4f8d8619c
+@@@LOUP_TOPIC parallel fan-out over pluggable Sendable backends
+@@@CHECK run
+@@@INSTRUCTION
+How does `Sendable` make a search server's backend fan-out extensible? We query several pluggable backends (product index, help-center articles, community posts) in parallel threads and merge the results; new backends get added by other teams.
+@@@EXPLANATION
+The fan-out loop captures each backend object in a thread closure, which the compiler only allows if the backend is `Sendable` (§2-1.8.1). Making `implements SearchBackend, Sendable` the documented contract means other teams can add backends without touching the orchestration, and the compiler checks every new backend at the point where it is written: configuration in `let` fields, any counters in `Atomic` fields. Results come back as structs through `join()` and are merged and ranked on the request thread, so backends never share mutable state with each other. The program queries three backends in parallel and prints the merged ranking.
+@@@CODE
+@mode(host.scripted)
+
+struct Hit {
+    source: string;
+    title: string;
+    score: int;
+}
+
+interface SearchBackend {
+    func search(q: string): list[Hit];
+}
+
+class ProductIndex implements SearchBackend, Sendable {
+    pub let products: list[string];
+    new(products: list[string]) {
+        this.products = products;
+    }
+    pub func search(q: string): list[Hit] {
+        return this.products
+            .filter(func(p: string) => p.contains(q))
+            .map(func(p: string) => Hit(source = "products", title = p, score = 90));
+    }
+}
+
+class HelpCenter implements SearchBackend, Sendable {
+    pub func search(q: string): list[Hit] {
+        return [Hit(source = "help", title = i"How to return a {$ q $}", score = 70)];
+    }
+}
+
+class Community implements SearchBackend, Sendable {
+    pub let queries: Atomic[int] = Atomic.new(0);
+    pub func search(q: string): list[Hit] {
+        this.queries.fetchAdd(1);
+        return [Hit(source = "community", title = i"Best {$ q $} under 50 EUR?", score = 55)];
+    }
+}
+
+let BACKENDS: list[SearchBackend] = [
+    ProductIndex(["camping kettle", "electric kettle", "teapot"]),
+    HelpCenter(),
+    Community()
+];
+
+func fanOut(q: string): list[Hit] {
+    var hs: list[ThreadHandle[list[Hit]]] = [];
+    for (b in BACKENDS) {
+        hs.push(Thread.spawnWith(func(): list[Hit] { return b.search(q); }));
+    }
+    var merged: list[Hit] = [];
+    for (h in hs) {
+        for (hit in h.join()) {
+            merged.push(hit);
+        }
+    }
+    merged.sort(func(a: Hit, b: Hit) => b.score - a.score);
+    return merged;
+}
+
+for (hit in fanOut("kettle")) {
+    println(i"[{$ hit.source $}] {$ hit.title $} ({$ hit.score $})");
+}
+@@@END
+
+@@@ROW 2a9a7024-7f90-5f8e-926a-a656d898fe9f
+@@@LOUP_TOPIC one Sendable cache shared by async tasks and a refresh thread
+@@@CHECK run
+@@@INSTRUCTION
+In an idiomatic async currency-conversion service, request tasks read exchange rates from a cache and a separate refresh thread updates it every minute. How does making the cache a `Sendable` type let one object be managed safely from both worlds?
+@@@EXPLANATION
+The refresh thread can only capture the cache if its type is `Sendable` (§2-1.8.1), and the async tasks need the same object to see the refreshed rates. A `synchronized class ... implements Sendable` satisfies both: every `modifier` runs under the instance lock (§3-2.4.13), so the thread's `refresh` and the tasks' `rate` lookups never overlap, and the declaration makes the type legal to share. The tasks use it like any object; nothing in the async code changes when the refresh moves to a thread, and the same type would keep working if the executor ran tasks on several threads (§2-1.9.4). The program converts amounts in async tasks, refreshes rates on a thread, and converts again.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class RateCache implements Sendable {
+    var milliRates: dict[string, int] = {"EURUSD": 1085, "EURGBP": 857};
+    var version: int = 1;
+
+    pub modifier func rate(pair: string): int {
+        return this.milliRates.get(pair) ?? 0;
+    }
+
+    pub modifier func refresh(updates: dict[string, int]): void {
+        for (k in updates.keys()) {
+            this.milliRates[k] = updates[k];
+        }
+        this.version = this.version + 1;
+    }
+
+    pub modifier func currentVersion(): int {
+        return this.version;
+    }
+}
+
+let cache = RateCache();
+
+async func convert(amountCents: int, pair: string): Task[string] {
+    let r = cache.rate(pair);
+    return i"{$ amountCents $} cents via {$ pair $} -> " +
+        i"{$ amountCents * r / 1000 $} (rates v{$ cache.currentVersion() $})";
+}
+
+println(await convert(10000, "EURUSD"));
+println(await convert(10000, "EURGBP"));
+let refresher = Thread.spawn(func(): void { cache.refresh({"EURUSD": 1092, "EURGBP": 851}); });
+refresher.join();
+println(await convert(10000, "EURUSD"));
+@@@END
+
+@@@ROW 39c554f2-a926-5616-a6a7-987642edc085
+@@@LOUP_TOPIC building responses on the owning thread and sending finished structs
+@@@CHECK run
+@@@INSTRUCTION
+Our web server builds each response in a mutable `ResponseBuilder` class, and we want a separate writer thread to compress and send responses. How does `Sendable` shape the wrapper between the two, so the writer can never see a half-built response?
+@@@EXPLANATION
+`ResponseBuilder` is an ordinary class with mutable fields, so it is not `Sendable` and the writer thread cannot capture it (§2-1.8.1); that is exactly the protection wanted, because a half-built builder must not leave the handler. The handler finishes the response and wraps it in a `Response` struct with `let`-style plain fields, which is implicitly `Sendable`; only that finished value crosses to the writer thread, as its own copy. The writer therefore cannot observe a response in construction, and later changes to the builder (reuse for the next request) cannot affect what is being written. The program builds two responses, hands them to writer threads, and reuses the builder in between.
+@@@CODE
+@mode(host.scripted)
+
+struct Response {
+    status: int;
+    headers: list[string];
+    body: string;
+}
+
+class ResponseBuilder {
+    var status: int = 200;
+    var headers: list[string] = [];
+    var body: string = "";
+
+    pub modifier func reset(): void {
+        this.status = 200;
+        this.headers = [];
+        this.body = "";
+    }
+
+    pub modifier func header(h: string): void {
+        this.headers.push(h);
+    }
+
+    pub modifier func write(text: string, status: int): void {
+        this.body = this.body + text;
+        this.status = status;
+    }
+
+    pub func finish(): Response {
+        return Response(status = this.status, headers = this.headers, body = this.body);
+    }
+}
+
+func compressAndSend(r: Response): string {
+    let gz = r.body.length() / 2 + 10;
+    return i"sent {$ r.status $} with {$ r.headers.length() $} headers, {$ r.body.length() $} -> {$ gz $} bytes";
+}
+
+let builder = ResponseBuilder();
+var writers: list[ThreadHandle[string]] = [];
+for (page in ["<h1>Home</h1><p>Welcome back</p>", "<h1>404</h1>"]) {
+    safe {
+        builder.reset();
+        builder.header("Content-Type: text/html");
+        builder.write(page, if (page.contains("404")) { 404 } else { 200 });
+    }
+    let finished = builder.finish();
+    writers.push(Thread.spawnWith(func(): string { return compressAndSend(finished); }));
+}
+for (w in writers) {
+    println(w.join());
+}
+@@@END
+
+@@@ROW 460438d1-00a9-593f-871e-62f595c71579
+@@@LOUP_TOPIC concise parallel code enabled by implicit Sendable structs
+@@@CHECK run
+@@@INSTRUCTION
+How does `Sendable` keep threaded code concise? Implement a parallel ISBN check-digit validator across threads in as few lines as is still readable, and explain why no declarations, locks or wrappers were needed.
+@@@EXPLANATION
+Every value the thread closures capture is implicitly `Sendable`: the ISBN strings are `string`s and the shared weights are a `list[int]` (§2-1.8.1). The compiler therefore accepts the captures without any `implements` declaration, each thread works on its own copy of what it captured, and because the threads only return booleans through `join()`, there is no shared mutable state that would need a lock (§2-1.8.3). That is why the whole parallel validator is a `map` to thread handles and a `map` to results. The check-digit arithmetic is a plain function. The program validates four ISBN-10 numbers.
+@@@CODE
+@mode(host.scripted)
+
+func validIsbn10(isbn: string): bool {
+    let digits = isbn.replace("-", "");
+    if (digits.length() != 10) {
+        return false;
+    }
+    var sum = 0;
+    for (i in 0..10) {
+        let ch = digits.slice(i, i + 1);
+        let v = if (ch == "X" and i == 9) { 10 } else { "0123456789".indexOf(ch) };
+        if (v < 0) {
+            return false;
+        }
+        sum = sum + v * (10 - i);
+    }
+    return sum % 11 == 0;
+}
+
+let isbns = ["0-306-40615-2", "0-306-40615-3", "0-8044-2957-X", "12345"];
+let handles = isbns.map(func(s: string) => Thread.spawnWith(func(): bool { return validIsbn10(s); }));
+let verdicts = handles.map(func(h: ThreadHandle[bool]) => h.join());
+for (i in 0..isbns.length()) {
+    println(i"{$ isbns[i] $}: {$ if (verdicts[i]) { "valid" } else { "invalid" } $}");
+}
+@@@END
+
+@@@ROW 4994a0c0-0060-5da3-8476-fb8ab0a1704b
+@@@LOUP_TOPIC fixed-width frame structs handed to a serialiser thread
+@@@CHECK run
+@@@INSTRUCTION
+On a weather station with 32 KB of RAM, the sampling loop hands each minute's frame to a serialiser thread that encodes it for the radio. How does a small `Sendable` frame struct contribute to doing that performantly within the memory budget?
+@@@EXPLANATION
+A frame made of a handful of integers is implicitly `Sendable`, so it can be handed to the serialiser thread directly (§2-1.8.1), and the hand-off is a copy of a few words, cheap and with a size known in advance. Because the serialiser owns its copy, the sampling loop can immediately reuse its own frame variable for the next minute without waiting or locking. All fields are fixed-width integers (temperatures in tenths of a degree, pressure in pascals), which keeps both the copy and the encoded output compact; such a struct would even qualify as `Shareable` (§2-2.2). The encoder returns the radio payload through `join()`. The program samples and serialises three frames.
+@@@CODE
+@mode(host.scripted)
+
+struct Frame {
+    var minute: int;
+    var tempDeci: int;
+    var humidityPct: int;
+    var pressurePa: int;
+}
+
+func encode(f: Frame): string {
+    return i"{$ f.minute $}:{$ f.tempDeci $}:{$ f.humidityPct $}:{$ f.pressurePa / 10 $}";
+}
+
+var frame = Frame(minute = 0, tempDeci = 0, humidityPct = 0, pressurePa = 0);
+let samples = [(184, 61, 101325), (181, 63, 101310), (179, 66, 101290)];
+var payloads: list[ThreadHandle[string]] = [];
+var m = 0;
+for ((tempDeci, humidity, pressure) in samples) {
+    frame.minute = m;
+    frame.tempDeci = tempDeci;
+    frame.humidityPct = humidity;
+    frame.pressurePa = pressure;
+    let snapshot = frame;
+    payloads.push(Thread.spawnWith(func(): string { return encode(snapshot); }));
+    m = m + 1;
+}
+for (p in payloads) {
+    println(i"radio <- {$ p.join() $}");
+}
+@@@END
+
+@@@ROW 4d28179e-f90d-5713-a38f-f4657f62c5c6
+@@@LOUP_TOPIC @concurrent children with Sendable arguments in an await group
+@@@CHECK run
+@@@INSTRUCTION
+How do `Sendable` arguments and `@concurrent` work together to keep a declarative async orchestration safe? Our nightly ETL spawns one child per table in an `await group` and the children may one day run on executor threads.
+@@@EXPLANATION
+The `await group` declares the shape of the job: every table is a child, and the line after the block runs only when all children have finished (§2-1.2). Marking the child function `@concurrent` declares that it is meant to run concurrently, which subjects its captures to the `Sendable` rules regardless of executor mode (§2-1.9.4 Rule 4, §2-1.9.5). Passing each child a `TableJob` struct, implicitly `Sendable`, and recording results in a `synchronized class ... implements Sendable`, keeps the orchestration valid under any executor, so moving to a multi-threaded executor needs no changes. The program extracts four tables in one group and prints a summary.
+@@@CODE
+@mode(host.scripted)
+
+struct TableJob {
+    table: string;
+    rows: int;
+}
+
+synchronized class EtlSummary implements Sendable {
+    var lines: list[string] = [];
+    var totalRows: int = 0;
+    pub modifier func record(table: string, rows: int): void {
+        this.lines.push(i"{$ table $}: {$ rows $} rows");
+        this.totalRows = this.totalRows + rows;
+    }
+    pub modifier func report(): string {
+        return i"{$ this.lines.length() $} tables, {$ this.totalRows $} rows";
+    }
+}
+
+@concurrent
+async func extract(job: TableJob, summary: EtlSummary): Task[void] {
+    summary.record(job.table, job.rows);
+}
+
+async func nightly(jobs: list[TableJob]): Task[string] {
+    let summary = EtlSummary();
+    await group {
+        for (j in jobs) {
+            spawn extract(j, summary);
+        }
+    }
+    return summary.report();
+}
+
+let jobs = [
+    TableJob(table = "customers", rows = 1200),
+    TableJob(table = "orders", rows = 8400),
+    TableJob(table = "invoices", rows = 7900),
+    TableJob(table = "refunds", rows = 130),
+];
+println(await nightly(jobs));
+@@@END
+
+@@@ROW 4e99ae96-3db1-5424-85e3-26a7845e0496
+@@@LOUP_TOPIC dropping defensive copies by relying on Sendable copy semantics
+@@@CHECK run
+@@@INSTRUCTION
+Our scheduling package defensively deep-copies every input list before handing it to its worker threads, "so callers can't change it under us". How does `Sendable` make that refactorable away, and what does the memory-efficient version of the API look like?
+@@@EXPLANATION
+The defensive copy protects against something the language already rules out. A list or struct captured by a thread closure is a `Sendable` value, and the specification gives the thread its own copy (§2-1.8.1), so a caller who later changes its list cannot affect what the worker sees. The package's own explicit deep copy is therefore a second copy of the same data, paid on every call. The refactor deletes it and lets the capture do its job; data that should be shared rather than copied, such as a large immutable calendar, goes in a class with `let` fields declaring `implements Sendable`, which threads share by reference. The program schedules meetings with a caller who changes its list after the call, showing the worker unaffected.
+@@@CODE
+@mode(host.scripted)
+
+class Calendar implements Sendable {
+    pub let busySlots: list[int];
+    new(busy: list[int]) {
+        this.busySlots = busy;
+    }
+}
+
+struct Meeting {
+    title: string;
+    preferredSlot: int;
+}
+
+func schedule(cal: Calendar, meetings: list[Meeting]): ThreadHandle[list[string]] {
+    return Thread.spawnWith(func(): list[string] {
+        var out: list[string] = [];
+        var taken = cal.busySlots;
+        for (m in meetings) {
+            var slot = m.preferredSlot;
+            while (taken.contains(slot)) {
+                slot = slot + 1;
+            }
+            taken.push(slot);
+            out.push(i"{$ m.title $} @ slot {$ slot $}");
+        }
+        return out;
+    });
+}
+
+let calendar = Calendar([9, 10, 14]);
+var requests = [Meeting(title = "standup", preferredSlot = 9), Meeting(title = "review", preferredSlot = 14)];
+let job = schedule(calendar, requests);
+requests.push(Meeting(title = "late addition", preferredSlot = 11));
+for (line in job.join()) {
+    println(line);
+}
+println(i"caller's list now has {$ requests.length() $} meetings; the worker scheduled the 2 it was given");
+@@@END
+
+@@@ROW 6418df6b-18fd-5c21-a1fd-7f49e1edc7ee
+@@@LOUP_TOPIC validating keypad input on a worker with Sendable structs and an Atomic lockout
+@@@CHECK run
+@@@LIB_NAME doorlock
+@@@INSTRUCTION
+Imperatively validate PIN entries for a smart door lock: the keypad thread produces code attempts as small structs, a validator thread checks them, and five wrong attempts in a row trigger a lockout. How does `Sendable` keep the hand-off between the threads safe and simple?
+@@@EXPLANATION
+Each attempt is a struct with a sequence number and the code entered; because its fields are `Sendable`, the struct is too, and the validator receives a copy the keypad thread can no longer change (§2-1.8.1). The decision itself (locked out, unlocked or wrong) is lock firmware, so it is a pure `judge` function in a `@mode(portable)` library, `doorlock`, together with the five-attempt limit (§1-2.4.7). The only state both threads share is the consecutive-failure count, held in an `Atomic[int]` inside a `Sendable` class (§2-1.8.2): failures increment it, a success resets it with `store(0)`, and `judge` reads it with a single `load()`. Nothing else is shared, so there is nothing else to lock. The stored PIN lives in a `let` field and is never sent anywhere. The program validates a sequence of attempts that ends in a lockout.
+@@@LIB
+@mode(portable)
+
+pub const LOCKOUT_AFTER: int = 5;
+
+pub enum Verdict { LockedOut, Unlocked, Wrong }
+
+pub func judge(failuresSoFar: int, entered: int, pin: int): Verdict {
+    if (failuresSoFar >= LOCKOUT_AFTER) {
+        return Verdict.LockedOut;
+    }
+    if (entered == pin) {
+        return Verdict.Unlocked;
+    }
+    return Verdict.Wrong;
+}
+@@@CODE
+@mode(host.scripted)
+
+from doorlock import (LOCKOUT_AFTER, Verdict, judge);
+
+struct Attempt {
+    seq: int;
+    code: int;
+}
+
+class LockState implements Sendable {
+    pub let pin: int;
+    pub let consecutiveFailures: Atomic[int] = Atomic.new(0);
+    new(pin: int) {
+        this.pin = pin;
+    }
+}
+
+let lock = LockState(4711);
+
+func validate(a: Attempt): string {
+    match judge(lock.consecutiveFailures.load(), a.code, lock.pin) {
+        Verdict.LockedOut => {
+            return i"attempt {$ a.seq $}: ignored, keypad locked out";
+        },
+        Verdict.Unlocked => {
+            lock.consecutiveFailures.store(0);
+            return i"attempt {$ a.seq $}: door unlocked";
+        },
+        Verdict.Wrong => {
+            let n = lock.consecutiveFailures.fetchAdd(1) + 1;
+            return i"attempt {$ a.seq $}: wrong code ({$ n $}/{$ LOCKOUT_AFTER $})";
+        },
+    }
+}
+
+let entries = [1234, 4711, 0, 1111, 2222, 3333, 9999, 4711];
+var seq = 1;
+for (d in entries) {
+    let entry = Attempt(seq = seq, code = d);
+    let checker = Thread.spawnWith(func(): string { return validate(entry); });
+    println(checker.join());
+    seq = seq + 1;
+}
+@@@END
+
+@@@ROW 6cdbd147-4884-5345-95de-fcd398fc26eb
+@@@LOUP_TOPIC compiler-checked optimisation from synchronized to atomic fields
+@@@CHECK run
+@@@INSTRUCTION
+We want to optimise a hot `synchronized` metrics class in our packet router by switching its counters to atomics and dropping the lock. How does `Sendable` keep that optimisation maintainable, so the compiler confirms the faster version is still safe to share?
+@@@EXPLANATION
+A `synchronized class` is exempt from the `Sendable` field rule because its lock protects every field (§2-1.8.1, §3-2.4.13); remove `synchronized` and that exemption is gone. The structural check then re-verifies the class: every `var` field must have become a `let` field of a synchronising type, and any field the refactor missed is reported as `E_SENDABLE_UNPROTECTED_VAR` instead of silently becoming a data race. After the optimisation each counter is an `Atomic[int]` updated with `fetchAdd` (§2-1.8.2), with no lock on the forwarding path. The trade-off to keep in mind is that independent atomics no longer give a consistent multi-field snapshot. The program forwards packets through both versions and compares the totals.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class RouterStatsLocked implements Sendable {
+    var forwarded: int = 0;
+    var dropped: int = 0;
+    pub modifier func record(ok: bool): void {
+        if (ok) {
+            this.forwarded = this.forwarded + 1;
+        } else {
+            this.dropped = this.dropped + 1;
+        }
+    }
+    pub modifier func summary(): string {
+        return i"forwarded {$ this.forwarded $}, dropped {$ this.dropped $}";
+    }
+}
+
+# Removing `synchronized` while keeping `var forwarded: int` would now fail with
+# E_SENDABLE_UNPROTECTED_VAR; the optimised class must use atomic fields:
+class RouterStatsAtomic implements Sendable {
+    pub let forwarded: Atomic[int] = Atomic.new(0);
+    pub let dropped: Atomic[int] = Atomic.new(0);
+    pub func record(ok: bool): void {
+        if (ok) {
+            this.forwarded.fetchAdd(1);
+        } else {
+            this.dropped.fetchAdd(1);
+        }
+    }
+    pub func summary(): string {
+        return i"forwarded {$ this.forwarded.load() $}, dropped {$ this.dropped.load() $}";
+    }
+}
+
+let locked = RouterStatsLocked();
+let fast = RouterStatsAtomic();
+var ts: list[Thread] = [];
+for (burst in [[true, true, false], [true, false, true, true]]) {
+    ts.push(Thread.spawn(func(): void {
+        for (ok in burst) {
+            locked.record(ok);
+            fast.record(ok);
+        }
+    }));
+}
+for (t in ts) {
+    t.join();
+}
+println(i"synchronized: {$ locked.summary() $}");
+println(i"atomic:       {$ fast.summary() $}");
+@@@END
+
+@@@ROW 72a7b3d5-f87e-5615-a6ac-0b46ad1e4485
+@@@LOUP_TOPIC designing thread input and output types for a CLI
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a `checksum-tree` CLI that hashes a directory tree on worker threads. How does designing explicit `Sendable` input and output types up front contribute to thread safety, compared with letting workers reach into the CLI's options object?
+@@@EXPLANATION
+If workers read the CLI's mutable `Options` object directly, any later change to options (a `--follow-symlinks` flag toggled by an interactive mode, say) would race with the workers, and the compiler would refuse the capture anyway because `Options` is a class without `implements Sendable` (§2-1.8.1). Designing two structs first, `FileTask` for what a worker receives and `FileReport` for what it returns, turns the thread boundary into a typed contract: both are implicitly `Sendable`, each worker gets its own copy of its task, and results come back through `join()` (§2-1.8.3). The options object stays on the main thread, which builds the tasks from it. The program builds tasks for a four-file tree, skips the hidden file, hashes the other three and prints the reports.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (toBytes);
+
+class Options {
+    pub var algorithm: string = "adler32";
+    pub var skipHidden: bool = true;
+}
+
+struct FileTask {
+    path: string;
+    content: string;
+    algorithm: string;
+}
+
+struct FileReport {
+    path: string;
+    digest: int;
+}
+
+func adler32(s: string): int {
+    let data = toBytes(s);
+    var a = 1;
+    var b = 0;
+    var i = 0;
+    while (i < data.length()) {
+        a = (a + data[i]) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    return b * 65536 + a;
+}
+
+func hashFile(t: FileTask): FileReport {
+    return FileReport(path = t.path, digest = adler32(t.content));
+}
+
+let opts = Options();
+let tree: dict[string, string] = {
+    "src/main.loup": "func main() {}",
+    ".env": "SECRET=1",
+    "README": "hello",
+    "docs/a.md": "# A"
+};
+var tasks: list[FileTask] = [];
+for (p in tree.keys()) {
+    if (opts.skipHidden and p.startsWith(".")) {
+        continue;
+    }
+    tasks.push(FileTask(path = p, content = tree[p], algorithm = opts.algorithm));
+}
+let handles = tasks.map(func(t: FileTask) => Thread.spawnWith(func(): FileReport { return hashFile(t); }));
+for (h in handles) {
+    let r = h.join();
+    println(i"{$ r.digest $}  {$ r.path $}");
+}
+@@@END
+
+@@@ROW 7f2ac592-c3b6-5ca2-a839-f26724f2be9c
+@@@LOUP_TOPIC an extensible Sendable message enum with serialisation
+@@@CHECK run
+@@@INSTRUCTION
+For an IPC layer between the processes of a toy operating system, how does a `Sendable` message enum make the protocol extensible: new message kinds added over time, serialised to a line format, and handed to a sender thread?
+@@@EXPLANATION
+An enum whose payloads are all `Sendable` is itself `Sendable` (§2-1.8.1), so every message can be handed to the sender thread as a value. Adding a message kind is adding a variant; because `serialize` and the handlers use exhaustive `match`, the compiler points at every place that must learn the new kind, which is what keeps the protocol extensible without silent gaps. The serialised form puts the variant tag first, so a receiver can dispatch on it. The sender thread receives a list of messages, serialises them in order, and returns the wire lines. The program sends spawn, signal and a newly added memory-map request.
+@@@CODE
+@mode(host.scripted)
+
+enum IpcMessage {
+    Spawn(string, int),
+    Signal(int, int),
+    MapMemory(int, int, int),
+}
+
+func serialize(m: IpcMessage): string {
+    return match m {
+        IpcMessage.Spawn(path, prio) => i"SPAWN {$ path $} {$ prio $}",
+        IpcMessage.Signal(pid, sig) => i"SIGNAL {$ pid $} {$ sig $}",
+        IpcMessage.MapMemory(pid, addr, pages) => i"MMAP {$ pid $} {$ addr $} {$ pages $}",
+    };
+}
+
+let outbox = [
+    IpcMessage.Spawn("/bin/shell", 10),
+    IpcMessage.Signal(42, 15),
+    IpcMessage.MapMemory(42, 4096, 8),
+];
+let sender = Thread.spawnWith(func(): list[string] {
+    return outbox.map(func(m: IpcMessage) => serialize(m));
+});
+for (line in sender.join()) {
+    println(i"wire: {$ line $}");
+}
+@@@END
+
+@@@ROW 84d4adfc-37f1-58d7-bb92-ec83c698b5e5
+@@@LOUP_TOPIC custom exceptions crossing a thread boundary at join()
+@@@CHECK run
+@@@INSTRUCTION
+What's the idiomatic way for a parsing package to report errors from worker threads? I'd like callers to catch a package-specific `ParseError` carrying the line number, exactly as if parsing had happened on their own thread.
+@@@EXPLANATION
+An exception that escapes a `Thread.spawnWith` body is rethrown by `join()` in the joining thread (§2-1.8.3), with its original type and fields, so the package can define `class ParseError : Exception` with a `line` field and callers catch it around `join()` with an ordinary `catch (ParseError as e)`. Only the exception crosses; the worker's other state stays behind. The idiomatic package API therefore runs parsing on worker threads internally but surfaces failures with the same exception type as its single-threaded entry point, so callers do not need to know about the threads. The program parses two config fragments in parallel, one of which has an error on line 3.
+@@@CODE
+@mode(host.scripted)
+
+class ParseError : Exception {
+    pub let line: int;
+    new(message: string, line: int) {
+        super(message);
+        this.line = line;
+    }
+}
+
+func parseConfig(text: string): int {
+    var entries = 0;
+    var n = 1;
+    for (l in text.split("\n")) {
+        if (l.length() > 0 and not l.contains("=")) {
+            throw ParseError(i"expected key=value, got '{$ l $}'", n);
+        }
+        if (l.length() > 0) {
+            entries = entries + 1;
+        }
+        n = n + 1;
+    }
+    return entries;
+}
+
+let FRAGMENTS = ["host=db1\nport=5432", "user=app\npool=8\nverbose\n"];
+var hs: list[ThreadHandle[int]] = [];
+for (f in FRAGMENTS) {
+    hs.push(Thread.spawnWith(func(): int { return parseConfig(f); }));
+}
+var idx = 0;
+for (h in hs) {
+    try {
+        println(i"fragment {$ idx $}: {$ h.join() $} entries");
+    } catch (ParseError as e) {
+        println(i"fragment {$ idx $}: line {$ e.line $}: {$ e.message $}");
+    }
+    idx = idx + 1;
+}
+@@@END
+
+@@@ROW 8ad557ec-7f9a-53d3-ae32-bc3abb716f9a
+@@@LOUP_TOPIC handing completed sample blocks to a processing thread by value
+@@@CHECK run
+@@@LIB_NAME blockstats
+@@@INSTRUCTION
+Implement block-based processing for a vibration sensor on a small dual-core board: the acquisition loop fills a block of 8 samples, hands the completed block to a processing thread, and keeps acquiring. How does `Sendable` make this performant and free of locking?
+@@@EXPLANATION
+A completed block is a `list[int]`, which is `Sendable`, so the processing thread can receive it directly, and it receives its own copy (§2-1.8.1). The acquisition loop is then free to start a new block immediately: it never shares a buffer with the processor, so neither side ever waits on a lock or risks reading a half-filled block. The processor computes peak-to-peak and mean square for its block with `BlockStats`, a struct from the sensor firmware's `@mode(portable)` library, `blockstats`, that takes one sample at a time (§1-2.4.7), and returns them as a struct through `join()`. Blocks are small and fixed-size, so the copy is cheap and its cost is predictable, which matters on a microcontroller. The program acquires three blocks and processes each on its own thread.
+@@@LIB
+@mode(portable)
+
+pub struct BlockStats {
+    pub let lo: int;
+    pub let hi: int;
+    pub let sumSq: int;
+    pub let count: int;
+
+    pub static func first(sample: int): BlockStats {
+        return BlockStats(lo = sample, hi = sample, sumSq = sample * sample, count = 1);
+    }
+
+    pub func add(sample: int): BlockStats {
+        let lo = if (sample < this.lo) { sample } else { this.lo };
+        let hi = if (sample > this.hi) { sample } else { this.hi };
+        return BlockStats(lo = lo, hi = hi, sumSq = this.sumSq + sample * sample, count = this.count + 1);
+    }
+
+    pub func peakToPeak(): int {
+        return this.hi - this.lo;
+    }
+
+    pub func meanSquare(): int {
+        return this.sumSq / this.count;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from blockstats import (BlockStats);
+
+struct BlockResult {
+    index: int;
+    peakToPeak: int;
+    meanSquare: int;
+}
+
+func process(index: int, block: list[int]): BlockResult {
+    var stats = BlockStats.first(block[0]);
+    for (s in block.slice(1, block.length())) {
+        stats = stats.add(s);
+    }
+    return BlockResult(index = index, peakToPeak = stats.peakToPeak(), meanSquare = stats.meanSquare());
+}
+
+let STREAM = [3, -2, 5, -4, 6, -1, 2, 0, 12, -15, 20, -9, 14, -18, 11, -7, 1, 0, -1, 1, 0, 1, -1, 0];
+let BLOCK = 8;
+var block: list[int] = [];
+var processors: list[ThreadHandle[BlockResult]] = [];
+var blockIndex = 0;
+for (s in STREAM) {
+    block.push(s);
+    if (block.length() == BLOCK) {
+        let full = block;
+        let idx = blockIndex;
+        processors.push(Thread.spawnWith(func(): BlockResult { return process(idx, full); }));
+        block = [];
+        blockIndex = blockIndex + 1;
+    }
+}
+for (p in processors) {
+    let r = p.join();
+    println(i"block {$ r.index $}: p-p {$ r.peakToPeak $}, mean square {$ r.meanSquare $}");
+}
+@@@END
+
+@@@ROW 9762b022-6e6b-559a-a5ec-ab00759e6441
+@@@LOUP_TOPIC a bounded synchronized ring wrapped as a Sendable type
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-starved GPS tracker, position fixes from the receiver thread must be queued for the upload thread in a fixed 4-slot buffer that rejects new fixes when full instead of growing. How does wrapping the buffer as a `Sendable` type make the hand-off robust?
+@@@EXPLANATION
+The buffer is a `synchronized class ... implements Sendable`: its slots, head and count are plain `var` fields, which the `synchronized` exemption allows because every `modifier` runs under the instance lock (§2-1.8.1, §3-2.4.13). Declaring it `Sendable` is what lets both threads capture it, and the compiler verifies the declaration. Robustness comes from the wrapper's API: `offer` returns `false` when the four slots are full, so memory never grows, and `poll` returns an `Option`, so an empty buffer is an explicit case rather than an error. A dropped-fix counter makes overload visible. The program offers six fixes, uploads three, and offers more.
+@@@CODE
+@mode(host.scripted)
+
+struct Fix {
+    latE5: int;
+    lonE5: int;
+}
+
+synchronized class FixRing implements Sendable {
+    var slots: list[Fix] = [];
+    var head: int = 0;
+    var count: int = 0;
+    var dropped: int = 0;
+    let size: int = 4;
+
+    pub modifier func offer(f: Fix): bool {
+        if (this.count == this.size) {
+            this.dropped = this.dropped + 1;
+            return false;
+        }
+        let tail = (this.head + this.count) % this.size;
+        if (this.slots.length() < this.size) {
+            this.slots.push(f);
+        } else {
+            this.slots[tail] = f;
+        }
+        this.count = this.count + 1;
+        return true;
+    }
+
+    pub modifier func poll(): Option[Fix] {
+        if (this.count == 0) {
+            return None;
+        }
+        let f = this.slots[this.head];
+        this.head = (this.head + 1) % this.size;
+        this.count = this.count - 1;
+        return Some(f);
+    }
+
+    pub modifier func droppedCount(): int {
+        return this.dropped;
+    }
+}
+
+let ring = FixRing();
+let receiver = Thread.spawn(func(): void {
+    for (i in 0..6) {
+        ring.offer(Fix(latE5 = 5230000 + i, lonE5 = 1340000 + i));
+    }
+});
+receiver.join();
+let uploader = Thread.spawnWith(func(): int {
+    var sent = 0;
+    for (i in 0..3) {
+        match ring.poll() {
+            Some(f) => {
+                sent = sent + 1;
+            },
+            None => break,
+        }
+    }
+    return sent;
+});
+println(i"uploaded {$ uploader.join() $} fixes, dropped {$ ring.droppedCount() $} while full");
+println(i"room again: offer -> {$ ring.offer(Fix(latE5 = 5230100, lonE5 = 1340100)) $}");
+@@@END
+
+@@@ROW ab068c9f-db7b-5bb5-b0b5-12fffeeed252
+@@@LOUP_TOPIC debugging a race introduced through an @unsafe Sendable override
+@@@CHECK run
+@@@INSTRUCTION
+In production our billing service occasionally under-counts metered API calls. We traced it to a class marked `@unsafe("sendable: ...")` with a plain `var calls: int` that several threads increment. Explain at a low level how the override let the race in, reproduce it deterministically, and show the checked fix.
+@@@EXPLANATION
+Normally a class with a plain `var` field cannot declare `implements Sendable` (`E_SENDABLE_UNPROTECTED_VAR`, §2-1.8.1); the `@unsafe("sendable: ...")` annotation told the compiler to trust the author instead. With several threads doing `calls = calls + 1`, two of them can read the same old value and both write old+1, so one call is lost. The lost update can be reproduced deterministically by writing the two threads' steps out in order, which the program does. The checked fix removes the override and makes the field `let calls: Atomic[int]`, incremented with `fetchAdd(1)` (§2-1.8.2), so the class passes the structural check on its own and the compiler would reject any future plain `var`. The program replays the race on the unsafe class and then counts correctly with the fixed one.
+@@@CODE
+@mode(host.scripted)
+
+@unsafe("sendable: assumed single writer (wrong)")
+class MeterUnsafe implements Sendable {
+    pub var calls: int = 0;
+}
+
+class MeterChecked implements Sendable {
+    pub let calls: Atomic[int] = Atomic.new(0);
+}
+
+let unsafeMeter = MeterUnsafe();
+safe { unsafeMeter.calls = 41; }
+let readByA = unsafeMeter.calls;
+let readByB = unsafeMeter.calls;
+safe {
+    unsafeMeter.calls = readByA + 1;
+    unsafeMeter.calls = readByB + 1;
+}
+println(i"unsafe meter after 2 calls from 41: {$ unsafeMeter.calls $} (one call lost)");
+
+let meter = MeterChecked();
+meter.calls.store(41);
+var ts: list[Thread] = [];
+for (burst in [2, 3]) {
+    ts.push(Thread.spawn(func(): void {
+        for (i in 0..burst) {
+            meter.calls.fetchAdd(1);
+        }
+    }));
+}
+for (t in ts) {
+    t.join();
+}
+println(i"checked meter after 5 calls from 41: {$ meter.calls.load() $}");
+@@@END
+
+@@@ROW ac19c015-2a54-5689-b264-c09d6d08cf4a
+@@@LOUP_TOPIC compile-time Sendable validation versus run-time lock checks
+@@@CHECK run
+@@@INSTRUCTION
+In idiomatic systems code, which concurrency mistakes does Loup catch at compile time and which at run time? Use a block-device driver where threads share a request queue and an `RwLock`, and show one check of each kind actually firing.
+@@@EXPLANATION
+Questions about types are settled at compile time: whether a value may cross a thread boundary is the `Sendable` check (§2-1.8.1), so capturing a non-`Sendable` driver object or declaring a `Sendable` class with an unprotected `var` field never reaches run time. Questions about the order of operations cannot be decided from types, so the locks check them as the program runs: asking for a write lock while the same thread still holds a read guard, or releasing a guard twice, raises a `LifetimeError` at that call (§2-1.8.2). An idiomatic driver leans on the first kind as much as possible and keeps lock usage simple enough that the second kind rarely fires. The program shows the compile-time rule as a comment and triggers the run-time check.
+@@@CODE
+@mode(host.scripted)
+
+class DriverInternals {
+    pub var inFlight: int = 0;
+}
+
+# Compile time: Thread.spawn(func(): void { safe { internals.inFlight = 1; } })
+#   -> E_NON_SENDABLE_CAPTURE, DriverInternals is not Sendable
+
+class QueueStats implements Sendable {
+    pub let submitted: Atomic[int] = Atomic.new(0);
+}
+
+let geometry = RwLock.new(512);
+let stats = QueueStats();
+
+func submit(sector: int): int {
+    stats.submitted.fetchAdd(1);
+    let blockSize = geometry.withRead(func(g: RwLockReadGuard[int]) => g.get());
+    return sector * blockSize;
+}
+
+let t = Thread.spawnWith(func(): int { return submit(10); });
+println(i"byte offset for sector 10: {$ t.join() $}");
+
+let r = geometry.readLock();
+try {
+    let w = geometry.writeLock();
+    w.release();
+} catch (LifetimeError as e) {
+    println("run time: write lock while holding a read guard -> LifetimeError");
+}
+r.release();
+println(i"requests submitted: {$ stats.submitted.load() $}");
+@@@END
+
+@@@ROW b88ec229-a755-55d4-a974-4cc313617cd0
+@@@LOUP_TOPIC validate-once Sendable value types for parallel processing
+@@@CHECK run
+@@@INSTRUCTION
+Our geospatial package validates bounding boxes at every function boundary, including inside each worker thread. How do `Sendable` value types let us validate once, at construction, and then pass the validated value to any number of threads with zero further cost?
+@@@EXPLANATION
+Validation can be attached to construction: a `makeBBox(...)` function checks the coordinates once and returns a `BBox` struct, so any `BBox` value in the program has already been validated. Because the struct's fields are plain integers it is implicitly `Sendable` (§2-1.8.1), and threads that capture it receive copies with the same, already-checked contents; they can use it directly without re-validating, and no thread can corrupt another's copy. The checking cost is paid once per box instead of once per use, and invalid boxes are rejected before any thread starts. The program validates two boxes, rejects a third, and tests points against the valid boxes in parallel.
+@@@CODE
+@mode(host.scripted)
+
+struct BBox {
+    minLat: int;
+    minLon: int;
+    maxLat: int;
+    maxLon: int;
+}
+
+func makeBBox(minLat: int, minLon: int, maxLat: int, maxLon: int): BBox {
+    if (minLat >= maxLat or minLon >= maxLon) {
+        throw ValueError(i"inverted box ({$ minLat $},{$ minLon $})-({$ maxLat $},{$ maxLon $})");
+    }
+    if (minLat < -90 or maxLat > 90) {
+        throw ValueError("latitude out of range");
+    }
+    return BBox(minLat = minLat, minLon = minLon, maxLat = maxLat, maxLon = maxLon);
+}
+
+func contains(b: BBox, lat: int, lon: int): bool {
+    return lat >= b.minLat and lat <= b.maxLat and lon >= b.minLon and lon <= b.maxLon;
+}
+
+var boxes: list[BBox] = [];
+for ((minLat, minLon, maxLat, maxLon) in [(45, 5, 48, 11), (35, 135, 40, 141), (50, 10, 40, 20)]) {
+    try {
+        boxes.push(makeBBox(minLat, minLon, maxLat, maxLon));
+    } catch (ValueError as e) {
+        println(i"rejected at construction: {$ e.message $}");
+    }
+}
+let points = [(46, 7), (36, 139), (0, 0)];
+var hs: list[ThreadHandle[int]] = [];
+for (b in boxes) {
+    hs.push(Thread.spawnWith(func(): int {
+        var inside = 0;
+        for ((lat, lon) in points) {
+            if (contains(b, lat, lon)) {
+                inside = inside + 1;
+            }
+        }
+        return inside;
+    }));
+}
+var i = 0;
+for (h in hs) {
+    println(i"box {$ i $}: {$ h.join() $} point(s) inside");
+    i = i + 1;
+}
+@@@END
+
+@@@ROW bafba69c-8079-56dd-a5a8-6d5687b5a142
+@@@LOUP_TOPIC sharing intent: value copies versus a Sendable wrapper object
+@@@CHECK run
+@@@INSTRUCTION
+During review I saw a teammate wrap a single `int` budget in a class with an `Atomic[int]` field just to pass it to threads, while another module passes plain structs to threads. Low-level question: what does each wrapping choice say about whether the threads share the value, and when is the wrapper object the right call?
+@@@EXPLANATION
+The choice encodes intent. A plain `int` or struct captured by a thread is a `Sendable` value, so each thread gets a copy (§2-1.8.1); that is right when the threads only need to read it, and wrapping it in an object adds nothing. A class holding an `Atomic[int]` declares `implements Sendable` and is shared by reference: every thread sees and changes the same cell (§2-1.8.2). That is right when the threads must coordinate through the value, as with a shared retry budget that all of them consume. Wrapping a read-only number in an atomic object misleads readers into thinking threads coordinate through it. The program passes a read-only timeout as a value and a shared budget as a wrapper object; how the three retries split between the workers depends on scheduling, so it prints the total.
+@@@CODE
+@mode(host.scripted)
+
+class SharedBudget implements Sendable {
+    pub let remaining: Atomic[int];
+    new(n: int) {
+        this.remaining = Atomic.new(n);
+    }
+    pub func tryConsume(): bool {
+        var current = this.remaining.load();
+        while (current > 0) {
+            let (ok, seen) = this.remaining.compareExchange(current, current - 1);
+            if (ok) {
+                return true;
+            }
+            current = seen;
+        }
+        return false;
+    }
+}
+
+let timeoutMs = 250;
+let retryBudget = SharedBudget(3);
+
+func worker(name: string, failures: int): int {
+    var retried = 0;
+    for (i in 0..failures) {
+        if (retryBudget.tryConsume()) {
+            retried = retried + 1;
+        }
+    }
+    return retried;
+}
+
+var hs: list[ThreadHandle[int]] = [];
+for ((name, failures) in [("fetch-a", 2), ("fetch-b", 2)]) {
+    hs.push(Thread.spawnWith(func(): int { return worker(name, failures); }));
+}
+var retried = 0;
+for (h in hs) {
+    retried = retried + h.join();
+}
+println(i"both workers used timeout {$ timeoutMs $} ms; retries granted {$ retried $} of 4 failures");
+println(i"shared retry budget left: {$ retryBudget.remaining.load() $}");
+@@@END

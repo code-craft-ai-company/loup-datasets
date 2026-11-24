@@ -1,0 +1,1269 @@
+@@@ROW 96075160-4d91-5c82-945e-ae474f645247
+@@@LOUP_TOPIC reusing preallocated slots in an async receive loop
+@@@CHECK run
+@@@INSTRUCTION
+How do I implement an async packet receiver for a tiny gateway that reuses a fixed set of 4 preallocated slot buffers instead of allocating a new list for every packet?
+@@@EXPLANATION
+Allocate the slots once, before the loop, and give each received packet the next slot index in rotation; the async receive function fills that slot through an `edits` parameter, which is allowed on async functions like any other (§3-2.4.9, §2-1.1). The caller writes `edits:` at the call site, so the reuse is visible. Processing reads the slot and records a summary, so nothing grows with the packet count. The program receives six packets through four slots.
+@@@CODE
+@mode(host.scripted)
+
+async func receiveInto(edits slot: list[int], seq: int): Task[int] {
+    let len = 2 + seq % 3;
+    for (i in 0..len) {
+        slot[i] = (seq * 16 + i) % 256;
+    }
+    return len;
+}
+
+var slots: list[list[int]] = [];
+for (s in 0..4) {
+    slots.push([0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+async func receiveLoop(packets: int): Task[void] {
+    for (seq in 0..packets) {
+        let idx = seq % slots.length();
+        var slot = slots[idx];
+        let len = await receiveInto(edits: slot, seq);
+        slots[idx] = slot;
+        println(i"packet {$ seq $} in slot {$ idx $}: {$ slot.slice(0, len) $}");
+    }
+}
+
+await receiveLoop(6);
+println(i"slots allocated: {$ slots.length() $}");
+@@@END
+
+@@@ROW aeafd65c-ae3d-5935-bce0-c035a4fed097
+@@@LOUP_TOPIC fixed number of async lanes bounding concurrency
+@@@CHECK run
+@@@INSTRUCTION
+How do I parallelize sensor uploads idiomatically on a gateway that can afford only two in-flight uploads? I'd like two "lanes", each an async function that processes its share of the uploads one at a time.
+@@@EXPLANATION
+Split the work into two lists and run one async function per list; each lane awaits its uploads sequentially, so at most one upload per lane, two in total, is in flight (§2-1.1). Starting both lanes before awaiting either lets them overlap under the specified scheduler. Round-robin assignment keeps the lanes balanced, and each lane returns its count so the caller can verify that everything was uploaded.
+@@@CODE
+@mode(host.scripted)
+
+async func upload(name: string): Task[int] {
+    return name.length() * 10;
+}
+
+async func lane(id: int, items: list[string]): Task[int] {
+    var bytes = 0;
+    for (it in items) {
+        bytes = bytes + await upload(it);
+        println(i"lane {$ id $}: uploaded {$ it $}");
+    }
+    return bytes;
+}
+
+let files = ["t-001.csv", "t-002.csv", "t-003.csv", "t-004.csv", "t-005.csv"];
+var laneA: list[string] = [];
+var laneB: list[string] = [];
+for (i in 0..files.length()) {
+    if (i % 2 == 0) {
+        laneA.push(files[i]);
+    } else {
+        laneB.push(files[i]);
+    }
+}
+let a = lane(1, laneA);
+let b = lane(2, laneB);
+println(i"total bytes {$ await a + await b $}");
+@@@END
+
+@@@ROW af119614-a0d6-5497-9d11-88175c038be3
+@@@LOUP_TOPIC incremental hashing of a streamed upload
+@@@CHECK run
+@@@INSTRUCTION
+How do I design upload handling on a busy web server so a 2 GB body is checksummed and size-checked while it streams in, without ever holding the whole body in memory?
+@@@EXPLANATION
+Model the body as an `async gen func` that yields chunks as they arrive, and fold each chunk into a running checksum and byte count inside a `for await` loop (§2-1.4). Only the current chunk and two integers are alive at any time, so memory does not depend on the upload size. The size limit is checked per chunk, so an oversized upload is rejected early. Character data is processed with `byteAt`. The program streams a small body in 5-byte chunks.
+@@@CODE
+@mode(host.scripted)
+
+async gen func bodyChunks(body: string, size: int): AsyncIterable[string] {
+    var i = 0;
+    while (i < body.length()) {
+        let end = if (i + size > body.length()) { body.length() } else { i + size };
+        yield body.substring(i, end);
+        i = end;
+    }
+}
+
+async func receive(body: string, limit: int): Task[string] {
+    var a = 1;
+    var b = 0;
+    var bytes = 0;
+    for await (chunk in bodyChunks(body, 5)) {
+        bytes = bytes + chunk.length();
+        if (bytes > limit) {
+            return i"413 after {$ bytes $} bytes";
+        }
+        for (i in 0..chunk.byteLength()) {
+            a = (a + chunk.byteAt(i)) % 65521;
+            b = (b + a) % 65521;
+        }
+    }
+    return i"200 {$ bytes $} bytes, adler32={$ (b << 16) | a $}";
+}
+
+println(await receive("Wikipedia", 1000));
+println(await receive("this body is much too large for the limit", 12));
+@@@END
+
+@@@ROW b01c7b71-03bd-560f-b132-c29202a97bab
+@@@LOUP_TOPIC refactoring N+1 awaits into one batched fetch
+@@@CHECK run
+@@@INSTRUCTION
+Code review: our blog's async feed builder awaits `fetchAuthor(post.authorId)` once per post, so 20 posts mean 20 round-trips. How do I refactor that N+1 pattern into a performant batched version?
+@@@EXPLANATION
+Collect the distinct author IDs first, await a single batch call that returns all of them as a dictionary, then build the feed with plain lookups (§2-1.1). The number of awaited round-trips drops from one per post to one per feed, and duplicate authors are fetched once. The rendering loop becomes synchronous because the data is already there. Counters show both versions' round-trips. The program builds the same feed both ways.
+@@@CODE
+@mode(host.scripted)
+
+var roundTrips = 0;
+
+async func fetchAuthor(id: int): Task[string] {
+    roundTrips = roundTrips + 1;
+    return i"author{$ id $}";
+}
+
+async func fetchAuthors(ids: list[int]): Task[dict[int, string]] {
+    roundTrips = roundTrips + 1;
+    var out: dict[int, string] = {};
+    for (id in ids) {
+        out[id] = i"author{$ id $}";
+    }
+    return out;
+}
+
+let posts = [("Hello", 1), ("Async tips", 2), ("Again", 1), ("Loup tips", 3), ("Wrap-up", 2)];
+
+async func feedSlow(): Task[list[string]] {
+    var out: list[string] = [];
+    for ((title, author) in posts) {
+        out.push(i"{$ title $} by {$ await fetchAuthor(author) $}");
+    }
+    return out;
+}
+
+async func feedBatched(): Task[list[string]] {
+    var ids: list[int] = [];
+    for ((title, author) in posts) {
+        if (not ids.contains(author)) {
+            ids.push(author);
+        }
+    }
+    let authors = await fetchAuthors(ids);
+    return posts.map(func(p: (string, int)) => i"{$ p.0 $} by {$ authors[p.1] $}");
+}
+
+roundTrips = 0;
+let slow = await feedSlow();
+let slowTrips = roundTrips;
+roundTrips = 0;
+let fast = await feedBatched();
+println(fast);
+println(i"same feed: {$ slow.join("|") == fast.join("|") $}; round-trips {$ slowTrips $} -> {$ roundTrips $}");
+@@@END
+
+@@@ROW b178dc09-6279-53c0-844a-5d45f8d23f33
+@@@LOUP_TOPIC capping async poll loops to debug hangs
+@@@HOST_SIDE the modem service runs as a host process on the gateway's embedded Linux, where async is available
+@@@CHECK run
+@@@INSTRUCTION
+Our gateway's modem service, a host process on its embedded Linux, occasionally hangs in an async loop that waits for the modem to report "ready". How do I debug that loop: make it fail loudly after a bounded number of polls, and report what state it last saw?
+@@@EXPLANATION
+Give every wait loop an explicit poll budget and throw a descriptive exception when it is exhausted, including the last observed state and the number of polls (§2-1.1). The hang turns into an error with context, which is far easier to debug than a frozen service, and the caller decides whether to reset the modem. The status read is the only `await` in the loop, so the trace of states is easy to follow. The program waits for one modem that becomes ready and one that never does.
+@@@CODE
+@mode(host.scripted)
+
+class WaitTimeout : Exception {}
+
+async func modemStatus(modem: string, poll: int): Task[string] {
+    if (modem == "m2") {
+        return "SEARCHING";
+    }
+    return if (poll < 3) { "BOOTING" } else { "READY" };
+}
+
+async func waitReady(modem: string, maxPolls: int): Task[int] {
+    var last = "";
+    for (poll in 0..maxPolls) {
+        last = await modemStatus(modem, poll);
+        if (last == "READY") {
+            return poll + 1;
+        }
+    }
+    throw WaitTimeout(i"{$ modem $} not ready after {$ maxPolls $} polls; last status {$ last $}");
+}
+
+for (m in ["m1", "m2"]) {
+    try {
+        println(i"{$ m $} ready after {$ await waitReady(m, 10) $} polls");
+    } catch (WaitTimeout as e) {
+        println(i"debug: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW c931abd8-b54f-5189-828c-0ac93967d3b3
+@@@LOUP_TOPIC first-success fallback across mirrors
+@@@CHECK run
+@@@INSTRUCTION
+How do I orchestrate "try each package mirror in order and use the first one that answers" concisely in async code? A reviewer asked me to replace three nested try/catch blocks.
+@@@EXPLANATION
+Loop over the mirrors, `await` each inside one `try`, `return` on the first success, and remember the last error; after the loop, throw an error that lists every failure (§2-1.1). The nesting disappears because each attempt is one loop iteration, and adding a mirror is adding a list item. The function's type stays `Task[string]`, so callers do not change. The program fetches a package whose first two mirrors fail.
+@@@CODE
+@mode(host.scripted)
+
+async func fetchFrom(mirror: string, pkg: string): Task[string] {
+    if (mirror.contains("eu") or mirror.contains("us")) {
+        throw RuntimeError(i"{$ mirror $}: 503");
+    }
+    return i"{$ pkg $}.tar.gz from {$ mirror $}";
+}
+
+async func fetchAny(mirrors: list[string], pkg: string): Task[string] {
+    var errors: list[string] = [];
+    for (m in mirrors) {
+        try {
+            return await fetchFrom(m, pkg);
+        } catch (RuntimeError as e) {
+            errors.push(e.message);
+        }
+    }
+    throw RuntimeError(i"all mirrors failed: {$ errors.join("; ") $}");
+}
+
+println(await fetchAny(["eu.pkg.example", "us.pkg.example", "ap.pkg.example"], "loupfmt-1.2"));
+try {
+    await fetchAny(["eu.pkg.example", "us.pkg.example"], "loupfmt-1.2");
+} catch (RuntimeError as e) {
+    println(e.message);
+}
+@@@END
+
+@@@ROW cbb47690-715f-58d9-91f0-266e02db2772
+@@@LOUP_TOPIC explicit state enum in a portable SPI flash driver
+@@@LIB_NAME spiflash
+@@@CHECK run
+@@@INSTRUCTION
+How do I manage a low-level handshake with an SPI flash chip (reset, read JEDEC ID, unlock, ready) so the driver always knows which step it reached, and a failure reports that step?
+@@@EXPLANATION
+The driver keeps its progress in an enum field that is updated after each step; the steps run in order as straight-line code, and a failure returns `Err` with the step recorded so far, so the log says exactly where bring-up stopped (§1-9.1, §1-9.3). Updating the state is a field write, so `init` is a `modifier`; the driver is a `unique class`, so calling it needs no `safe` block (§3-2.4.11). The SPI transfer is a function parameter, `fn(int): int`, so the same driver runs against the real bus in the firmware and against a simulated chip in this host harness; that split is the point of making it a `@mode(portable)` library (§1-2.4.7). The harness initialises a good chip and one that never answers.
+@@@LIB
+@mode(portable)
+
+pub const CMD_RESET: int = 0x66;
+pub const CMD_JEDEC_ID: int = 0x9F;
+pub const CMD_UNLOCK: int = 0x98;
+
+pub enum Step {
+    Off,
+    Reset,
+    Identified,
+    Unlocked,
+    Ready,
+}
+
+pub unique class FlashDriver {
+    pub var step: Step = Step.Off;
+    pub var jedecId: int = 0;
+
+    pub modifier func init(spi: fn(int): int): Result[Step, Step] {
+        spi(CMD_RESET);
+        this.step = Step.Reset;
+        let id = spi(CMD_JEDEC_ID);
+        if (id == 0xFFFFFF) {
+            return Err(this.step);
+        }
+        this.jedecId = id;
+        this.step = Step.Identified;
+        spi(CMD_UNLOCK);
+        this.step = Step.Unlocked;
+        this.step = Step.Ready;
+        return Ok(this.step);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from spiflash import (FlashDriver, Step, CMD_JEDEC_ID);
+
+func simulatedChip(present: bool): fn(int): int {
+    return func(cmd: int): int {
+        if (cmd == CMD_JEDEC_ID) {
+            return if (present) { 0xEF4018 } else { 0xFFFFFF };
+        }
+        return 0;
+    };
+}
+
+for ((name, chipPresent) in [("ok", true), ("missing", false)]) {
+    let d = FlashDriver();
+    match d.init(simulatedChip(chipPresent)) {
+        Ok(step) => println(i"{$ name $}: {$ step $}, JEDEC id {$ d.jedecId $}"),
+        Err(step) => println(i"{$ name $}: failed after step {$ step $}: no chip responded to JEDEC ID"),
+    }
+}
+@@@END
+
+@@@ROW cdccba84-4e7b-5ae0-99ee-dd06869a9a3f
+@@@LOUP_TOPIC with-blocks closing resources around awaits
+@@@CHECK run
+@@@INSTRUCTION
+How do I manage connection lifetimes idiomatically in an async database library, so the connection is closed whether the awaited query succeeds or throws?
+@@@EXPLANATION
+Make the connection class implement `Closeable` and open it in a `with` block; `close()` runs when the block ends, including when an `await` inside it throws (§1-6, §1-11.2). The async function stores the awaited result in a local declared before the block and returns it afterwards. Callers never call `close()` themselves, so a forgotten close cannot leak a connection. The program runs one good and one failing query.
+@@@CODE
+@mode(host.scripted)
+
+class DbConn implements Closeable {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+        println(i"open conn {$ id $}");
+    }
+
+    pub func close(): void {
+        println(i"close conn {$ this.id $}");
+    }
+}
+
+async func execute(c: DbConn, sql: string): Task[int] {
+    if (sql.startsWith("DROP")) {
+        throw RuntimeError("permission denied for DROP");
+    }
+    return sql.length();
+}
+
+async func runQuery(id: int, sql: string): Task[int] {
+    var rows = 0;
+    with (conn = DbConn(id)) {
+        rows = await execute(conn, sql);
+    }
+    return rows;
+}
+
+println(i"rows: {$ await runQuery(1, "SELECT * FROM t") $}");
+try {
+    await runQuery(2, "DROP TABLE t");
+} catch (RuntimeError as e) {
+    println(i"query failed: {$ e.message $}");
+}
+@@@END
+
+@@@ROW e9ccbabc-f1de-5243-87f4-3bc5853a5e24
+@@@LOUP_TOPIC merging thread results into library state on the async side
+@@@CHECK run
+@@@INSTRUCTION
+How do I manage a library's index so that background threads can help build it but never touch the shared index object directly? Our async API owns the index and threads compute partial results.
+@@@EXPLANATION
+The library keeps its mutable index in a class instance that only async code touches; threads receive plain `Sendable` values (here document texts) and return partial dictionaries through `join()` (§2-1.8.1, §2-1.8.3). The async builder takes the index as an `edits` parameter and is a `safe async func`, so it may call the index's `modifier` method to merge each partial, one at a time (§3-2.4.9, §3-2.4.12). The index object never crosses a thread boundary, which the compiler would reject anyway. The program indexes three documents with three threads.
+@@@CODE
+@mode(host.scripted)
+
+class TermIndex {
+    pub var counts: dict[string, int] = {};
+
+    pub modifier func merge(part: dict[string, int]): void {
+        for (k in part.keys()) {
+            this.counts[k] = (this.counts.get(k) ?? 0) + part[k];
+        }
+    }
+}
+
+func countTerms(text: string): dict[string, int] {
+    var out: dict[string, int] = {};
+    for (w in text.toLowerCase().split(" ")) {
+        out[w] = (out.get(w) ?? 0) + 1;
+    }
+    return out;
+}
+
+safe async func build(edits index: TermIndex, docs: list[string]): Task[void] {
+    var handles: list[ThreadHandle[dict[string, int]]] = [];
+    for (d in docs) {
+        handles.push(Thread.spawnWith(func() => countTerms(d)));
+    }
+    for (h in handles) {
+        let part = h.join();
+        index.merge(part);
+    }
+}
+
+let index = TermIndex();
+var built: Task[void];
+safe {
+    built = build(edits: index, ["Async is fun", "threads are fun", "async and threads"]);
+}
+await built;
+println(index.counts);
+@@@END
+
+@@@ROW 1e8bd65e-5a82-5edb-b72d-db67eda9b310
+@@@LOUP_TOPIC error-handling pitfalls in async CLI code
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when handling errors in an async CLI (forgetting `await`, catching `Exception` too broadly, starting a task and never awaiting it), and how do I avoid each? Show the corrected code with the mistakes in comments.
+@@@EXPLANATION
+Forgetting `await` gives you a `Task[T]` instead of a `T`; the compiler rejects using it as the value, so annotate important bindings to get a clear message (§2-1.1). Catching `Exception` around everything turns programming errors into "network problem" messages; catch the specific classes you can handle and let others surface. Starting a task and never awaiting it: its failure is delivered only through the `Task` at an `await` (§2-1.1), so a task nobody awaits loses its error; await every task you start, inside the `try` that handles it. The program shows the corrected command handling one expected and one unexpected failure.
+@@@CODE
+@mode(host.scripted)
+
+class NetworkError : Exception {}
+
+async func fetchVersion(server: string): Task[string] {
+    if (server == "offline") {
+        throw NetworkError(i"{$ server $}: unreachable");
+    }
+    if (server == "bug") {
+        throw RuntimeError("index out of range in parser");
+    }
+    return "2.4.1";
+}
+
+# Pitfall 1: let v: string = fetchVersion(s);        -> cannot assign 'Task[string]' to 'string'
+# Pitfall 2: catch (Exception as e) { "network problem" }  -> hides real bugs
+# Pitfall 3: fetchVersion(s); (never awaited)        -> its failure is never observed
+async func check(server: string): Task[int] {
+    try {
+        let v: string = await fetchVersion(server);
+        println(i"{$ server $}: {$ v $}");
+        return 0;
+    } catch (NetworkError as e) {
+        println(i"warning: {$ e.message $}");
+        return 3;
+    }
+}
+
+println(i"exit {$ await check("prod") $}");
+println(i"exit {$ await check("offline") $}");
+try {
+    await check("bug");
+} catch (RuntimeError as e) {
+    println(i"internal error surfaced: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 2d2dcbad-47da-578b-a8da-ebd4bb336660
+@@@LOUP_TOPIC performance pitfalls in async web handlers
+@@@CHECK run
+@@@INSTRUCTION
+What performance pitfalls do people hit when managing work in async web handlers: awaiting independent calls one by one, running CPU loops on the event loop, and re-fetching the same data per helper? Show the fixed handler and note each pitfall.
+@@@EXPLANATION
+(1) Awaiting independent calls sequentially forbids overlap; start them first and await afterwards (§2-1.1). (2) A CPU loop inside an async body holds the event loop; offload it with `spawnBlocking` and await the result (§2-1.9.3). (3) Re-awaiting the same data in every helper multiplies round-trips; await once and pass the value down. Each fix keeps the code shape simple. The program implements the fixed handler and counts round-trips; the pitfalls are marked in comments.
+@@@CODE
+@mode(host.scripted)
+
+var roundTrips = 0;
+
+async func getUser(id: int): Task[string] {
+    roundTrips = roundTrips + 1;
+    return i"user{$ id $}";
+}
+
+async func getOrders(id: int): Task[list[int]] {
+    roundTrips = roundTrips + 1;
+    return [1200, 4500, 999];
+}
+
+func scoreOrders(orders: list[int]): int {
+    var s = 0;
+    for (o in orders) {
+        s = s + o % 97;
+    }
+    return s;
+}
+
+async func dashboard(id: int): Task[string] {
+    # Pitfall 1 fixed: start both, then await.
+    let userTask = getUser(id);
+    let ordersTask = getOrders(id);
+    let user = await userTask;
+    let orders = await ordersTask;
+    # Pitfall 2 fixed: CPU work off the event loop.
+    let score = await spawnBlocking(func() => scoreOrders(orders));
+    # Pitfall 3 fixed: helpers receive `orders` instead of fetching again.
+    return i"{$ user $}: {$ orders.length() $} orders, loyalty {$ score $}";
+}
+
+println(await dashboard(7));
+println(i"round-trips: {$ roundTrips $}");
+@@@END
+
+@@@ROW 2e9698ce-aba4-52cc-9cd0-bee6066efe16
+@@@LOUP_TOPIC safety pitfalls: state across await, atomic misuse, leaked resources
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a safe async rate-limited client library. What pitfalls should I avoid around shared state across `await`, misuse of `atomic {}`, and resources leaked when an awaited call throws? Show safe code for each.
+@@@EXPLANATION
+State across `await`: a value read before an `await` may be stale after it, since other tasks can run in between (§2-1.1); re-check or do check-and-update together. `atomic {}` misuse: putting an `await` inside is rejected (`E_ATOMIC_AWAIT`), and an atomic block does not protect across threads; keep it small and await-free (§2-1.7). Leaked resources: a permit taken before an `await` must be returned in `finally`, or one exception exhausts the pool. The program shows a permit-based limiter that applies all three fixes.
+@@@CODE
+@mode(host.scripted)
+
+var permits = 2;
+
+func takePermit(): bool {
+    var ok = false;
+    atomic {
+        if (permits > 0) {
+            permits = permits - 1;
+            ok = true;
+        }
+    }
+    return ok;
+}
+
+async func remoteCall(path: string): Task[string] {
+    if (path.contains("fail")) {
+        throw RuntimeError(i"{$ path $}: 500");
+    }
+    return i"{$ path $}: 200";
+}
+
+async func limitedCall(path: string): Task[string] {
+    if (not takePermit()) {
+        return i"{$ path $}: rejected (rate limited)";
+    }
+    try {
+        return await remoteCall(path);
+    } finally {
+        permits = permits + 1;
+    }
+}
+
+for (p in ["/a", "/fail", "/b"]) {
+    try {
+        println(await limitedCall(p));
+    } catch (RuntimeError as e) {
+        println(i"error {$ e.message $}");
+    }
+}
+println(i"permits after all calls: {$ permits $}");
+@@@END
+
+@@@ROW 655deb21-b8a1-570e-8c4c-95306b5046f6
+@@@LOUP_TOPIC memory pitfalls in async serialization code
+@@@CHECK run
+@@@INSTRUCTION
+In a review of an async export job I flagged three memory problems: it collects every record before writing, keeps every finished task in a list, and builds the output with `out = out + line` in a loop. What are these pitfalls, and what does the memory-efficient version look like?
+@@@EXPLANATION
+Collecting every record first holds the whole dataset; stream it from an `async gen func` with `for await` instead (§2-1.4). Keeping finished tasks in a list keeps their results alive; await and drop them as you go. Repeated `out = out + line` copies the growing string each time, which is quadratic; push lines into a list and `join` once, or write each line as produced. The program implements the fixed export, which writes each line to a sink as soon as it is serialized, and reports how many lines were held at once.
+@@@CODE
+@mode(host.scripted)
+
+async gen func records(n: int): AsyncIterable[(int, string)] {
+    var i = 0;
+    while (i < n) {
+        yield (i, i"customer-{$ i $}");
+        i = i + 1;
+    }
+}
+
+var sink: list[string] = [];
+var held = 0;
+var peakHeld = 0;
+
+async func writeLine(line: string): Task[void] {
+    sink.push(line);
+    held = held - 1;
+}
+
+async func export(n: int): Task[int] {
+    var written = 0;
+    for await ((id, name) in records(n)) {
+        let line = i"{$ id $},{$ name $}";
+        held = held + 1;
+        if (held > peakHeld) {
+            peakHeld = held;
+        }
+        await writeLine(line);
+        written = written + 1;
+    }
+    return written;
+}
+
+let count = await export(5);
+println(sink.join("\n"));
+println(i"{$ count $} lines written; at most {$ peakHeld $} line(s) held before writing");
+@@@END
+
+@@@ROW eeab42a4-19a1-5ff1-b9b0-9bcfc77a52ed
+@@@LOUP_TOPIC await group pitfalls
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+During review of a parallel report builder, which `await group` pitfalls should I watch for: result targets declared with `let`, `spawn` outside a group, a dynamic number of children, and expecting failed siblings to keep running? Show a correct version.
+@@@EXPLANATION
+Result targets must be declared with `var` and a starting value before the group; `let x: int;` then `x = spawn f()` is rejected as assignment to an immutable binding. `spawn` is only accepted directly inside an `await group` block. For a dynamic number of children, keep the started `Task` values in a list and await them in order. When a child throws, the group stops and rethrows; siblings are cancelled (§2-1.2).
+@@@CODE
+@mode(host.scripted)
+
+async func section(name: string): Task[string] {
+    if (name == "forecast") {
+        throw RuntimeError("forecast model unavailable");
+    }
+    return i"<{$ name $}>";
+}
+
+async func report(includeForecast: bool): Task[string] {
+    # Pitfall: let summary: string;  -> cannot assign to immutable binding
+    var summary = "";
+    var details = "";
+    var extra = "";
+    await group {
+        summary = spawn section("summary");
+        details = spawn section("details");
+        extra = spawn section(if (includeForecast) { "forecast" } else { "appendix" });
+    }
+    return summary + details + extra;
+}
+
+println(await report(false));
+try {
+    println(await report(true));
+} catch (RuntimeError as e) {
+    println(i"report failed as a whole: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 1aafede5-218b-502a-a4bd-6a53266a0733
+@@@LOUP_TOPIC edits verbs on async functions keeping mutation visible
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring a production order pipeline into async functions. How do Loup's ownership verbs relate to async code: can an async function take `edits` parameters, and does that keep "who changes this list" visible across awaits?
+@@@EXPLANATION
+Async functions use the same parameter verbs as synchronous ones (§3-2.4.9): a parameter without a verb is read-only, and `edits` lets the function change the caller's value, with `edits:` required at the call site. That visibility is especially useful in async code, where a reader cannot see interleavings: every place an `await`ed call may modify the order list is marked. A verb-less parameter that the function tried to modify would be `E_READS_MUTATION`. The program runs an async enrichment step that edits the caller's order list and a read-only summary step.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    id: string;
+    cents: int;
+    taxCents: int;
+}
+
+async func taxRate(region: string): Task[int] {
+    return if (region == "NO") { 25 } else { 20 };
+}
+
+async func addTax(edits orders: list[Order], region: string): Task[void] {
+    let rate = await taxRate(region);
+    for (i in 0..orders.length()) {
+        orders[i] = orders[i] with (taxCents = orders[i].cents * rate // 100);
+    }
+}
+
+async func summarize(orders: list[Order]): Task[string] {
+    # orders.clear() here would be E_READS_MUTATION: the parameter is read-only.
+    var total = 0;
+    for (o in orders) {
+        total = total + o.cents + o.taxCents;
+    }
+    return i"{$ orders.length() $} orders, {$ total $} cents incl. tax";
+}
+
+var batch = [Order(id = "o1", cents = 1000, taxCents = 0), Order(id = "o2", cents = 2400, taxCents = 0)];
+await addTax(edits: batch, "NO");
+println(batch);
+println(await summarize(batch));
+@@@END
+
+@@@ROW 6716b01a-6f4a-5b91-820b-089ad45d89ac
+@@@LOUP_TOPIC finally across await keeping cleanup deterministic
+@@@CHECK run
+@@@INSTRUCTION
+In a systems tool that mounts a temporary filesystem, unmounts it, and awaits work in between, how does async error handling relate to memory and resource safety? Show that cleanup runs on every path, written imperatively.
+@@@EXPLANATION
+An exception thrown by an awaited call unwinds through the async function exactly as in synchronous code, and `finally` blocks run on the way out (§1-7.1 rules common to all functions, §2-1.1). So a `try`/`finally` around the awaited work guarantees the unmount and the buffer release happen whether the work returns or throws, which prevents both leaked mounts and stale references to a released scratch buffer. The program performs a successful and a failing operation and shows the cleanup log for each.
+@@@CODE
+@mode(host.scripted)
+
+var mounted: list[string] = [];
+
+async func doWork(point: string, failing: bool): Task[int] {
+    if (failing) {
+        throw RuntimeError(i"I/O error under {$ point $}");
+    }
+    return 4096;
+}
+
+async func withScratchMount(point: string, failing: bool): Task[int] {
+    mounted.push(point);
+    var scratch: list[int] = [0, 0, 0, 0];
+    println(i"mount {$ point $}");
+    try {
+        let n = await doWork(point, failing);
+        scratch[0] = n;
+        return n;
+    } finally {
+        scratch = [];
+        mounted.remove(mounted.indexOf(point));
+        println(i"unmount {$ point $} (scratch released)");
+    }
+}
+
+println(i"copied {$ await withScratchMount("/mnt/tmp1", false) $} bytes");
+try {
+    await withScratchMount("/mnt/tmp2", true);
+} catch (RuntimeError as e) {
+    println(i"failed: {$ e.message $}");
+}
+println(i"still mounted: {$ mounted $}");
+@@@END
+
+@@@ROW 8f31bb81-1a4f-5bf0-81c3-38646981077a
+@@@LOUP_TOPIC compile-time rules at the async/thread boundary
+@@@CHECK run
+@@@INSTRUCTION
+For a library that validates uploads on the blocking pool, describe how Loup's compile-time rules at the async/thread boundary relate to memory safety: what does `E_BLOCKING_CAPTURE` prevent, and what does `E_AWAIT_IN_BLOCKING` prevent?
+@@@EXPLANATION
+`E_BLOCKING_CAPTURE` rejects a `spawnBlocking` closure that captures a non-`Sendable` value, such as a class instance, because the closure runs on another thread and the object could be mutated from both sides at once, a data race (§2-1.8.1, §2-1.9.3). `E_AWAIT_IN_BLOCKING` rejects `await` inside the closure, because the blocking pool runs synchronous code that cannot suspend (§2-1.8.5). Both are checked before the program runs, so the validator below is safe by construction: it captures copied data and keeps all awaiting outside the closure. The rejected forms are shown in comments.
+@@@CODE
+@mode(host.scripted)
+
+class UploadSession {
+    pub var parts: list[string] = ["part-1:ok", "part-2:ok", "part-3:CORRUPT"];
+}
+
+async func fetchPolicy(): Task[string] {
+    return "CORRUPT";
+}
+
+func validate(parts: list[string], badMarker: string): list[string] {
+    return parts.filter(func(p: string) => p.endsWith(badMarker));
+}
+
+async func check(session: UploadSession): Task[list[string]] {
+    let marker = await fetchPolicy();
+    let parts = session.parts;
+    # spawnBlocking(func() => validate(session.parts, marker))  -> E_BLOCKING_CAPTURE
+    # spawnBlocking(func() => validate(parts, await fetchPolicy())) -> E_AWAIT_IN_BLOCKING
+    return await spawnBlocking(func() => validate(parts, marker));
+}
+
+println(await check(UploadSession()));
+@@@END
+
+@@@ROW 991adf09-3861-508e-b88e-7818c767115f
+@@@LOUP_TOPIC tasks keeping their arguments alive under ARC
+@@@CHECK run
+@@@INSTRUCTION
+In production code we sometimes start an async job with an object and then the caller drops its own reference. Describe how async tasks relate to object lifetime in Loup: can the task end up using a freed object?
+@@@EXPLANATION
+No. Class instances are reference-counted, and an object lives as long as any reference to it exists (§1-8.1.1). An async function's parameters and locals are references held by the task, so the object stays alive for as long as the task needs it, even if the caller rebinds or drops its own variable. Memory safety therefore does not depend on the caller remembering to keep things alive. The program starts a job with a report object, immediately rebinds the caller's variable to a different report, and shows the job still using the original.
+@@@CODE
+@mode(host.scripted)
+
+class Report {
+    pub let title: string;
+    pub let rows: int;
+
+    new(title: string, rows: int) {
+        this.title = title;
+        this.rows = rows;
+    }
+}
+
+async func render(r: Report): Task[string] {
+    return i"rendered '{$ r.title $}' with {$ r.rows $} rows";
+}
+
+var current = Report("Q3 revenue", 120);
+let job = render(current);
+current = Report("Q4 draft", 0);
+println(await job);
+println(i"caller now holds '{$ current.title $}'");
+@@@END
+
+@@@ROW aab07831-0e89-56c5-a813-59c997929c40
+@@@LOUP_TOPIC shares verb when an async scheduler keeps a callback object
+@@@CHECK run
+@@@INSTRUCTION
+We're wrapping our job objects for an async scheduler in production. How does the `shares` verb relate to memory safety when `Scheduler.register(shares: job)` keeps the job and awaits its `run()` later?
+@@@EXPLANATION
+`shares` declares that the callee keeps a reference beyond the call (§3-2.4.9); the call site must say `shares:`, so whoever registers a job sees that the scheduler now holds it. Because objects are reference-counted, the scheduler's reference keeps the job alive until it has run, so there is no dangling reference, and the caller knows that changes it makes to the job afterwards will be seen when the job runs. The program registers two jobs, changes one after registration, and lets the scheduler await them.
+@@@CODE
+@mode(host.scripted)
+
+class Job {
+    pub let name: string;
+    pub var priority: int;
+
+    new(name: string, priority: int) {
+        this.name = name;
+        this.priority = priority;
+    }
+
+    pub async func run(): Task[string] {
+        return i"{$ this.name $} ran at priority {$ this.priority $}";
+    }
+}
+
+class Scheduler {
+    static var queue: list[Job] = [];
+
+    pub static func register(shares job: Job): void {
+        Scheduler.queue.push(job);
+    }
+
+    pub static async func drain(): Task[void] {
+        for (j in Scheduler.queue) {
+            println(await j.run());
+        }
+        Scheduler.queue = [];
+    }
+}
+
+let reindex = Job("reindex", 1);
+let vacuum = Job("vacuum", 5);
+Scheduler.register(shares: reindex);
+Scheduler.register(shares: vacuum);
+safe {
+    reindex.priority = 9;
+}
+await Scheduler.drain();
+@@@END
+
+@@@ROW acbca81b-f863-5ffa-a0fe-a9881e3fc2d0
+@@@LOUP_TOPIC unique bindings moved into an async consumer
+@@@CHECK run
+@@@INSTRUCTION
+On a device with very little RAM, a sample buffer must have exactly one owner at a time, even when it's handed to an async uploader. How do `unique` bindings and the `takes` verb relate to memory safety in that async hand-off?
+@@@EXPLANATION
+A `unique let` binding is the only reference to its object; passing it to a `takes` parameter moves ownership into the async function, and the old binding becomes unusable (`E_USE_AFTER_TAKE`, §3-2.4.7, §3-2.4.9). That rules out the caller refilling or clearing the buffer while the upload task still reads it, without locks or copies. Each new batch gets a fresh buffer. The program uploads two batches, each moved into the uploader.
+@@@CODE
+@mode(host.scripted)
+
+class SampleBuffer {
+    pub var samples: list[int] = [];
+
+    pub modifier func add(v: int): void {
+        this.samples.push(v);
+    }
+}
+
+async func upload(takes buf: SampleBuffer, batch: int): Task[string] {
+    return i"batch {$ batch $}: uploaded {$ buf.samples.length() $} samples";
+}
+
+for (batch in 0..2) {
+    unique let buf = SampleBuffer();
+    safe {
+        for (i in 0..(3 + batch)) {
+            buf.add(batch * 100 + i);
+        }
+    }
+    println(await upload(takes: buf, batch));
+    # buf.samples  -> E_USE_AFTER_TAKE: ownership moved into upload
+}
+@@@END
+
+@@@ROW f2bf5e84-4621-58dc-969e-ee763effca1e
+@@@LOUP_TOPIC atomic {} preserving a cross-collection invariant
+@@@CHECK run
+@@@INSTRUCTION
+In our production warehouse service, the invariant is `onHand[sku] + reserved[sku]` stays constant when a reservation is made. How does `atomic {}` relate to keeping that invariant safe between async tasks, and how should the orchestration be structured?
+@@@EXPLANATION
+Updating two collections is a multi-step change; if a task could suspend between the two writes, another task would observe a state where the invariant is broken. Putting both writes, and the check before them, inside one `atomic {}` block guarantees no suspension point in between, so no other task ever sees the intermediate state (§2-1.7). The awaited notification happens after the block. The program makes three reservations and checks the invariant after each.
+@@@CODE
+@mode(host.scripted)
+
+var onHand: dict[string, int] = {"SKU-9": 5};
+var reserved: dict[string, int] = {"SKU-9": 0};
+
+async func notifyPicker(sku: string, qty: int): Task[void] {
+    println(i"  picker notified: {$ qty $} x {$ sku $}");
+}
+
+async func reserve(sku: string, qty: int): Task[bool] {
+    var ok = false;
+    atomic {
+        if (onHand[sku] >= qty) {
+            onHand[sku] = onHand[sku] - qty;
+            reserved[sku] = reserved[sku] + qty;
+            ok = true;
+        }
+    }
+    if (ok) {
+        await notifyPicker(sku, qty);
+    }
+    return ok;
+}
+
+for (qty in [2, 4, 3]) {
+    let ok = await reserve("SKU-9", qty);
+    println(i"reserve {$ qty $}: {$ ok $}, invariant {$ onHand["SKU-9"] + reserved["SKU-9"] $}");
+}
+@@@END
+
+@@@ROW ff2a2d0c-32e0-578f-af8b-f28f7a9580f6
+@@@LOUP_TOPIC thread results crossing into async code by value
+@@@CHECK run
+@@@INSTRUCTION
+Describe how memory safety is maintained when a library mixes threads and async: worker threads compute statistics and an async API returns them. What exactly crosses between the thread and the async side, and why can't a mutable object be shared?
+@@@EXPLANATION
+Values cross by copy: a thread closure captures only `Sendable` values (§2-1.8.1), and the thread's return value comes back through `join()` (§2-1.8.3), here a struct of numbers. No reference to mutable state is shared, so the async side and the thread can never write the same memory. A class instance cannot be captured by the thread closure, which is the compiler's guarantee rather than a convention. The async API wraps the join, so callers just `await` statistics. The program computes stats for two series.
+@@@CODE
+@mode(host.scripted)
+
+struct Stats {
+    count: int;
+    min: int;
+    max: int;
+}
+
+func compute(series: list[int]): Stats {
+    var lo = series[0];
+    var hi = series[0];
+    for (v in series) {
+        if (v < lo) {
+            lo = v;
+        }
+        if (v > hi) {
+            hi = v;
+        }
+    }
+    return Stats(count = series.length(), min = lo, max = hi);
+}
+
+async func statsFor(series: list[int]): Task[Stats] {
+    let worker = Thread.spawnWith(func() => compute(series));
+    return worker.join();
+}
+
+println(await statsFor([12, 7, 30, 18]));
+println(await statsFor([-5, 0, 5]));
+@@@END
+
+@@@ROW 004669f0-c1bd-5804-9916-48f23b72409c
+@@@LOUP_TOPIC handling pool-thread exceptions in a library's async parse API
+@@@CHECK run
+@@@INSTRUCTION
+I need a runnable example for a config-parsing library: `parseAsync(text)` parses on the blocking pool, and malformed input must come back to the async caller as a library `ParseError` (not a generic runtime error), with the line number.
+@@@EXPLANATION
+The synchronous parser throws `ParseError` with the line number; `parseAsync` runs it through `spawnBlocking`, and the exception is delivered through the task and rethrown at the caller's `await` with its class intact (§2-1.9.3, §2-1.1). The closure captures only the text, a `Sendable` string. Callers catch `ParseError` specifically. The program parses one good and one malformed config.
+@@@CODE
+@mode(host.scripted)
+
+class ParseError : Exception {}
+
+func parseConfig(text: string): dict[string, string] {
+    var out: dict[string, string] = {};
+    let lines = text.split("\n");
+    for (i in 0..lines.length()) {
+        let l = lines[i].trim();
+        if (l.length() == 0) {
+            continue;
+        }
+        let eq = l.indexOf("=");
+        if (eq <= 0) {
+            throw ParseError(i"line {$ i + 1 $}: expected key = value");
+        }
+        out[l.substring(0, eq).trim()] = l.substring(eq + 1, l.length()).trim();
+    }
+    return out;
+}
+
+async func parseAsync(text: string): Task[dict[string, string]] {
+    return await spawnBlocking(func() => parseConfig(text));
+}
+
+println(await parseAsync("host = db\nport = 5432"));
+try {
+    await parseAsync("host = db\nport 5432");
+} catch (ParseError as e) {
+    println(i"config error: {$ e.message $}");
+}
+@@@END
+
+@@@ROW 083d3430-11a1-53b6-b678-3b79516c72df
+@@@LOUP_TOPIC declarative table of async checks with expected outcomes
+@@@CHECK run
+@@@INSTRUCTION
+For a deployment code review I want the smoke tests declared as a table: each row is a name, an async check, and whether it is expected to pass. Give me a runnable version that runs the table and flags any row whose outcome differs from its expectation.
+@@@EXPLANATION
+Each row is a tuple of a label, an async check of type `fn(): Task[bool]`, and the expected result, so the whole suite is one declarative list (§1-4.4, §2-1.1). The runner awaits each check, treats an exception as `false`, and compares with the expectation, so known-broken features can be tracked without failing the run. Reviewers read the table rather than the runner. The program runs four checks, one of which unexpectedly fails.
+@@@CODE
+@mode(host.scripted)
+
+async func homepageUp(): Task[bool] {
+    return true;
+}
+
+async func loginWorks(): Task[bool] {
+    throw RuntimeError("login returned 500");
+}
+
+let checks: list[(string, fn(): Task[bool], bool)] = [
+    ("homepage responds", homepageUp, true),
+    ("login works", loginWorks, true),
+    ("legacy export disabled", async func(): bool => false, false),
+    ("health endpoint", async func(): bool => true, true),
+];
+
+async func runChecks(): Task[int] {
+    var surprises = 0;
+    for ((name, check, expected) in checks) {
+        var actual = false;
+        try {
+            actual = await check();
+        } catch (RuntimeError) {
+            actual = false;
+        }
+        let mark = if (actual == expected) { "ok" } else { "UNEXPECTED" };
+        if (actual != expected) {
+            surprises = surprises + 1;
+        }
+        println(i"{$ mark $}: {$ name $} (expected {$ expected $}, got {$ actual $})");
+    }
+    return surprises;
+}
+
+println(i"{$ await runChecks() $} unexpected result(s)");
+@@@END
+
+@@@ROW 0af49118-2a1f-5bc7-ab27-9a09b073e3d6
+@@@LOUP_TOPIC async main fanning out to threads and joining
+@@@CHECK run
+@@@INSTRUCTION
+Concise runnable example, please: an async `main` that awaits a list of image IDs, hands each to a thread for thumbnail size computation, and then joins them all and prints a summary.
+@@@EXPLANATION
+The I/O step is awaited (§2-1.1); the CPU step is spread over threads with `Thread.spawnWith`, each capturing one `Sendable` integer, and the results are collected with `join()` in creation order (§2-1.8.3). Joining blocks the current task, so in a server you would prefer `spawnBlocking`; for a script's `main` it is the simplest correct shape. The program processes four images.
+@@@CODE
+@mode(host.scripted)
+
+async func listImages(): Task[list[int]] {
+    return [1920, 4032, 800, 3000];
+}
+
+func thumbSize(width: int): int {
+    return if (width > 320) { 320 } else { width };
+}
+
+async func main(): Task[void] {
+    let widths = await listImages();
+    var handles: list[ThreadHandle[int]] = [];
+    for (w in widths) {
+        handles.push(Thread.spawnWith(func() => thumbSize(w)));
+    }
+    let sizes = handles.map(func(h: ThreadHandle[int]) => h.join());
+    println(i"thumbnail widths {$ sizes $}");
+}
+
+await main();
+@@@END
+
+@@@ROW 130308a3-ece2-53fd-9d89-ea95a9f19c1b
+@@@LOUP_TOPIC per-request trace ids threaded through async layers
+@@@CHECK run
+@@@INSTRUCTION
+Give me a worked example of debugging a high-concurrency web server by tagging every log line with the request's trace id, declared once per request and carried through three async layers (handler, service, repository) without globals.
+@@@EXPLANATION
+The trace id lives in a small context struct created by the handler and passed as a parameter to each async layer (§2-1.1). Because it is a parameter, each request's tasks carry their own id, so interleaved tasks can never mix up each other's logs, which a module-level "current trace id" variable would. A helper builds every log line from the context. The program handles two requests and prints the tagged log.
+@@@CODE
+@mode(host.scripted)
+
+struct Ctx {
+    traceId: string;
+}
+
+var log: list[string] = [];
+
+func trace(ctx: Ctx, msg: string): void {
+    log.push(i"[{$ ctx.traceId $}] {$ msg $}");
+}
+
+async func repoFind(ctx: Ctx, id: int): Task[string] {
+    trace(ctx, i"repo: SELECT order {$ id $}");
+    return i"order-{$ id $}";
+}
+
+async func serviceGet(ctx: Ctx, id: int): Task[string] {
+    trace(ctx, "service: cache miss");
+    return await repoFind(ctx, id);
+}
+
+async func handler(ctx: Ctx, id: int): Task[string] {
+    trace(ctx, i"handler: GET /orders/{$ id $}");
+    let order = await serviceGet(ctx, id);
+    trace(ctx, "handler: 200");
+    return order;
+}
+
+let r1 = handler(Ctx(traceId = "a1f3"), 7);
+let r2 = handler(Ctx(traceId = "b9c2"), 8);
+await r1;
+await r2;
+println(log.join("\n"));
+@@@END
+
+@@@ROW 143de48d-206c-5b5b-b9a1-e0504888040a
+@@@LOUP_TOPIC tagging tasks to find which of many failed
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging an async task that fans out to 12 partner APIs, and the error only says "HTTP 502". Show a scalable way to tag each task with its partner name so every failure and success is attributed in the final report.
+@@@EXPLANATION
+Store each started task in a dictionary keyed by partner name, where each task is a small `settle` wrapper that turns the partner call's exception into an `Err` value; awaiting them in a loop records every outcome under its key (§2-1.1). The key travels with the task, so the report says which partner failed without parsing error strings, and the approach scales to any number of partners. Results are separated into successes and failures for a compact summary. The program queries five partners, two of which fail.
+@@@CODE
+@mode(host.scripted)
+
+async func callPartner(name: string): Task[int] {
+    if (name == "beta" or name == "delta") {
+        throw RuntimeError("HTTP 502");
+    }
+    return name.length() * 11;
+}
+
+async func settle(name: string): Task[Result[int, string]] {
+    try {
+        return Ok(await callPartner(name));
+    } catch (RuntimeError as e) {
+        return Err(e.message);
+    }
+}
+
+async func fanOut(partners: list[string]): Task[void] {
+    var tasks: dict[string, Task[Result[int, string]]] = {};
+    for (p in partners) {
+        tasks[p] = settle(p);
+    }
+    var ok: list[string] = [];
+    var failed: list[string] = [];
+    for (p in tasks.keys()) {
+        match await tasks[p] {
+            Ok(ms) => ok.push(i"{$ p $}({$ ms $}ms)"),
+            Err(e) => failed.push(i"{$ p $}: {$ e $}"),
+        }
+    }
+    println(i"ok: {$ ok $}");
+    println(i"failed: {$ failed $}");
+}
+
+await fanOut(["alpha", "beta", "gamma", "delta", "epsilon"]);
+@@@END
+
+@@@ROW 16c446f8-c0b7-5673-83d5-dad576624d56
+@@@LOUP_TOPIC deterministic job assignment to async workers
+@@@CHECK run
+@@@INSTRUCTION
+Worked example for a systems job runner: assign 9 jobs to 3 async workers deterministically (round-robin by index), start all workers, await them, and report which worker ran which jobs, so results are reproducible across runs.
+@@@EXPLANATION
+Deciding assignments up front (job `i` goes to worker `i % 3`) makes the outcome independent of task timing, which matters for reproducible runs and tests; "workers pull from a shared queue" would depend on the scheduler (§2-1.1). Each worker is an async function processing its own list, all workers are started before any is awaited, and each returns its log for the report. The program runs nine jobs on three workers.
+@@@CODE
+@mode(host.scripted)
+
+async func runJob(job: string): Task[string] {
+    return i"{$ job $}:ok";
+}
+
+async func worker(id: int, jobs: list[string]): Task[list[string]] {
+    var done: list[string] = [];
+    for (j in jobs) {
+        done.push(await runJob(j));
+    }
+    return done;
+}
+
+let jobs = ["j0", "j1", "j2", "j3", "j4", "j5", "j6", "j7", "j8"];
+let workers = 3;
+var plans: list[list[string]] = [[], [], []];
+for (i in 0..jobs.length()) {
+    plans[i % workers].push(jobs[i]);
+}
+var running: list[Task[list[string]]] = [];
+for (w in 0..workers) {
+    running.push(worker(w, plans[w]));
+}
+for (w in 0..workers) {
+    println(i"worker {$ w $}: {$ await running[w] $}");
+}
+@@@END
+
+@@@ROW 16d41dfb-d52e-5d6e-9406-a975593253e6
+@@@LOUP_TOPIC mixing synchronous and async steps in one orchestration
+@@@HOST_SIDE a CI build orchestrator that runs on build servers, not on devices
+@@@CHECK run
+@@@INSTRUCTION
+Example request: the CI build orchestrator that produces our firmware images runs on a build server, with steps where some are synchronous (version stamping, manifest generation) and some async (fetching dependencies, uploading). Show that the sync steps need no wrapping at all and only the waiting steps are awaited.
+@@@EXPLANATION
+An `async func` can call ordinary functions directly; only calls that return a `Task` need `await` (§2-1.1). So the orchestrator awaits the fetch and upload steps and calls the stamping and manifest steps like any function, with no adapter layer and no extra tasks. Keeping the synchronous steps synchronous also means they can be unit-tested without async. The program runs a full build.
+@@@CODE
+@mode(host.scripted)
+
+func stampVersion(base: string, build: int): string {
+    return i"{$ base $}+b{$ build $}";
+}
+
+func manifest(version: string, deps: list[string]): string {
+    return i"version={$ version $}" + "\n" + i"deps={$ deps.join(",") $}";
+}
+
+async func fetchDeps(): Task[list[string]] {
+    return ["libcrc-1.2", "rtos-4.0"];
+}
+
+async func uploadArtifact(name: string, bytes: int): Task[string] {
+    return i"s3://firmware/{$ name $} ({$ bytes $} bytes)";
+}
+
+async func build(build: int): Task[void] {
+    let version = stampVersion("2.4.0", build);
+    let deps = await fetchDeps();
+    let m = manifest(version, deps);
+    println(m);
+    let location = await uploadArtifact(i"fw-{$ version $}.bin", 61440 + m.length());
+    println(i"uploaded to {$ location $}");
+}
+
+await build(117);
+@@@END
+
+@@@ROW 2403f11b-a86e-5b11-a1a3-d11643e951f3
+@@@LOUP_TOPIC caching an immutable configuration Task
+@@@CHECK run
+@@@INSTRUCTION
+Example for a systems daemon: several subsystems need the same immutable hardware profile, which takes a slow async probe to build. Show how to optimize by caching the probe's `Task` and why sharing it is safe.
+@@@EXPLANATION
+The first caller starts the probe and stores its `Task[Profile]`; later callers await the stored task, and awaiting a completed task again simply returns its value (§2-1.1). Sharing is safe because the result is an immutable struct: every subsystem gets the same values and none can change them for the others (§1-10.3). The probe runs once regardless of how many subsystems ask. The program initialises three subsystems and counts probes.
+@@@CODE
+@mode(host.scripted)
+
+struct Profile {
+    cores: int;
+    memMb: int;
+    hasGpu: bool;
+}
+
+var probes = 0;
+var profileTask: Option[Task[Profile]] = None;
+
+async func probeHardware(): Task[Profile] {
+    probes = probes + 1;
+    return Profile(cores = 8, memMb = 16384, hasGpu = false);
+}
+
+func hardwareProfile(): Task[Profile] {
+    match profileTask {
+        Some(started) => { return started; }
+        None => {}
+    }
+    let t = probeHardware();
+    profileTask = Some(t);
+    return t;
+}
+
+async func initSubsystem(name: string): Task[string] {
+    let p = await hardwareProfile();
+    return i"{$ name $}: using {$ p.cores $} cores, {$ p.memMb / 1024 $} GB";
+}
+
+for (s in ["scheduler", "cache", "compressor"]) {
+    println(await initSubsystem(s));
+}
+println(i"hardware probes: {$ probes $}");
+@@@END

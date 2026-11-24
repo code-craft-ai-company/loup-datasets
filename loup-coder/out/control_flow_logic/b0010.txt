@@ -1,0 +1,1386 @@
+@@@ROW 3228690d-abe3-5825-b5ec-112e6da6e49d
+@@@LOUP_TOPIC value semantics of lists passed through map/filter
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing an async ingestion task that receives a batch of sensor rows, kicks off a `map` to normalize them, and meanwhile keeps appending new rows to its own buffer. Could the normalized result ever see those later appends, or point at freed memory? Describe how Loup's collection semantics and combinators relate to memory safety here.
+@@@EXPLANATION
+Lists in Loup are values: binding or passing one gives an independent value (§1-10.3, ruling COLL-1); the runtime may share storage until one side writes. `map` and `filter` read their receiver and return a brand-new list, so the result never aliases the buffer and later `push` calls on the buffer cannot leak into it. There is also no way for the result to dangle: storage lives as long as something refers to it (ARC semantics, §1-8.1.1), and any storage sharing is invisible to the program. The program normalizes a batch inside an async task, keeps appending, and shows the two lists stay independent.
+@@@CODE
+@mode(host.scripted)
+
+async func normalize(rows: list[int]): Task[list[float]] {
+    return rows.map(func(r: int) => r as float / 1000.0);
+}
+
+async func ingest(): Task[void] {
+    var buffer = [1520, 1498, 1505];
+    let normalized = await normalize(buffer);
+    buffer.push(9999);
+    buffer[0] = 0;
+    println(i"buffer now:  {$ buffer $}");
+    println(i"normalized:  {$ normalized $}");
+    println(i"sizes differ: {$ buffer.length() != normalized.length() $}");
+}
+
+await ingest();
+@@@END
+
+@@@ROW 39b7b4a9-f90a-5988-8e82-839afa1e410a
+@@@LOUP_TOPIC Sendable captures for combinator work on threads
+@@@CHECK run
+@@@INSTRUCTION
+Our web server renders JSON responses for a list of product records on worker threads, each worker running `map` over its share. A colleague wants each worker to also push the rendered strings into a shared `ResponseCache` object. Describe how Loup's thread rules and the value semantics of combinator results keep this memory-safe, and what the right serialization design is.
+@@@EXPLANATION
+A closure passed to `Thread.spawnWith` may only capture `Sendable` values; plain data such as lists of structs qualifies, but a class with `var` fields does not, so capturing a shared `ResponseCache` is rejected with `E_NON_SENDABLE_CAPTURE` (§2-1.8.1). That removes the data race at compile time. The combinator style fits naturally: each worker's `map` produces a new `list[string]` of serialized records, the list is returned as a value through `join()`, and only the main thread fills the cache. The program serializes two shares on two threads and merges the results in order.
+@@@CODE
+@mode(host.scripted)
+
+struct Product {
+    sku: string;
+    cents: int;
+    stock: int;
+}
+
+let Q = "\"";
+
+func toJson(p: Product): string {
+    return i"{{$ Q $}sku{$ Q $}:{$ Q $}{$ p.sku $}{$ Q $},{$ Q $}price{$ Q $}"
+        + i":{$ p.cents $},{$ Q $}inStock{$ Q $}:{$ p.stock > 0 $}}";
+}
+
+let products = [
+    Product(sku = "kb-01", cents = 4900, stock = 3),
+    Product(sku = "ms-02", cents = 1999, stock = 0),
+    Product(sku = "hd-03", cents = 8900, stock = 12),
+    Product(sku = "cb-04", cents = 799, stock = 40),
+];
+
+let portions = [products[:2], products[2:]];
+let handles = portions.map(func(portion: list[Product]) => Thread.spawnWith(func() => portion.map(toJson)));
+
+var cache: dict[string, string] = {};
+for (h in handles) {
+    for (line in h.join()) {
+        let sku = line.split("\"")[3];
+        cache[sku] = line;
+    }
+}
+println(i"cached {$ cache.length() $} responses");
+println(cache["ms-02"]);
+@@@END
+
+@@@ROW 67c5e2af-3e64-5a40-ae11-33e16a13545f
+@@@LOUP_TOPIC closures capture variables by reference
+@@@CHECK run
+@@@INSTRUCTION
+In an async rate-limit manager I build a filter predicate `func(r: Req) => r.cost <= budget` where `budget` is a `var` that the task later lowers. Will requests filtered after the change see the old or the new budget? Explain the relationship between closure capture and memory safety in Loup, and the idiomatic way to freeze a value.
+@@@EXPLANATION
+Loup closures capture variables by reference (§1-7.3): the lambda reads `budget` when it runs, not when it was created, so a later assignment changes every future call. This is still memory-safe, because the captured variable is kept alive as long as the closure exists, so there is no dangling read even after the creating scope ends. If you want a snapshot, copy the value into a `let` at creation time, typically by building the predicate in a small factory function whose parameter is the frozen value. The program filters with both predicates before and after lowering the budget.
+@@@CODE
+@mode(host.scripted)
+
+struct Req {
+    client: string;
+    cost: int;
+}
+
+func capAt(limit: int): fn(Req): bool {
+    return func(r: Req) => r.cost <= limit;
+}
+
+async func manage(): Task[void] {
+    let queue = [Req(client = "a", cost = 3), Req(client = "b", cost = 8), Req(client = "c", cost = 5)];
+    var budget = 10;
+    let live = func(r: Req) => r.cost <= budget;
+    let frozen = capAt(budget);
+
+    println(i"budget 10 live:   {$ queue.filter(live).map(func(r: Req) => r.client) $}");
+    budget = 4;
+    println(i"budget 4 live:    {$ queue.filter(live).map(func(r: Req) => r.client) $}");
+    println(i"budget 4 frozen:  {$ queue.filter(frozen).map(func(r: Req) => r.client) $}");
+}
+
+await manage();
+@@@END
+
+@@@ROW 70c28efa-8fce-5fc0-b9ca-6b565319145c
+@@@LOUP_TOPIC checked indexing vs index-free combinators
+@@@CHECK run
+@@@INSTRUCTION
+Our signal-processing team writes imperative index loops over sample buffers and recently shipped an off-by-one that read past the end. How do Loup's bounds checks and the index-free combinators relate to memory safety, and how do slices help when the buffer is split into chunks for parallel processing?
+@@@EXPLANATION
+Every list index in Loup is checked: reading `xs[xs.length()]` throws `IndexError` instead of reading adjacent memory (§1-4.1.5), so an off-by-one is a loud failure rather than silent corruption. Combinators like `map` and `reduce` remove the index arithmetic entirely, so that class of bug cannot be written. Slices are safe too: out-of-range slice bounds are clamped (§1-5.3), so chunking with `xs[k * size:(k + 1) * size]` never over-reads on the last chunk. The program shows the off-by-one being caught, then sums four clamped chunks on threads.
+@@@CODE
+@mode(host.scripted)
+
+let samples: list[int] = [(i * 13) % 50 for i in 0..103];
+
+func sumImperativeBuggy(xs: list[int]): int {
+    var total = 0;
+    for (var i = 0; i <= xs.length(); i = i + 1) {
+        total = total + xs[i];
+    }
+    return total;
+}
+
+try {
+    println(sumImperativeBuggy(samples));
+} catch (IndexError as e) {
+    println(i"caught off-by-one: {$ e.message $}");
+}
+
+let parts = 4;
+let size = (samples.length() + parts - 1) // parts;
+let chunks = [samples[k * size:(k + 1) * size] for k in 0..parts];
+println(i"chunk sizes: {$ chunks.map(func(c: list[int]) => c.length()) $}");
+
+let handles = chunks.map(func(c: list[int]) => Thread.spawnWith(func() => c.reduce(0, func(a: int, b: int) => a + b)));
+let total = handles.map(func(h: ThreadHandle[int]) => h.join()).reduce(0, func(a: int, b: int) => a + b);
+println(i"parallel total: {$ total $}, direct: {$ samples.reduce(0, func(a: int, b: int) => a + b) $}");
+@@@END
+
+@@@ROW 85249ba5-7b28-58a4-b91a-ca5bf6b11756
+@@@LOUP_TOPIC accumulator copying in reduce (acc + [x]) vs push
+@@@CHECK run
+@@@INSTRUCTION
+A memory profile of our embedded log compactor shows huge allocation churn in `lines.reduce([], func(acc: list[string], l: string) => acc + [l.trim()])`. Is this a leak? Describe how Loup's value semantics and memory management relate to that fold, and show a version that allocates far less.
+@@@EXPLANATION
+It is not a leak: each `acc + [x]` builds a new list and the previous accumulator is released as soon as nothing refers to it (ARC semantics, §1-8.1.1), so memory is always reclaimed and nothing dangles. The cost is churn: step k copies k elements, so the fold copies on the order of n²/2 elements in total. Because lambda parameters are read-only borrows, the fold cannot `push` onto `acc`; the fix is either `map` (one result list) or a local `var` list with `push`, which only reallocates as the list grows. The program counts the element copies the fold implies and shows the cheaper equivalents produce the same result.
+@@@CODE
+@mode(host.scripted)
+
+let lines = [i"  entry {$ i $}  " for i in 0..400];
+
+var copied = 0;
+let viaFold = lines.reduce([], func(acc: list[string], l: string): list[string] {
+    global copied;
+    copied = copied + acc.length();
+    return acc + [l.trim()];
+});
+
+let viaMap = lines.map(func(l: string) => l.trim());
+
+var viaPush: list[string] = [];
+for (l in lines) {
+    viaPush.push(l.trim());
+}
+
+println(i"fold copied {$ copied $} elements to build {$ viaFold.length() $}");
+println(i"map and push build the list once: {$ viaMap.length() $}, {$ viaPush.length() $}");
+println(i"same contents: {$ viaFold.join("|") == viaMap.join("|") and viaMap.join("|") == viaPush.join("|") $}");
+@@@END
+
+@@@ROW c5f99001-2cdd-5a50-983c-3e8e952e68f5
+@@@LOUP_TOPIC closures keeping captured configuration alive
+@@@CHECK run
+@@@INSTRUCTION
+We build an extensible set of validators for an async signup flow: a factory function reads a config, creates closures over it and returns them, and the validators run long after the factory has returned. Describe how that relates to memory safety in Loup: can the closures outlive the config they captured?
+@@@EXPLANATION
+A closure keeps the variables it captures alive for as long as the closure itself is reachable (§1-7.3, with the ARC lifetime rules of §1-8.1.1), so the config cannot be freed while a validator still refers to it and there is nothing to dangle. Returning closures from a factory is therefore an ordinary, safe way to build an extensible validator list. The validators are plain `fn(string): Option[string]` values, so the async flow runs them with `map` and a `reduce` that `match`es each result keeps only the error messages. The program builds the validators, discards the factory's scope and validates three signups.
+@@@CODE
+@mode(host.scripted)
+
+struct Policy {
+    minLength: int;
+    banned: list[string];
+}
+
+func buildValidators(policy: Policy): list[fn(string): Option[string]] {
+    let minLen = policy.minLength;
+    let banned = policy.banned;
+    return [
+        func(name: string) => if (name.length() < minLen) { Some(i"shorter than {$ minLen $}") } else { None },
+        func(name: string) => if (banned.contains(name.toLowerCase())) { Some("reserved name") } else { None },
+        func(name: string) => if (name.contains(" ")) { Some("contains a space") } else { None },
+    ];
+}
+
+let validators = buildValidators(Policy(minLength = 4, banned = ["admin", "root"]));
+
+async func signup(name: string): Task[string] {
+    let problems = validators
+        .map(func(v: fn(string): Option[string]) => v(name))
+        .reduce([], func(acc: list[string], p: Option[string]): list[string] {
+            return match p {
+                Some(msg) => acc + [msg],
+                None => acc,
+            };
+        });
+    return if (problems.length() == 0) { i"{$ name $}: accepted" } else { i"{$ name $}: {$ problems.join(", ") $}" };
+}
+
+println(await signup("marguerite"));
+println(await signup("Root"));
+println(await signup("al x"));
+@@@END
+
+@@@ROW e90f3b67-1b3e-550a-bf6c-5cc165cdc8b6
+@@@LOUP_TOPIC replacing shared mutable callbacks with a fold
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this async order-batching code so it no longer mutates shared state from inside a callback, and explain how the change relates to memory safety and memory use in Loup:
+
+```
+var totals: dict[string, int] = {};
+let seen = orders.map(func(o: Order): int {
+    global totals;
+    totals[o.region] = (totals.get(o.region) ?? 0) + o.cents;
+    return o.cents;
+});
+```
+@@@EXPLANATION
+The original builds a throwaway list (`seen`) just to drive side effects, and it needs `global totals` because Loup requires closures to declare outer assignments (§1-7.3). The shared dict is mutated from a callback, which is exactly the kind of aliasing that becomes a race once the work moves to threads or interleaved tasks. A `reduce` with the dict as its accumulator produces the same totals as a value, allocates no extra list, and leaves no module-level state to clean up. The program runs both inside an async task and checks they agree.
+@@@CODE
+@mode(host.scripted)
+
+struct Order {
+    region: string;
+    cents: int;
+}
+
+var totals: dict[string, int] = {};
+
+async func batchOld(orders: list[Order]): Task[void] {
+    let seen = orders.map(func(o: Order): int {
+        global totals;
+        totals[o.region] = (totals.get(o.region) ?? 0) + o.cents;
+        return o.cents;
+    });
+    println(i"old: built a {$ seen.length() $}-element list only for side effects");
+}
+
+async func batch(orders: list[Order]): Task[dict[string, int]] {
+    return orders.reduce(
+        {},
+        func(acc: dict[string, int], o: Order) => {**acc, o.region: (acc.get(o.region) ?? 0) + o.cents}
+    );
+}
+
+let orders = [
+    Order(region = "eu", cents = 1200), Order(region = "us", cents = 800),
+    Order(region = "eu", cents = 300), Order(region = "apac", cents = 2500),
+];
+
+await batchOld(orders);
+let result = await batch(orders);
+println(i"old totals: {$ totals $}");
+println(i"new totals: {$ result $}");
+@@@END
+
+@@@ROW fb6bb45e-1c11-5b87-8450-31c9cc6bb353
+@@@LOUP_TOPIC read-only borrows protecting mapped lists
+@@@CHECK run
+@@@INSTRUCTION
+In our file-dedup CLI, a helper receives the list of paths, maps over it to compute hashes, and a junior dev wants it to also remove entries from that list while mapping "to save memory". Explain how Loup's ownership rules on parameters prevent this from corrupting the iteration, and how to parallelize the hashing safely instead.
+@@@EXPLANATION
+A parameter without a verb is a read-only `reads` borrow (§3-2.4.9): calling `remove` or `push` on it is the compile error `E_READS_MUTATION`, so the helper cannot change the list it is mapping. To modify the caller's list a function must declare `edits` and the caller must write `edits:`, which makes the mutation visible and keeps it out of the `map`. The maintainable design maps to hashes, then computes which paths to keep as a separate, pure step. Hashing parallelizes by giving each thread a slice, which is a value copy, and joining the hash lists.
+@@@CODE
+@mode(host.scripted)
+
+# func hashAll(paths: list[string]): list[int] {
+#     return paths.map(func(p: string): int { paths.remove(0); return 0; });
+# }   -> E_READS_MUTATION: parameter 'paths' is a `reads` borrow
+
+func fakeHash(path: string): int {
+    let name = path.split("/")[path.split("/").length() - 1];
+    return name
+        .chars()
+        .reduce(
+            7,
+            func(h: int, c: string) => (h * 31 + c.length() + "abcdefghijklmnopqrstuvwxyz.".indexOf(c)) % 100003
+        );
+}
+
+func hashAll(paths: list[string]): list[int] {
+    return paths.map(fakeHash);
+}
+
+let paths = ["/a/song.mp3", "/b/song.mp3", "/a/photo.jpg", "/c/notes.txt", "/d/photo.jpg"];
+let half = paths.length() // 2;
+let left = paths[:half];
+let right = paths[half:];
+let h1 = Thread.spawnWith(func() => hashAll(left));
+let h2 = Thread.spawnWith(func() => hashAll(right));
+let hashes = h1.join() + h2.join();
+
+var seen: list[int] = [];
+var keep: list[string] = [];
+for (i in 0..paths.length()) {
+    if (not seen.contains(hashes[i])) {
+        seen.push(hashes[i]);
+        keep.push(paths[i]);
+    }
+}
+println(i"keep: {$ keep $}");
+println(i"input untouched: {$ paths.length() $} paths");
+@@@END
+
+@@@ROW 14a91f71-7e0e-5a8a-be25-c9b08ce7e8eb
+@@@LOUP_TOPIC tap-style debug stages in a map/filter chain
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of debugging a filter/map/reduce chain on a memory-constrained device: I want to see what flows between stages, but printing every element of a 5,000-entry list is not an option. Add a "tap" stage that logs only the first few elements and a count, then passes the list through unchanged.
+@@@EXPLANATION
+A tap is an identity stage with a side effect: it receives the intermediate list, prints a bounded preview (`xs[:3]`, which is clamped and never throws, §1-5.3) and the length, and returns the list itself so the chain continues. Returning the list it received passes the same value on, so the stage changes nothing downstream. Writing `tap` as a function that takes a label and returns a `fn(list[int]): list[int]` lets you drop it between any two stages and remove it later without touching the logic. The program runs a five-stage chain with two taps.
+@@@CODE
+@mode(host.scripted)
+
+func tap(label: string): fn(list[int]): list[int] {
+    return func(xs: list[int]): list[int] {
+        println(i"[{$ label $}] n={$ xs.length() $} head={$ xs[:3] $}");
+        return xs;
+    };
+}
+
+let raw = [((i * 2654435761) % 1000) for i in 0..5000];
+
+let afterFilter = tap("after filter")(raw.filter(func(v: int) => v % 7 == 0));
+let afterMap = tap("after map")(afterFilter.map(func(v: int) => v // 7));
+let total = afterMap.reduce(0, func(a: int, v: int) => a + v);
+
+println(i"total = {$ total $}");
+@@@END
+
+@@@ROW 176f27df-02b1-5042-af19-d6beed796dd2
+@@@LOUP_TOPIC combinators over dict entries with defaulted lookups
+@@@CHECK run
+@@@INSTRUCTION
+Show me a robust disk-quota report for a shared build server: given each user's usage in GB and a quota table that may be missing some users (they get the 50 GB default), list the over-quota users with how far over they are, and total the overage.
+@@@EXPLANATION
+The robust part is the lookup: `quotas.get(user) ?? 50` gives a default instead of throwing `KeyError` for users missing from the table (§1-4.1.5). The rest is a pipeline over `usage.entries()`: `map` each `(user, gb)` pair to `(user, gb - quota)`, `filter` positive overages, and `reduce` them into a total. Sorting the over-quota list by overage makes the report actionable. The program prints the offenders and the total.
+@@@CODE
+@mode(host.scripted)
+
+let DEFAULT_QUOTA = 50;
+let usage = {"ana": 42, "bo": 130, "cy": 61, "dee": 12, "eli": 75};
+let quotas = {"bo": 200, "eli": 60};
+
+var over = usage.entries()
+    .map(func(e: (string, int)) => (e.0, e.1 - (quotas.get(e.0) ?? DEFAULT_QUOTA)))
+    .filter(func(e: (string, int)) => e.1 > 0);
+over.sort(func(a: (string, int), b: (string, int)) => b.1 - a.1);
+
+for ((user, extra) in over) {
+    println(i"{$ user $}: {$ extra $} GB over");
+}
+let totalOver = over.reduce(0, func(s: int, e: (string, int)) => s + e.1);
+println(i"total overage: {$ totalOver $} GB across {$ over.length() $} user(s)");
+@@@END
+
+@@@ROW 1b998b1a-461d-58ea-b4d9-ca69a3848377
+@@@LOUP_TOPIC map-based encoding and decoding round trip of an EEPROM image
+@@@LIB_NAME zoneimage
+@@@CHECK run
+@@@INSTRUCTION
+For a greenhouse controller, store each zone's settings (target humidity 0-100, fan on/off) as one byte of an EEPROM image: humidity in the low seven bits, the fan in the top bit. Encode the zone list, decode it back and confirm the round trip, all with high-level combinators over the zone list.
+@@@EXPLANATION
+The byte layout is the controller's business, so `encodeZone`, `humidityOf` and `fanOf` are a `@mode(portable)` library compiled into the controller firmware and into this host harness (§1-2.4.7); they are the only code that knows bit 7 is the fan. The fan flag becomes a bit through an explicit `if` expression, because Loup never turns a `bool` into an integer (§1-5.1), and decoding compares the masked bit with `!=` to get a real `bool` back. On the harness side, encoding the zone list is a `map`, decoding is a `map` back into `Zone` structs, and a final `all` over the indexes confirms every zone survived the round trip, since structs compare by value with `==`.
+@@@LIB
+@mode(portable)
+
+pub let FAN_BIT = 0x80;
+
+pub func encodeZone(humidity: int, fan: bool): int {
+    let fanBit = if (fan) { FAN_BIT } else { 0 };
+    return (humidity & 0x7F) | fanBit;
+}
+
+pub func humidityOf(b: int): int {
+    return b & 0x7F;
+}
+
+pub func fanOf(b: int): bool {
+    return (b & FAN_BIT) != 0;
+}
+@@@CODE
+@mode(host.scripted)
+
+from zoneimage import (encodeZone, humidityOf, fanOf);
+
+struct Zone {
+    humidity: int;
+    fan: bool;
+}
+
+let zones = [
+    Zone(humidity = 80, fan = false),
+    Zone(humidity = 65, fan = true),
+    Zone(humidity = 55, fan = true),
+];
+
+let image = zones.map(func(z: Zone) => encodeZone(z.humidity, z.fan));
+println(i"eeprom image: {$ image $} ({$ image.length() $} bytes)");
+
+let back = image.map(func(b: int) => Zone(humidity = humidityOf(b), fan = fanOf(b)));
+let indexes: list[int] = [i for i in 0..zones.length()];
+let same = back.length() == zones.length() and indexes.all(func(i: int) => back[i] == zones[i]);
+println(i"round trip ok: {$ same $}");
+@@@END
+
+@@@ROW 1f2b65fb-2a7b-5d24-8d75-a52aebfa5bc8
+@@@LOUP_TOPIC summarizing awaited job statuses with reduce
+@@@CHECK run
+@@@INSTRUCTION
+Show an async job monitor in Loup that awaits the status of six CI jobs and then, in one short expression, produces a summary like `passed=3 failed=2 running=1`.
+@@@EXPLANATION
+The awaits happen in a loop inside an `async func`, collecting plain values into a list (§2-1.1). The summary is then one `reduce` with a `dict[string, int]` accumulator, extended with the spread form `{**acc, key: n + 1}`, followed by a `map` over `entries()` and a `join`. Keeping the async part and the data part separate keeps both concise. Each status is awaited before the next job is polled, so the statuses arrive in order.
+@@@CODE
+@mode(host.scripted)
+
+async func jobStatus(id: int): Task[string] {
+    return match id % 3 {
+        0 => "passed",
+        1 => "failed",
+        _ => if (id > 4) { "running" } else { "passed" },
+    };
+}
+
+async func summarize(ids: list[int]): Task[string] {
+    var statuses: list[string] = [];
+    for (id in ids) {
+        statuses.push(await jobStatus(id));
+    }
+    let counts = statuses.reduce({}, func(acc: dict[string, int], s: string) => {**acc, s: (acc.get(s) ?? 0) + 1});
+    return counts.entries().map(func(e: (string, int)) => i"{$ e.0 $}={$ e.1 $}").join(" ");
+}
+
+println(await summarize([3, 4, 6, 7, 2, 5]));
+@@@END
+
+@@@ROW 1f6e824b-dd8d-525e-b23c-f9752bb040a7
+@@@LOUP_TOPIC filter before awaiting to skip unnecessary async calls
+@@@CHECK run
+@@@INSTRUCTION
+Our async thumbnail service fetches metadata for every uploaded file and only then drops the non-images. Show how to reorder the pipeline so the cheap `filter` on the file extension runs before any awaited fetch, and prove with a counter that the expensive calls drop.
+@@@EXPLANATION
+Ordering is the main optimization lever in a pipeline: put cheap, selective steps first so expensive steps see fewer elements. Here `filter` on the extension is pure and synchronous, so it runs on the full list and the awaited metadata fetch runs only for the survivors. Each `await` has to be in a loop inside the `async func` because a `map` lambda is not async. A failure in one fetch is caught per file so a single bad upload does not abort the batch. The program runs both orders and prints how many fetches each made.
+@@@CODE
+@mode(host.scripted)
+
+var fetches = 0;
+
+async func fetchMeta(name: string): Task[int] {
+    fetches = fetches + 1;
+    if (name.startsWith("corrupt")) {
+        throw RuntimeError(i"cannot read {$ name $}");
+    }
+    return name.length() * 1024;
+}
+
+func isImage(name: string): bool {
+    return name.endsWith(".png") or name.endsWith(".jpg");
+}
+
+async func sizes(names: list[string]): Task[list[int]] {
+    var out: list[int] = [];
+    for (n in names) {
+        try {
+            out.push(await fetchMeta(n));
+        } catch (RuntimeError as e) {
+            println(i"  skipped: {$ e.message $}");
+        }
+    }
+    return out;
+}
+
+let uploads = ["a.png", "notes.txt", "b.jpg", "corrupt.png", "c.pdf", "d.mov", "e.jpg", "f.csv"];
+
+fetches = 0;
+let slowAll = await sizes(uploads);
+println(i"fetch then filter: {$ fetches $} fetches");
+
+fetches = 0;
+let fast = await sizes(uploads.filter(isImage));
+println(i"filter then fetch: {$ fetches $} fetches, {$ fast.length() $} thumbnails sized");
+@@@END
+
+@@@ROW 1f70b18d-2ce1-529c-9ef1-ea0667ebb42c
+@@@LOUP_TOPIC FIR filter over an index range, split across threads
+@@@LIB_NAME firfilter
+@@@CHECK run
+@@@INSTRUCTION
+Write a 5-tap FIR low-pass filter for an audio buffer, compute its output samples with a comprehension over the output indexes, and then parallelize it by having two threads each compute half of the output indexes.
+@@@EXPLANATION
+Each output sample is a dot product of the coefficients with a window of the input, here with integer coefficients 1, 2, 4, 2, 1 over a divisor of 10 because the audio firmware is integer-only. The per-sample kernel `firAt` reads a fixed `buffer[int, 32]` held by a `unique class` and lives in a `@mode(portable)` library compiled into the device and into this host harness (§1-2.4.7). Output indexes are independent, so the index range splits cleanly: in the harness each thread builds its own copy of the signal, computes its half of the outputs with a comprehension over `start..end` (§1-5.2), and returns it; concatenating the halves gives the full output, which the harness checks against a serial run.
+@@@LIB
+@mode(portable)
+
+pub let TAPS = 5;
+
+pub func coeff(k: int): int {
+    return match k {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 2,
+        _ => 1,
+    };
+}
+
+pub unique class Signal {
+    var data: buffer[int, 32];
+    pub var count: int = 0;
+
+    new() {}
+
+    pub modifier func add(v: int): void {
+        if (this.count < 32) {
+            this.data[this.count] = v;
+            this.count = this.count + 1;
+        }
+    }
+
+    pub func outputs(): int {
+        return this.count - TAPS + 1;
+    }
+
+    pub func firAt(n: int): int {
+        var acc = 0;
+        for (k in 0..TAPS) {
+            acc = acc + coeff(k) * this.data[n + k];
+        }
+        return acc // 10;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from firfilter import (Signal);
+
+func load(): Signal {
+    let s = Signal();
+    for (i in 0..24) {
+        s.add(if (i % 4 < 2) { 100 } else { -100 });
+    }
+    return s;
+}
+
+func firRange(start: int, end: int): list[int] {
+    let s = load();
+    return [s.firAt(n) for n in start..end];
+}
+
+let outLen = load().outputs();
+let mid = outLen // 2;
+
+let h1 = Thread.spawnWith(func() => firRange(0, mid));
+let h2 = Thread.spawnWith(func() => firRange(mid, outLen));
+let parallel = h1.join() + h2.join();
+let serial = firRange(0, outLen);
+
+var same = parallel.length() == serial.length();
+for (i in 0..outLen) {
+    same = same and parallel[i] == serial[i];
+}
+println(i"output samples: {$ parallel.length() $}");
+println(i"first six: {$ parallel[:6] $}");
+println(i"matches serial: {$ same $}");
+@@@END
+
+@@@ROW 24242169-46ea-5ffb-860a-64d9643cad57
+@@@LOUP_TOPIC named stage list with per-stage debug trace
+@@@CHECK run
+@@@INSTRUCTION
+Build a small extensible text-normalization pipeline for a speech-to-text post-processor where each stage is a named function. In debug mode the runner should print the stage name and the output after each stage, so I can see where a token goes wrong.
+@@@EXPLANATION
+Representing stages as `list[(string, fn(list[string]): list[string])]` makes the pipeline data: new stages are appended, and the runner can introspect names. The runner is a `reduce` over the stage list, threading the token list through; when `debug` is on, the lambda prints the stage name and the intermediate result before returning it. Each stage itself is a `map` or `filter` call, so stages stay one-liners. The program runs the pipeline on one utterance with tracing on.
+@@@CODE
+@mode(host.scripted)
+
+let stages: list[(string, fn(list[string]): list[string])] = [
+    ("lowercase", func(ts: list[string]): list[string] { return ts.map(func(t: string) => t.toLowerCase()); }),
+    ("drop-fillers", func(ts: list[string]): list[string] {
+        return ts.filter(func(t: string) => not ["um", "uh", "er"].contains(t));
+    }),
+    ("numbers", func(ts: list[string]): list[string] {
+        return ts.map(func(t: string): string {
+            return match t { "one" => "1", "two" => "2", "three" => "3", _ => t };
+        });
+    }),
+    ("dedupe-repeats", func(ts: list[string]): list[string] {
+        return [ts[i] for i in 0..ts.length() if i == 0 or ts[i] != ts[i - 1]];
+    }),
+];
+
+func run(tokens: list[string], debug: bool): list[string] {
+    return stages.reduce(tokens, func(ts: list[string], stage: (string, fn(list[string]): list[string])): list[string] {
+        let (name, step) = stage;
+        let out = step(ts);
+        if (debug) {
+            println(i"  {$ name $}: {$ out.join(" ") $}");
+        }
+        return out;
+    });
+}
+
+let heard = "Um I need need TWO uh tickets for for three people".split(" ");
+let result = run(heard, true);
+println(i"final: {$ result.join(" ") $}");
+@@@END
+
+@@@ROW 2e492fd3-ea9f-5114-8fb5-d1f89b236281
+@@@LOUP_TOPIC associative folds (XOR checksum) split across threads
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a checksum module for our software-update library. Show a low-level example where a byte-wise XOR-and-rotate checksum is computed with `fold`, and explain which checksums can be parallelized across threads by folding chunks and combining the partials.
+@@@EXPLANATION
+A fold can be split across threads only when its combining step is associative and the partial results can be merged. Plain XOR qualifies: XOR-ing chunk checksums equals the checksum of the whole. A checksum that rotates the accumulator before mixing each byte depends on position, so it must be computed sequentially (or with extra bookkeeping per chunk). The program computes both with `fold`, parallelizes the XOR version over four threads, and shows the parallel result matches while noting that the rotating one is kept serial.
+@@@CODE
+@mode(host.scripted)
+
+let image: list[int] = [((i * 151) + (i >> 3)) & 0xFF for i in 0..4000];
+
+func xorSum(bytes: list[int]): int {
+    return bytes.fold(0, func(acc: int, b: int) => acc ^ b);
+}
+
+func rotSum(bytes: list[int]): int {
+    return bytes.fold(0, func(acc: int, b: int) => (((acc << 1) | (acc >> 15)) & 0xFFFF) ^ b);
+}
+
+let parts = 4;
+let size = image.length() // parts;
+let handles = [k for k in 0..parts].map(
+    func(k: int) => Thread.spawnWith(func() => xorSum(image[k * size:(k + 1) * size]))
+);
+let parallelXor = handles.map(func(h: ThreadHandle[int]) => h.join()).fold(0, func(acc: int, x: int) => acc ^ x);
+
+println(i"xor serial={$ xorSum(image) $} parallel={$ parallelXor $}");
+println(i"rotating checksum (order-dependent, serial only) = {$ rotSum(image) $}");
+@@@END
+
+@@@ROW 4f4eddc5-29b6-59cb-8b3e-e6f5818cdefa
+@@@LOUP_TOPIC all/any validation of a device address table
+@@@LIB_NAME i2ctable
+@@@CHECK run
+@@@INSTRUCTION
+Show a concise way to validate the I2C address table of a sensor board: every address must be a 7-bit value outside the reserved ranges 0x00-0x07 and 0x78-0x7F, and no address may appear twice.
+@@@EXPLANATION
+The range rule is a single "every address is usable" check with a compound predicate, and duplicate detection uses a 128-bit seen-set held in two `int` words, so there is no nested loop and no growing list. `check` walks the table once and returns at the first rule that fails, and the board reports a `TableCheck` enum rather than text. The table is a `unique class` over a fixed `buffer[int, 16]` in a `@mode(portable)` library, the code the board firmware runs at start-up (§1-2.4.7); the host harness validates a good table and two bad ones and prints which rule failed.
+@@@LIB
+@mode(portable)
+
+pub enum TableCheck {
+    Valid;
+    ReservedAddress(addr: int),
+    Duplicate(addr: int),
+}
+
+pub func usable(a: int): bool {
+    return a >= 0x08 and a <= 0x77;
+}
+
+pub unique class AddressTable {
+    var addrs: buffer[int, 16];
+    pub var count: int = 0;
+
+    new() {}
+
+    pub modifier func add(a: int): void {
+        if (this.count < 16) {
+            this.addrs[this.count] = a;
+            this.count = this.count + 1;
+        }
+    }
+
+    pub func check(): TableCheck {
+        var seenLow = 0;
+        var seenHigh = 0;
+        for (i in 0..this.count) {
+            let a = this.addrs[i];
+            if (not usable(a)) {
+                return TableCheck.ReservedAddress(addr = a);
+            }
+            let bit = 1 << (a % 64);
+            let already = if (a < 64) { (seenLow & bit) != 0 } else { (seenHigh & bit) != 0 };
+            if (already) {
+                return TableCheck.Duplicate(addr = a);
+            }
+            if (a < 64) {
+                seenLow = seenLow | bit;
+            } else {
+                seenHigh = seenHigh | bit;
+            }
+        }
+        return TableCheck.Valid;
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from i2ctable import (TableCheck, AddressTable);
+
+for (addrs in [[0x48, 0x1D, 0x76], [0x48, 0x03, 0x7A], [0x48, 0x1D, 0x48]]) {
+    let table = AddressTable();
+    for (a in addrs) {
+        table.add(a);
+    }
+    let verdict = match table.check() {
+        Valid => "ok",
+        ReservedAddress(a) => i"reserved or out-of-range address {$ a $}",
+        Duplicate(a) => i"address {$ a $} appears twice",
+    };
+    println(i"{$ addrs $}: {$ verdict $}");
+}
+@@@END
+
+@@@ROW 5ad937b7-4516-50e7-95ab-f04aadf18493
+@@@LOUP_TOPIC refactoring statistics loops into reduce/map
+@@@CHECK run
+@@@INSTRUCTION
+Show how a statistics helper in a reusable Loup module could be refactored from three hand-written loops (mean, variance, values above mean) to high-level combinators, keeping the public function signatures unchanged.
+@@@EXPLANATION
+Mean is a `reduce` divided by the count; variance is a `map` to squared deviations and another `reduce`; "values above the mean" is a `filter`. Each loop disappears into one named method call, and the functions keep their signatures, so callers do not change. Converting the integer count with `as float` is required because Loup does not mix `int` and `float` in arithmetic (`E_NUMERIC_TYPE_MISMATCH`, §1-5.1). The program runs the old and new versions side by side.
+@@@CODE
+@mode(host.scripted)
+
+func meanLoop(xs: list[float]): float {
+    var s = 0.0;
+    for (x in xs) {
+        s = s + x;
+    }
+    return s / xs.length() as float;
+}
+
+func mean(xs: list[float]): float {
+    return xs.reduce(0.0, func(s: float, x: float) => s + x) / xs.length() as float;
+}
+
+func variance(xs: list[float]): float {
+    let m = mean(xs);
+    return xs.map(func(x: float) => (x - m) * (x - m)).reduce(
+        0.0,
+        func(s: float, d: float) => s + d
+    ) / xs.length() as float;
+}
+
+func aboveMean(xs: list[float]): list[float] {
+    let m = mean(xs);
+    return xs.filter(func(x: float) => x > m);
+}
+
+let times = [12.5, 9.0, 14.0, 11.5, 13.5];
+println(i"mean loop={$ meanLoop(times) $} combinator={$ mean(times) $}");
+println(i"variance={$ variance(times) $}");
+println(i"above mean={$ aboveMean(times) $}");
+@@@END
+
+@@@ROW 6d261f28-4b62-5dc5-b051-da2849d883e8
+@@@LOUP_TOPIC fold with carried state to fill Option gaps
+@@@LIB_NAME soilprobe
+@@@CHECK run
+@@@INSTRUCTION
+A soil-moisture probe drops readings now and then, which arrive as `None`. Show a robust way to handle the gaps: carry the last good value forward with a fold, count how many readings were filled, and refuse to start if the very first reading is missing.
+@@@EXPLANATION
+Each reading is an `Option[int]`, so absence is part of the type and cannot be mistaken for zero (§1-9.3). The probe's gap filler is a pure step function over `(lastGood, filled)`: on `Some(v)` it records `v`; on `None` it repeats the last good value and counts the fill. Because a fold needs a starting value, `seed` matches the first reading explicitly and returns a typed `GapError` instead of inventing one. Both are a `@mode(portable)` library compiled into the probe firmware, where `fillStep` runs once per reading (§1-2.4.7); the host harness folds recorded series through the same step, collecting the filled values, and shows one series with gaps and one that starts with a gap.
+@@@LIB
+@mode(portable)
+
+pub enum GapError {
+    FirstReadingMissing;
+}
+
+pub func seed(first: Option[int]): Result[int, GapError] {
+    return match first {
+        Some(v) => Ok(v),
+        None => Err(GapError.FirstReadingMissing),
+    };
+}
+
+## (lastGood, filled) after one reading.
+pub func fillStep(st: (int, int), r: Option[int]): (int, int) {
+    let (last, n) = st;
+    return match r {
+        Some(v) => (v, n),
+        None => (last, n + 1),
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from soilprobe import (GapError, seed, fillStep);
+
+func fillGaps(readings: list[Option[int]]): void {
+    match seed(readings[0]) {
+        Err(GapError.FirstReadingMissing) => println("rejected: first reading missing; no value to carry forward"),
+        Ok(first) => {
+            let (st, values) = readings.fold(((first, 0), []),
+                func(acc: ((int, int), list[int]), r: Option[int]): ((int, int), list[int]) {
+                let next = fillStep(acc.0, r);
+                return (next, acc.1 + [next.0]);
+            });
+            println(i"filled {$ st.1 $}: {$ values $}");
+        },
+    }
+}
+
+fillGaps([Some(41), Some(42), None, Some(40), None, None, Some(39)]);
+fillGaps([None, Some(30)]);
+@@@END
+
+@@@ROW 7da5178e-cd8b-5fb4-8e99-5f551342e48a
+@@@LOUP_TOPIC wrapping a windowed reduction in a reusable helper
+@@@CHECK run
+@@@INSTRUCTION
+Wrap a sliding-window sum into a one-line helper, `windowSums(xs, k)`, for a pedometer that reports steps per 3-minute window from per-minute counts. Keep it concise and make it return an empty list when k is larger than the data.
+@@@EXPLANATION
+A comprehension over the valid start positions `0..xs.length() - k + 1` with a `reduce` over each slice expresses the whole thing in one expression (§1-5.2, §1-5.3). When `k` exceeds the length, the range start is not below its end, so the loop visits nothing and the result is empty with no special case needed. Wrapping it in a named helper lets the caller think in windows rather than indexes. The program prints the window sums and the busiest window.
+@@@CODE
+@mode(host.scripted)
+
+func windowSums(xs: list[int], k: int): list[int] {
+    return [xs[i:i + k].reduce(0, func(a: int, b: int) => a + b) for i in 0..xs.length() - k + 1];
+}
+
+let perMinute = [80, 95, 102, 0, 0, 12, 110, 118, 121, 40];
+let sums = windowSums(perMinute, 3);
+println(i"3-minute windows: {$ sums $}");
+
+let best = [i for i in 0..sums.length()].reduce(0, func(b: int, i: int) => if (sums[i] > sums[b]) { i } else { b });
+println(i"busiest window starts at minute {$ best $} with {$ sums[best] $} steps");
+println(i"k too large: {$ windowSums(perMinute, 20) $}");
+@@@END
+
+@@@ROW 7e5254c7-414f-58b9-b7c9-2e1538d5a710
+@@@LOUP_TOPIC rule list mapped over form fields to collect errors
+@@@CHECK run
+@@@INSTRUCTION
+Show a robust validator for a web form submission (a list of `(field, value)` pairs) that applies per-field rules and returns all errors at once, so the user isn't sent back once per mistake. Unknown fields should be reported too, not ignored.
+@@@EXPLANATION
+The rules live in a `dict[string, fn(string): Option[string]]`, one checker per field returning `Some(message)` on failure. Validation is a `map` over the submitted pairs that looks up the rule with `get` (unknown fields become their own error instead of a `KeyError`) followed by a `reduce` that keeps the message of each failure (§1-4.1.5). Required fields that were not submitted at all are found with a second `filter` over the rule names. The program validates one good and one bad submission.
+@@@CODE
+@mode(host.scripted)
+
+let rules: dict[string, fn(string): Option[string]] = {
+    "email": func(v: string) => if (v.contains("@") and v.contains(".")) {
+        None
+    } else {
+        Some("email: not an address")
+    },
+    "age": func(v: string) => if (v.length() > 0 and v.toInt() >= 13 and v.toInt() < 130) {
+        None
+    } else {
+        Some("age: must be 13-129")
+    },
+    "name": func(v: string) => if (v.trim().length() > 0) { None } else { Some("name: required") },
+};
+
+func validate(form: list[(string, string)]): list[string] {
+    let fieldErrors = form
+        .map(func(kv: (string, string)): Option[string] {
+            return match rules.get(kv.0) {
+                Some(check) => check(kv.1),
+                None => Some(i"{$ kv.0 $}: unknown field"),
+            };
+        })
+        .reduce([], func(acc: list[string], e: Option[string]): list[string] {
+            return match e {
+                Some(msg) => acc + [msg],
+                None => acc,
+            };
+        });
+    let sent = form.map(func(kv: (string, string)) => kv.0);
+    let missing = rules
+        .keys()
+        .filter(func(k: string) => not sent.contains(k))
+        .map(func(k: string) => i"{$ k $}: missing");
+    return fieldErrors + missing;
+}
+
+let good = [("name", "Ada"), ("email", "ada@example.org"), ("age", "36")];
+let bad = [("email", "ada-at-example"), ("age", "7"), ("coupon", "FREE")];
+for (form in [good, bad]) {
+    let errors = validate(form);
+    println(if (errors.length() == 0) { "valid" } else { errors.join("; ") });
+}
+@@@END
+
+@@@ROW 87a7b7c6-d115-590d-a831-b6595e623291
+@@@LOUP_TOPIC map with match to translate keypad events declaratively
+@@@LIB_NAME keypad
+@@@CHECK run
+@@@INSTRUCTION
+Implement, declaratively, the event handling of a keypad on a door-lock board: a list of key presses (`1`..`9`, `*` clear, `#` enter) should become the list of LED patterns to show, and a fold should rebuild the entered codes. No index loops.
+@@@EXPLANATION
+Translating each key independently is a pure function whose body is a `match` on the key code (§1-9.4), with a `_` arm because a `match` on integers is not checked for exhaustiveness; it returns an `Led` enum the LED driver understands. Rebuilding the code depends on order and state, so it is a step function over `(pending, completed)` that appends digits, resets on `*`, and publishes the finished code on `#`. Both are the lock's own code, a `@mode(portable)` library working on byte codes rather than strings (§1-2.4.7). The host harness feeds a recorded key sequence through them with `map` and `fold`, which is how the logic is tested before it runs on the board.
+@@@LIB
+@mode(portable)
+
+pub let KEY_CLEAR = 42;
+pub let KEY_ENTER = 35;
+
+pub enum Led {
+    Amber;
+    RedBlink;
+    GreenFlash;
+    RedSolid;
+}
+
+pub func isDigit(key: int): bool {
+    return key >= 48 and key <= 57;
+}
+
+pub func ledFor(key: int): Led {
+    return match key {
+        42 => Led.RedBlink,
+        35 => Led.GreenFlash,
+        _ => if (isDigit(key)) { Led.Amber } else { Led.RedSolid },
+    };
+}
+
+## (pending code, completed code or -1) after one key.
+pub func entryStep(st: (int, int), key: int): (int, int) {
+    let (pending, _) = st;
+    if (key == KEY_CLEAR) {
+        return (0, -1);
+    }
+    if (key == KEY_ENTER) {
+        return (0, pending);
+    }
+    if (isDigit(key)) {
+        return (pending * 10 + (key - 48), -1);
+    }
+    return (pending, -1);
+}
+@@@CODE
+@mode(host.scripted)
+
+from keypad import (Led, ledFor, entryStep);
+
+let pressed = "12*47#9x3#";
+let keys: list[int] = [pressed.byteAt(i) for i in 0..pressed.length()];
+
+let leds = keys.map(func(k: int) => ledFor(k));
+
+let (_, codes) = keys.fold(((0, -1), []), func(acc: ((int, int), list[int]), k: int): ((int, int), list[int]) {
+    let next = entryStep(acc.0, k);
+    let done: list[int] = if (next.1 >= 0) { acc.1 + [next.1] } else { acc.1 };
+    return (next, done);
+});
+
+println(i"leds:  {$ leds $}");
+println(i"codes: {$ codes $}");
+@@@END
+
+@@@ROW 8fad78ec-8328-5ef1-b036-4c2d78d639b8
+@@@LOUP_TOPIC recursive map/join serialization of nested data
+@@@CHECK run
+@@@INSTRUCTION
+In a library that exports a bookstore catalog, show a declarative JSON serializer for `list[Book]` where each book has a list of authors: nested lists should be rendered with nested `map`/`join`, with string escaping for quotes.
+@@@EXPLANATION
+JSON for a list is `"[" + items.map(render).join(",") + "]"`, and the same shape applies one level down for each book's authors, so the serializer is a few `map`/`join` calls nested inside each other rather than a loop with comma bookkeeping. Escaping lives in one helper that replaces backslashes first and then quotes, so every string goes through it. Loup has richer data serialization in Vol 4 (§4-1); this program shows the combinator technique on its own.
+@@@CODE
+@mode(host.scripted)
+
+struct Book {
+    title: string;
+    authors: list[string];
+    year: int;
+}
+
+func jsonString(s: string): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+}
+
+let Q = "\"";
+
+func bookJson(b: Book): string {
+    let authors = "[" + b.authors.map(jsonString).join(",") + "]";
+    return i"{{$ Q $}title{$ Q $}:{$ jsonString(b.title) $},{$ Q $}"
+        + i"authors{$ Q $}:{$ authors $},{$ Q $}year{$ Q $}:{$ b.year $}}";
+}
+
+func catalogJson(books: list[Book]): string {
+    return "[" + books.map(bookJson).join(",") + "]";
+}
+
+let books = [
+    Book(title = "The \"Pragmatic\" Shelf", authors = ["A. Hunt", "D. Thomas"], year = 1999),
+    Book(title = "Structure", authors = ["H. Abelson", "G. Sussman", "J. Sussman"], year = 1985),
+    Book(title = "Anonymous Notes", authors = [], year = 2024),
+];
+
+println(catalogJson(books));
+@@@END
+
+@@@ROW 924bc822-d753-5330-a5a3-fa2f0cf8eeed
+@@@LOUP_TOPIC closures over rate tables in a pricing pipeline
+@@@CHECK run
+@@@INSTRUCTION
+Design a high-level pricing step for a production checkout service: line items get a per-category tax rate and an optional coupon applied, and the result must show subtotal, tax and total. Show how closures built from configuration keep the map/reduce code free of lookups.
+@@@EXPLANATION
+Building the per-item pricing function once from the configuration (`makePricer(rates, coupon)`) moves all table lookups and coupon logic into a closure, so the pipeline itself is just `items.map(pricer)` and two `reduce` calls. The closure captures the rate table and coupon, which stay alive as long as the pricer does (§1-7.3). Prices are kept in integer cents and rounded once per line to avoid float drift in totals. The program prices a cart with and without a coupon.
+@@@CODE
+@mode(host.scripted)
+
+struct Item {
+    name: string;
+    category: string;
+    cents: int;
+}
+
+func makePricer(rates: dict[string, int], couponPct: int): fn(Item): (int, int) {
+    return func(it: Item): (int, int) {
+        let discounted = it.cents * (100 - couponPct) // 100;
+        let tax = discounted * (rates.get(it.category) ?? 0) // 1000;
+        return (discounted, tax);
+    };
+}
+
+let taxRates = {"food": 70, "books": 0, "electronics": 200};
+let cart = [
+    Item(name = "coffee", category = "food", cents = 1299),
+    Item(name = "novel", category = "books", cents = 1850),
+    Item(name = "earbuds", category = "electronics", cents = 4999),
+];
+
+for (coupon in [0, 15]) {
+    let lines = cart.map(makePricer(taxRates, coupon));
+    let subtotal = lines.reduce(0, func(s: int, l: (int, int)) => s + l.0);
+    let tax = lines.reduce(0, func(s: int, l: (int, int)) => s + l.1);
+    println(i"coupon {$ coupon $}%: subtotal {$ subtotal $}c tax {$ tax $}c total {$ subtotal + tax $}c");
+}
+@@@END
+
+@@@ROW 9619baf6-4081-5f6a-b892-95cfae1aa5b9
+@@@LOUP_TOPIC flattening nested loops into a combinator chain
+@@@CHECK run
+@@@INSTRUCTION
+Code review example, please: a teammate's release-notes script has three nested loops (over repos, then PRs, then labels) to collect titles of merged PRs labelled `feature`. Show the concise combinator version a reviewer might suggest, and confirm it returns the same titles.
+@@@EXPLANATION
+Nested loops that only filter and collect become a flattening comprehension plus `filter` and `map`: `[pr for repo in repos for pr in repo.prs]` flattens repos into PRs (§1-5.2), `filter` keeps merged ones carrying the label, and `map` takes the titles. The checks that were hidden in loop bodies become named predicates. The program runs the nested version and the chain and compares their output.
+@@@CODE
+@mode(host.scripted)
+
+struct PR {
+    title: string;
+    merged: bool;
+    labels: list[string];
+}
+
+struct Repo {
+    name: string;
+    prs: list[PR];
+}
+
+let repos = [
+    Repo(
+        name = "api",
+        prs = [
+            PR(title = "Add search", merged = true, labels = ["feature"]),
+            PR(title = "Fix typo", merged = true, labels = ["docs"])
+        ]
+    ),
+    Repo(
+        name = "web",
+        prs = [
+            PR(title = "Dark mode", merged = false, labels = ["feature"]),
+            PR(title = "Export CSV", merged = true, labels = ["feature", "ux"])
+        ]
+    ),
+];
+
+var nested: list[string] = [];
+for (repo in repos) {
+    for (pr in repo.prs) {
+        if (pr.merged) {
+            for (label in pr.labels) {
+                if (label == "feature") {
+                    nested.push(pr.title);
+                }
+            }
+        }
+    }
+}
+
+let chained = [pr for repo in repos for pr in repo.prs]
+    .filter(func(pr: PR) => pr.merged and pr.labels.contains("feature"))
+    .map(func(pr: PR) => pr.title);
+
+println(i"nested:  {$ nested $}");
+println(i"chained: {$ chained $}");
+println(i"same: {$ nested.join("|") == chained.join("|") $}");
+@@@END
+
+@@@ROW 9b5ec62b-672b-568e-85d4-16fe968f27b7
+@@@LOUP_TOPIC per-thread map returning Result values
+@@@CHECK run
+@@@INSTRUCTION
+Show an example of handling failures in a multi-threaded batch: three threads each convert a batch of temperature strings to Kelvin with `map`, but one batch has a garbage value. Each thread should return a `Result` so the coordinator can report the bad batch and still use the good ones.
+@@@EXPLANATION
+A thread's closure can return any value, including `Result[list[float], string]`, so a failure becomes data that travels back through `join()` instead of an exception crossing threads. Inside the thread, the conversion maps each string to `Result` and then folds: the first `Err` wins, otherwise the values are collected. The coordinator `match`es each handle's result and keeps the good batches. The program prints which batch failed and the combined good readings.
+@@@CODE
+@mode(host.scripted)
+
+func toKelvin(s: string): Result[float, string] {
+    let t = s.trim();
+    if (t.length() == 0 or not t.chars().all(func(c: string) => "0123456789.-".contains(c))) {
+        return Err(i"bad reading '{$ s $}'");
+    }
+    return Ok(t.toFloat() + 273.15);
+}
+
+func convertBatch(batch: list[string]): Result[list[float], string] {
+    return batch.map(toKelvin).reduce(Ok([]),
+        func(acc: Result[list[float], string], r: Result[float, string]): Result[list[float], string] {
+        return match acc {
+            Err(_) => acc,
+            Ok(done) => match r {
+                Ok(k) => Ok(done + [k]),
+                Err(e) => Err(e),
+            },
+        };
+    });
+}
+
+let batches = [["21.5", "22.0"], ["19.0", "n/a", "18.5"], ["-3.5", "0"]];
+let handles = batches.map(func(b: list[string]) => Thread.spawnWith(func() => convertBatch(b)));
+
+var good: list[float] = [];
+for (i in 0..handles.length()) {
+    match handles[i].join() {
+        Ok(values) => { good = good + values; },
+        Err(why) => println(i"batch {$ i $} failed: {$ why $}"),
+    }
+}
+println(i"good readings (K): {$ good $}");
+@@@END
+
+@@@ROW a559ef1e-d715-5a3d-bcbc-4a5b8b89c22a
+@@@LOUP_TOPIC imperative retry loop feeding combinators in async code
+@@@CHECK run
+@@@INSTRUCTION
+Show an async backup-verification task where the imperative part (retrying each flaky checksum request up to three times) is a plain loop, and the reporting part (which files failed, total bytes verified) is done with map/filter/reduce afterwards.
+@@@EXPLANATION
+Retries are control flow with state (attempt counts, `break` on success), which reads best as a `while` loop inside the `async func`; `await` cannot appear inside an ordinary lambda anyway. The loop produces one plain record per file, and from there the reporting is pure data shaping with `filter`, `map` and `reduce`. Splitting the job this way keeps each half in its natural style. The program verifies five files, one of which never succeeds.
+@@@CODE
+@mode(host.scripted)
+
+struct Check {
+    file: string;
+    bytes: int;
+    ok: bool;
+    attempts: int;
+}
+
+var calls: dict[string, int] = {};
+
+async func checksumMatches(file: string): Task[bool] {
+    let n = (calls.get(file) ?? 0) + 1;
+    calls[file] = n;
+    return match file {
+        "db.dump" => n >= 3,
+        "photos.tar" => false,
+        _ => true,
+    };
+}
+
+async func verify(files: list[(string, int)]): Task[list[Check]] {
+    var results: list[Check] = [];
+    for ((file, bytes) in files) {
+        var attempts = 0;
+        var ok = false;
+        while (attempts < 3 and not ok) {
+            attempts = attempts + 1;
+            ok = await checksumMatches(file);
+        }
+        results.push(Check(file = file, bytes = bytes, ok = ok, attempts = attempts));
+    }
+    return results;
+}
+
+let files = [("db.dump", 5000), ("photos.tar", 90000), ("notes.md", 12), ("site.zip", 3000), ("keys.gpg", 4)];
+let checks = await verify(files);
+let failed = checks.filter(func(c: Check) => not c.ok).map(func(c: Check) => c.file);
+let verified = checks.filter(func(c: Check) => c.ok).reduce(0, func(s: int, c: Check) => s + c.bytes);
+let retried = checks.filter(func(c: Check) => c.attempts > 1).map(func(c: Check) => i"{$ c.file $}x{$ c.attempts $}");
+println(i"failed: {$ failed $}");
+println(i"verified bytes: {$ verified $}, retried: {$ retried $}");
+@@@END
+
+@@@ROW ae4d6430-142d-5c0a-8ddf-5b4d7188b579
+@@@LOUP_TOPIC chunked summaries with an associative combine to bound working memory
+@@@LIB_NAME seismic
+@@@CHECK run
+@@@INSTRUCTION
+A seismic sensor node stores 30,000 samples but can only afford to transform 1,000 at a time. Show how to wrap a map/reduce computation (peak absolute amplitude and RMS) so it processes fixed-size chunks and still produces exact whole-series results.
+@@@EXPLANATION
+Processing in chunks bounds the working set: the node fills one fixed `buffer[int, 1000]` at a time, `summarize` reduces it to a small `Summary` (peak, sum of squares, count), and only that summary crosses chunk boundaries. Peak combines with "larger of" and the sums with `+`, both associative, so the chunked answer is exact; RMS is computed once at the end from the combined sums. `Chunk`, `Summary` and `combine` are a `@mode(portable)` library compiled into the node firmware (§1-2.4.7). The host harness slices the recorded series (slice bounds are clamped, §1-5.3, so the last chunk needs no special case), folds the chunk summaries with `reduce`, and checks the result against a whole-list `map`/`reduce` computation.
+@@@LIB
+@mode(portable)
+
+pub let CHUNK = 1000;
+
+pub struct Summary {
+    pub peak: int;
+    pub sumSquares: int;
+    pub count: int;
+}
+
+pub func combine(a: Summary, b: Summary): Summary {
+    let peak = if (a.peak > b.peak) { a.peak } else { b.peak };
+    return Summary(peak = peak, sumSquares = a.sumSquares + b.sumSquares, count = a.count + b.count);
+}
+
+pub unique class Chunk {
+    var data: buffer[int, 1000];
+    pub var count: int = 0;
+
+    new() {}
+
+    pub modifier func reset(): void {
+        this.count = 0;
+    }
+
+    pub modifier func add(v: int): void {
+        if (this.count < CHUNK) {
+            this.data[this.count] = v;
+            this.count = this.count + 1;
+        }
+    }
+
+    pub func summarize(): Summary {
+        var peak = 0;
+        var sq = 0;
+        for (i in 0..this.count) {
+            let v = this.data[i];
+            let a = if (v < 0) { -v } else { v };
+            if (a > peak) {
+                peak = a;
+            }
+            sq = sq + v * v;
+        }
+        return Summary(peak = peak, sumSquares = sq, count = this.count);
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from core.math import (sqrt);
+from seismic import (CHUNK, Summary, combine, Chunk);
+
+let series: list[int] = [(((i * 7907) % 2001) - 1000) for i in 0..30000];
+let chunk = Chunk();
+
+func chunkSummary(start: int): Summary {
+    chunk.reset();
+    for (v in series[start:start + CHUNK]) {
+        chunk.add(v);
+    }
+    return chunk.summarize();
+}
+
+let starts: list[int] = [c * CHUNK for c in 0..(series.length() + CHUNK - 1) // CHUNK];
+let total = starts.reduce(
+    Summary(peak = 0, sumSquares = 0, count = 0),
+    func(acc: Summary, s: int) => combine(acc, chunkSummary(s))
+);
+
+let wholePeak = series
+    .map(func(v: int) => if (v < 0) { -v } else { v })
+    .reduce(0, func(m: int, a: int) => if (a > m) { a } else { m });
+let wholeSq = series.reduce(0, func(s: int, v: int) => s + v * v);
+
+println(i"chunks: {$ starts.length() $}, samples: {$ total.count $}");
+println(i"peak={$ total.peak $} rms={$ sqrt(total.sumSquares as float / total.count as float) $}");
+println(i"matches whole-list result: {$ total.peak == wholePeak and total.sumSquares == wholeSq $}");
+@@@END
+
+@@@ROW aff6d8be-d469-5986-9877-f565d5ca23f6
+@@@LOUP_TOPIC interlock checks as named conditions evaluated with combinators
+@@@LIB_NAME lasercutter
+@@@CHECK run
+@@@INSTRUCTION
+Design the start-up interlock check for a laser cutter controller: lid closed, coolant flowing, extraction fan running, emergency stop released. The controller must refuse to fire if any interlock fails and must list every failing one on the display. Show it with combinators.
+@@@EXPLANATION
+Safety logic benefits from being data: each interlock is an `Interlock` enum variant, and `holds` is one exhaustive `match` (§1-9.4), so adding an interlock without a rule does not compile and the rules can be reviewed line by line. The controller code is a `@mode(portable)` library, compiled into the cutter firmware and into this host harness (§1-2.4.7), and `holds` takes the machine state as a read-only parameter, so a check cannot change it while being evaluated (§3-2.4.9). On the harness side the combinators do the reporting: `all` gives the go/no-go answer, and `filter` plus `map` produce the name of every failing interlock, so the operator never sees just "fault".
+@@@LIB
+@mode(portable)
+
+pub struct Machine {
+    pub lidClosed: bool;
+    pub coolantCentiLpm: int;
+    pub fanRpm: int;
+    pub estopPressed: bool;
+}
+
+pub enum Interlock {
+    LidClosed;
+    CoolantFlowing;
+    ExtractionRunning;
+    EStopReleased;
+}
+
+pub func holds(il: Interlock, m: Machine): bool {
+    return match il {
+        LidClosed => m.lidClosed,
+        CoolantFlowing => m.coolantCentiLpm >= 150,
+        ExtractionRunning => m.fanRpm >= 1200,
+        EStopReleased => not m.estopPressed,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from lasercutter import (Machine, Interlock, holds);
+
+let interlocks = [Interlock.LidClosed, Interlock.CoolantFlowing, Interlock.ExtractionRunning, Interlock.EStopReleased];
+
+func report(m: Machine): string {
+    let ok = interlocks.all(func(il: Interlock) => holds(il, m));
+    if (ok) {
+        return "READY TO FIRE";
+    }
+    let failing = interlocks
+        .filter(func(il: Interlock): bool { return not holds(il, m); })
+        .map(func(il: Interlock) => i"{$ il $}");
+    return i"LOCKED OUT: {$ failing.join(", ") $}";
+}
+
+println(report(Machine(lidClosed = true, coolantCentiLpm = 200, fanRpm = 1500, estopPressed = false)));
+println(report(Machine(lidClosed = false, coolantCentiLpm = 40, fanRpm = 1500, estopPressed = true)));
+@@@END
+
+@@@ROW c4ff3650-f295-5ce9-9246-6998a669fdf9
+@@@LOUP_TOPIC thread-returned serialized lines merged in order
+@@@CHECK run
+@@@INSTRUCTION
+Show how a disk-usage CLI can serialize its per-directory report on several threads safely: each thread formats its directories as aligned `size  path` lines with `map`, and the main thread prints them in the original order.
+@@@EXPLANATION
+Each worker gets its own slice of the directory list, which is a value copy, and returns a `list[string]` built with `map`; nothing is shared and no lock is needed, which is what `Thread.spawnWith` requires of captured values (§2-1.8.1). Joining the handles in creation order and concatenating with `+` restores the original order regardless of which thread finished first. Padding is a small helper using `repeat`. The program formats six directories on two threads.
+@@@CODE
+@mode(host.scripted)
+
+func human(kb: int): string {
+    return if (kb >= 1048576) {
+        i"{$ kb // 1048576 $}G"
+    } else if (kb >= 1024) {
+        i"{$ kb // 1024 $}M"
+    } else {
+        i"{$ kb $}K"
+    };
+}
+
+func line(entry: (string, int)): string {
+    let size = human(entry.1);
+    return " ".repeat(6 - size.length()) + size + "  " + entry.0;
+}
+
+let dirs = [
+    ("/var/log", 524288),
+    ("/home/ana", 3145728),
+    ("/tmp", 812),
+    ("/opt/tools", 20480),
+    ("/srv/www", 98304),
+    ("/etc", 6000)
+];
+let half = dirs.length() // 2;
+let parts = [dirs[:half], dirs[half:]];
+
+let handles = parts.map(func(part: list[(string, int)]) => Thread.spawnWith(func() => part.map(line)));
+let report = handles.reduce([], func(all: list[string], h: ThreadHandle[list[string]]) => all + h.join());
+
+for (l in report) {
+    println(l);
+}
+@@@END

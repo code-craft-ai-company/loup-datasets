@@ -1,0 +1,2012 @@
+@@@ROW 61eea50e-29bb-528b-ac31-6143da60b4aa
+@@@LOUP_TOPIC spawnBlocking dispatch of blocking C work from async code
+@@@CHECK run
+@@@INSTRUCTION
+Our async thumbnail API receives bursts of 200 uploads, and each one needs a blocking C resize. How does keeping the C call behind `spawnBlocking`, while the async code only awaits results, help the service scale, and how should the dispatch loop be written so results come back in upload order?
+@@@EXPLANATION
+An `async func` that calls C directly holds its task for the whole C call; under a scheduler that interleaves tasks, every other request would wait behind it. Wrapping the C call in `spawnBlocking(func() => …)` moves the blocking work to the blocking pool and gives back a `Task[T]`, so the async layer stays a thin coordinator that only awaits (§2-1). Results are matched to uploads by keeping the tasks in a list in submission order and awaiting them in that order. The program dispatches six uploads this way and prints the resized sizes in order. `cResize` is the binding over `vips_thumb`; the dispatcher takes the resize function as a parameter, and this run passes a fake that stands in for the C library (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: vips_thumb works only on its arguments (libvips docs, Threading)")
+extern native "vips" func vips_thumb(w: int32, h: int32, max: int32): int64;
+
+# The binding: the C routine returns the new size packed as w << 32 | h.
+func cResize(w: int, h: int, maxSide: int): string {
+    let packed = vips_thumb(w as int32, h as int32, maxSide as int32) as int;
+    return i"{$ packed >> 32 $}x{$ packed & 0xFFFFFFFF $}";
+}
+
+# Stands in for libvips in this run.
+func fakeResize(w: int, h: int, maxSide: int): string {
+    let longest = if (w > h) { w } else { h };
+    return i"{$ w * maxSide / longest $}x{$ h * maxSide / longest $}";
+}
+
+async func handleBurst(resize: fn(int, int, int): string, uploads: list[tuple[int, int]]): Task[list[string]] {
+    var pending: list[Task[string]] = [];
+    for (u in uploads) {
+        pending.push(spawnBlocking(func() => resize(u.0, u.1, 256)));
+    }
+    var out: list[string] = [];
+    for (t in pending) {
+        out.push(await t);
+    }
+    return out;
+}
+
+async func main(): Task[void] {
+    let burst = [(4032, 3024), (1080, 1920), (800, 800), (6000, 4000), (300, 2000), (1024, 768)];
+    let sizes = await handleBurst(fakeResize, burst);
+    var i = 0;
+    for (s in sizes) {
+        println(i"upload {$ i $}: {$ s $}");
+        i = i + 1;
+    }
+}
+@@@END
+
+@@@ROW 6c38d157-eb37-57b1-a222-081f02d23536
+@@@LOUP_TOPIC opaque NativeHandle keeping C-owned data out of Loup memory
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+A satellite ground station keeps a 200 MB orbit-propagation table inside a C library and our Loup process runs in a 64 MB container. How does Loup's opaque `NativeHandle` help us design an API where the table never gets copied into Loup memory, and what should the Loup-facing class look like?
+@@@EXPLANATION
+A `NativeHandle` is one opaque pointer-sized value with no members and no operators: it can only be stored and passed back to `extern native` functions. That makes it the right design for C-owned data: the Loup object holds the handle and asks C small questions (a row count, one propagated position), getting back scalars, while the 200 MB stays in C memory. Nothing in the language lets Loup code reach through the handle and copy the table by accident. `OrbitTable` is that class over `orb_load`/`orb_rows`/`orb_altitude_km`; the report works on any `Orbits`, and this run passes a fake that stands in for the C library, keeping its table in module-level storage (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). Each query moves only a few numbers across.
+@@@CODE
+@mode(host.native)
+
+extern native "orbit" func orb_load(path: string): NativeHandle;
+extern native "orbit" func orb_rows(t: NativeHandle): int64;
+extern native "orbit" func orb_altitude_km(t: NativeHandle, sat: int32, minute: int32): float;
+
+interface Orbits {
+    func rows(): int;
+    func altitude(sat: int, minute: int): int;
+}
+
+# The binding: holds only the handle; every query returns a scalar.
+class OrbitTable implements Orbits {
+    let h: NativeHandle;
+
+    new(path: string) {
+        this.h = orb_load(path);
+    }
+
+    pub func rows(): int {
+        return orb_rows(this.h) as int;
+    }
+
+    pub func altitude(sat: int, minute: int): int {
+        return orb_altitude_km(this.h, sat as int32, minute as int32) as int;
+    }
+}
+
+# Stands in for the C library in this run; the table lives here, outside the Loup object.
+var cTables: list[list[int]] = [];
+var bytesReturned: int = 0;
+
+class FakeOrbitTable implements Orbits {
+    let slot: int;
+
+    new(rows: int) {
+        var t: list[int] = [];
+        for (r in 0..rows) {
+            t.push(400 + (r * 37) % 120);
+        }
+        cTables.push(t);
+        this.slot = cTables.length() - 1;
+    }
+
+    pub func rows(): int {
+        bytesReturned = bytesReturned + 8;
+        return cTables[this.slot].length();
+    }
+
+    pub func altitude(sat: int, minute: int): int {
+        bytesReturned = bytesReturned + 8;
+        let t = cTables[this.slot];
+        return t[(sat * 60 + minute) % t.length()];
+    }
+}
+
+func report(table: Orbits): void {
+    println(i"rows held on the C side: {$ table.rows() $}");
+    for (m in [0, 15, 30]) {
+        println(i"sat 7, minute {$ m $}: {$ table.altitude(7, m) $} km");
+    }
+}
+
+func main(): void {
+    report(FakeOrbitTable(100000));
+    println(i"bytes that crossed into Loup: {$ bytesReturned $}");
+}
+@@@END
+
+@@@ROW 6cc209ea-67a5-5d52-916e-c1f13589f94e
+@@@LOUP_TOPIC @unsafe("sendable:") claim for a read-only C config wrapper
+@@@CHECK run
+@@@INSTRUCTION
+I'm implementing a multi-threaded CLI that checks file signatures with a C verifier. The verifier's configuration object is built once, before any thread starts, and is only read afterwards, but `Thread.spawnWith` rejects my config class. How does Loup's `Sendable` check contribute to thread safety here, and what's the honest way to tell the compiler about my read-only object?
+@@@EXPLANATION
+Classes are never implicitly `Sendable` (§2-1.8.1), so capturing one in a thread closure is `E_NON_SENDABLE_CAPTURE`: the compiler cannot tell whether another thread might write it while workers read it. When safety rests on a protocol it cannot see, here "filled before any thread starts, never written afterwards", the class may declare `implements Sendable` with an `@unsafe("sendable: …")` assertion that states that protocol (§3-2.4.6). The claim is greppable, so a reviewer can verify that nothing writes the object after startup. The program builds the configuration, makes the claim, and shares the object with three verification threads. `cSigner` is the binding over the C verifier; `verify` takes it as a parameter, and this run passes a fake that stands in for the C library (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "sigv" func sig_signer(file: string): string;
+
+@unsafe("sendable: VerifierConfig is filled before any thread starts and never written afterwards")
+class VerifierConfig implements Sendable {
+    var trustedPrefixes: list[string] = [];
+
+    pub modifier func trust(prefix: string): void {
+        this.trustedPrefixes.push(prefix);
+    }
+
+    pub func isTrusted(signer: string): bool {
+        for (p in this.trustedPrefixes) {
+            if (signer.startsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+# The binding: the C verifier reports who signed the file.
+func cSigner(file: string): string {
+    return sig_signer(file);
+}
+
+# Stands in for the C verifier in this run.
+func fakeSigner(file: string): string {
+    let known: dict[string, string] = {
+        "app.bin": "CN=Release Key 3",
+        "plugin.so": "CN=Unknown",
+        "tool.exe": "CN=Ops Signing",
+    };
+    return known.get(file) ?? "CN=none";
+}
+
+func verify(cfg: VerifierConfig, signerOf: fn(string): string, file: string): string {
+    let signer = signerOf(file);
+    let verdict = if (cfg.isTrusted(signer)) {
+        "trusted"
+    } else {
+        "UNTRUSTED"
+    };
+    return i"{$ file $}: signed by {$ signer $} -> {$ verdict $}";
+}
+
+func main(): void {
+    let cfg = VerifierConfig();
+    safe {
+        cfg.trust("CN=Release");
+        cfg.trust("CN=Ops");
+    }
+    var hs: list[ThreadHandle[string]] = [];
+    for (f in ["app.bin", "plugin.so", "tool.exe"]) {
+        hs.push(Thread.spawnWith(func() => verify(cfg, fakeSigner, f)));
+    }
+    for (h in hs) {
+        println(h.join());
+    }
+}
+@@@END
+
+@@@ROW 70ed3e38-85bd-5bb0-b68e-658b9ce52bc4
+@@@LOUP_TOPIC per-request C contexts vs a global lock
+@@@CHECK run
+@@@INSTRUCTION
+In a high-concurrency web server, every request parses its body with a C JSON library. One design shares a single parser behind a global lock; the other gives each request its own parser context. How does Loup's threading model push you toward the scalable design, and how much lock traffic does the shared design generate for 1,000 requests?
+@@@EXPLANATION
+A C parser that is not thread-safe can only be shared through a lock, and then every request serializes on it: the lock is acquired once per request no matter how many cores exist. Loup's rules make the alternative natural: a context created inside a handler's own closure is never captured by another thread, so no `Sendable` claim and no lock is needed, and requests scale with the number of workers. The program counts lock acquisitions for the shared design with a `Mutex` and compares it with per-request contexts, which need none; both produce the same parse results. `cCountKeys` is the per-request binding (context created and freed inside the call); both designs take the parse function as a parameter, and this run passes a fake that stands in for the C parser (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "jparse" func jp_new(): NativeHandle;
+extern native "jparse" func jp_count_keys(ctx: NativeHandle, body: string): int32;
+extern native "jparse" func jp_free(ctx: NativeHandle): void;
+
+# The binding for the per-request design: a context created and freed inside the handler.
+func cCountKeys(body: string): int {
+    let ctx = jp_new();
+    let n = jp_count_keys(ctx, body) as int;
+    jp_free(ctx);
+    return n;
+}
+
+# Stands in for the C parser in this run: counts the top-level keys of a flat object.
+func fakeCountKeys(body: string): int {
+    return body.split(":").length() - 1;
+}
+
+let SHARED_PARSER: Mutex[int] = Mutex.new(0);
+
+func parseLocked(g: MutexGuard[int], parse: fn(string): int, body: string): int {
+    g.set(g.get() + 1);
+    return parse(body);
+}
+
+func sharedDesign(parse: fn(string): int, body: string): int {
+    return SHARED_PARSER.withLock(func(g: MutexGuard[int]) => parseLocked(g, parse, body));
+}
+
+func perRequestDesign(parse: fn(string): int, body: string): int {
+    return parse(body);                  # each call owns its own context: no lock
+}
+
+func main(): void {
+    let bodies = ["{\"a\":1}", "{\"a\":1,\"b\":2}", "{\"user\":\"x\",\"id\":7,\"tags\":3}"];
+    var sharedTotal = 0;
+    var localTotal = 0;
+    for (r in 0..1000) {
+        let body = bodies[r % bodies.length()];
+        sharedTotal = sharedTotal + sharedDesign(fakeCountKeys, body);
+        localTotal = localTotal + perRequestDesign(fakeCountKeys, body);
+    }
+    println(i"keys parsed: shared {$ sharedTotal $}, per-request {$ localTotal $}");
+    let sharedLocks = SHARED_PARSER.withLock(func(g: MutexGuard[int]) => g.get());
+    println(i"lock acquisitions: shared {$ sharedLocks $}, per-request 0");
+}
+@@@END
+
+@@@ROW 73dfb651-635d-5e3d-83fd-921c2d4a0314
+@@@LOUP_TOPIC freestanding index-range split with onstack partials
+@@@CHECK run
+@@@INSTRUCTION
+On a two-core RISC-V board, both cores run an additive checksum over different halves of a frame received by a C Ethernet driver. Explain how freestanding Loup supports splitting that low-level work by index range, and why each core should keep its partial result in its own frame-local storage.
+@@@EXPLANATION
+In `@mode(freestanding)` the frame is a fixed `buffer[uint8, N]`, and the split is purely arithmetic: core 0 covers indices `[0, N/2)`, core 1 covers `[N/2, N)`, so neither ever writes the other's range. Partial results must not live in a shared static: a plain local `buffer` in freestanding code is one static block per function, so `onstack` (or scalar locals, which are always in the frame) keeps each invocation's working state private (§3-3.17c). An additive checksum combines by one addition, so combining the halves happens once, after both finish; on real hardware that hand-off would use an atomic flag and a release/acquire fence from `native.atomic`. The program's `main`, run on the host as the compile check, computes both halves with the same function, combines them, and checks the result against a single pass over the frame.
+@@@CODE
+@mode(freestanding)
+
+const FRAME = 64
+
+func partialSum(frameSeed: int, lo: int, to: int): int {
+    onstack var part: buffer[int, 64];   # this invocation's working copy of its range
+    let n = to - lo
+    for (var i = 0; i < n; i = i + 1) {
+        part[i] = (frameSeed * 31 + (lo + i) * 7) % 256
+    }
+    var acc = 0
+    for (var i = 0; i < n; i = i + 1) {
+        acc = (acc + part[i]) % 65521
+    }
+    return acc
+}
+
+func main(): void {
+    let core0 = partialSum(5, 0, FRAME / 2)
+    let core1 = partialSum(5, FRAME / 2, FRAME)
+    let combined = (core0 + core1) % 65521
+    let whole = partialSum(5, 0, FRAME)
+    println(core0)
+    println(core1)
+    println(combined)
+    println(combined == whole)
+}
+@@@END
+
+@@@ROW 8852b25b-5f8d-5bff-a0fc-79668e6de735
+@@@LOUP_TOPIC async/await replacing C callback chains
+@@@CHECK run
+@@@INSTRUCTION
+Here is how our async weather-station uploader currently chains three C steps with callbacks:
+
+```
+read_sensors(func(raw) { compress(raw, func(packed) { send(packed, func(code) { println(code); }); }); });
+```
+
+How does Loup's async/await model let me refactor this into straight-line imperative code, and where do the blocking C calls go?
+@@@EXPLANATION
+Callback chains exist because C cannot pause a function and resume it later; Loup can. Each C step becomes an ordinary blocking function, each is wrapped in `spawnBlocking` (which returns a `Task[T]`), and the async function awaits them one after another, so the code reads top to bottom with plain local variables. Error handling also straightens out: an exception in any step comes out of its `await`, so one `try`/`catch` covers the whole sequence instead of an error callback per level. The program shows the refactored uploader; it takes the three steps as parameters, the `c…` functions are the bindings over the C library, and this run passes fakes that stand in for it (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4), including a run where the send step fails.
+@@@CODE
+@mode(host.native)
+
+class SendError : Exception {}
+
+@unsafe("threadSafe: wx_read_sensors uses only the station's own bus (libwx docs)")
+extern native "wx" func wx_read_sensors(station: string): bytes;
+@unsafe("threadSafe: wx_compress works on its argument only")
+extern native "wx" func wx_compress(raw: bytes): string;
+@unsafe("threadSafe: wx_send opens its own connection per call")
+extern native "wx" func wx_send(station: string, packed: string): int32;
+
+# The bindings.
+func cRead(station: string): list[int] {
+    return wx_read_sensors(station).toInts();
+}
+func cCompress(raw: list[int]): string {
+    return wx_compress(bytesFromInts(raw));
+}
+func cSend(station: string, packed: string): int {
+    let code = wx_send(station, packed) as int;
+    if (code < 0) {
+        throw SendError(i"wx_send failed: {$ code $}");
+    }
+    return code;
+}
+
+# Stand in for libwx in this run.
+func fakeRead(station: string): list[int] {
+    return [21, 21, 22, 22, 22, 23];
+}
+
+func fakeCompress(raw: list[int]): string {
+    var out = "";
+    for (v in raw) {
+        out = out + v.to_string() + ",";
+    }
+    return out;
+}
+
+func fakeSend(station: string, packed: string): int {
+    if (station == "ridge-2") {
+        throw SendError("uplink down");
+    }
+    return 202;
+}
+
+async func upload(readStep: fn(string): list[int], packStep: fn(list[int]): string,
+                  sendStep: fn(string, string): int, station: string): Task[string] {
+    let raw = await spawnBlocking(func() => readStep(station));
+    let packed = await spawnBlocking(func() => packStep(raw));
+    let code = await spawnBlocking(func() => sendStep(station, packed));
+    return i"{$ station $}: {$ raw.length() $} samples, {$ packed.length() $} bytes, HTTP {$ code $}";
+}
+
+async func main(): Task[void] {
+    for (s in ["valley-1", "ridge-2"]) {
+        try {
+            println(await upload(fakeRead, fakeCompress, fakeSend, s));
+        } catch (SendError as e) {
+            println(i"{$ s $}: failed ({$ e.message $})");
+        }
+    }
+}
+@@@END
+
+@@@ROW 8dbb0d6e-dc95-5242-84e8-afe5702f2564
+@@@LOUP_TOPIC with/Closeable release of C readers
+@@@CHECK run
+@@@INSTRUCTION
+A batch CLI opens a C metadata reader for each of 100,000 media files. If one file throws mid-way, the reader for that file is never closed and file descriptors run out. How does Loup's `with` statement and the `Closeable` interface help a CLI like this scale safely, and what does the loop look like?
+@@@EXPLANATION
+A `with (r = Reader(...)) { … }` block calls the resource's exit hook on every way out of the block, normal or exceptional (§1-6.6), and a class gets that hook by declaring `implements Closeable` and providing `close()`. Putting the C close call (`md_close(handle)`) in `close()` ties the descriptor's lifetime to the block, so a failing file still releases its reader and the number of open readers never grows with the file count. `MdSource` is the binding over `md_open`/`md_close`, held by the `Closeable` `MetaReader`; the loop takes an open function, and this run passes a fake that stands in for the C reader and counts open readers (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). Of eight files two fail; open readers never exceed one and end at zero.
+@@@CODE
+@mode(host.native)
+
+class BadMedia : Exception {}
+extern native "mdread" func md_open(path: string): NativeHandle;
+extern native "mdread" func md_duration_sec(h: NativeHandle): int64;
+extern native "mdread" func md_close(h: NativeHandle): void;
+
+interface MediaSource {
+    func durationSec(): int;
+    func close(): void;
+}
+
+# The binding: one C reader per file.
+class MdSource implements MediaSource {
+    let h: NativeHandle;
+    let path: string;
+
+    new(path: string) {
+        this.path = path;
+        this.h = md_open(path);
+    }
+
+    pub func durationSec(): int {
+        let d = md_duration_sec(this.h) as int;
+        if (d < 0) {
+            throw BadMedia(i"{$ this.path $}: md_duration_sec failed ({$ d $})");
+        }
+        return d;
+    }
+
+    pub func close(): void {
+        md_close(this.h);
+    }
+}
+
+# Stands in for the C reader in this run, counting open readers.
+var openReaders: int = 0;
+var maxOpen: int = 0;
+
+class FakeSource implements MediaSource {
+    let path: string;
+
+    new(path: string) {
+        this.path = path;
+        openReaders = openReaders + 1;
+        if (openReaders > maxOpen) {
+            maxOpen = openReaders;
+        }
+    }
+
+    pub func durationSec(): int {
+        if (this.path.endsWith(".bad")) {
+            throw BadMedia(i"{$ this.path $}: truncated header");
+        }
+        return this.path.length() * 11;
+    }
+
+    pub func close(): void {
+        openReaders = openReaders - 1;
+    }
+}
+
+func openMd(path: string): MediaSource {
+    return MdSource(path);
+}
+
+func openFake(path: string): MediaSource {
+    return FakeSource(path);
+}
+
+# The with-block resource: closes whatever source it holds on every exit.
+class MetaReader implements Closeable {
+    let src: MediaSource;
+
+    new(src: MediaSource) {
+        this.src = src;
+    }
+
+    pub func durationSec(): int {
+        return this.src.durationSec();
+    }
+
+    pub func close(): void {
+        this.src.close();
+    }
+}
+
+func totalDuration(open: fn(string): MediaSource, files: list[string]): tuple[int, int] {
+    var total = 0;
+    var failed = 0;
+    for (f in files) {
+        try {
+            with (r = MetaReader(open(f))) {
+                total = total + r.durationSec();
+            }
+        } catch (BadMedia as e) {
+            failed = failed + 1;
+        }
+    }
+    return (total, failed);
+}
+
+func main(): void {
+    let r = totalDuration(openFake, ["a.mp4", "b.mov", "c.bad", "d.mkv", "e.mp4", "f.bad", "g.wav", "h.flac"]);
+    println(i"total duration {$ r.0 $}s, failed {$ r.1 $}");
+    println(i"max readers open at once: {$ maxOpen $}, open now: {$ openReaders $}");
+}
+@@@END
+
+@@@ROW af45f221-8e1a-5fa8-b81f-f2c9b3b79d26
+@@@LOUP_TOPIC length-prefixed bytes frames for batched C calls
+@@@CHECK run
+@@@INSTRUCTION
+Our metrics package ships thousands of small samples to a C storage engine. Calling `store_sample` once per sample doesn't scale. How does packing samples into one length-prefixed `bytes` frame per call help, and how should the package serialize and verify such a frame?
+@@@EXPLANATION
+One `extern native` call per sample pays the call overhead per sample; one call per frame pays it once per thousand. A frame that starts with a count and then fixed-width records is trivial for C to walk and easy to check on the Loup side, and a `bytes` argument is handed over for the duration of the call. Building the frame in Loup also gives one place to enforce limits (a maximum count, value ranges) before C sees anything. The program serializes five samples as a 2-byte count followed by 6-byte records (4-byte timestamp delta, 2-byte value), prints the frame, and decodes it again to verify. `cStore` is the binding over `store_frame`; `ship` takes the store function as a parameter, and this run passes a fake that stands in for the C engine (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "tsdb" func store_frame(frame: bytes, len: uint64): int32;
+
+# The binding: one crossing per frame.
+func cStore(frame: bytes): int {
+    return store_frame(frame, frame.length() as uint64) as int;
+}
+
+# Stands in for the C storage engine in this run.
+func fakeStore(frame: bytes): int {
+    return 0;
+}
+
+func le(out: list[int], v: int, width: int): list[int] {
+    var acc = out;
+    for (i in 0..width) {
+        acc.push((v >> (8 * i)) & 0xFF);
+    }
+    return acc;
+}
+
+func readLe(b: bytes, at: int, width: int): int {
+    var v = 0;
+    for (i in 0..width) {
+        v = v | ((b[at + i] as int) << (8 * i));
+    }
+    return v;
+}
+
+func encode(samples: list[tuple[int, int]]): bytes {
+    var raw: list[int] = [];
+    raw = le(raw, samples.length(), 2);
+    for (s in samples) {
+        raw = le(raw, s.0, 4);
+        raw = le(raw, s.1, 2);
+    }
+    return bytesFromInts(raw);
+}
+
+func ship(store: fn(bytes): int, samples: list[tuple[int, int]]): bytes {
+    let frame = encode(samples);
+    let rc = store(frame);
+    println(i"store_frame -> {$ rc $}");
+    return frame;
+}
+
+func main(): void {
+    let samples = [(0, 512), (1000, 530), (2000, 498), (3000, 1024), (4000, 7)];
+    let frame = ship(fakeStore, samples);
+    println(i"frame: {$ frame.length() $} bytes for {$ samples.length() $} samples");
+    println(frame.toHex());
+    let n = readLe(frame, 0, 2);
+    for (k in 0..n) {
+        let at = 2 + k * 6;
+        println(i"  +{$ readLe(frame, at, 4) $}ms value {$ readLe(frame, at + 4, 2) $}");
+    }
+}
+@@@END
+
+@@@ROW be533591-8a8d-5426-8c65-c4d8faabc935
+@@@LOUP_TOPIC table-driven validation of samples returned by C drivers
+@@@CHECK run
+@@@EXT lphc
+@@@LIB_NAME imucheck
+@@@INSTRUCTION
+An IMU driver written in C returns a `@repr(C)` sample struct by value from `imu_sample()`. Sometimes the bus glitches and the struct comes back with impossible values. How can Loup make validating those returned structs extensible, so each new sanity rule is one entry rather than another `if` buried in the driver loop?
+@@@EXPLANATION
+An `extern native` function can return a `@repr(C)` struct, which arrives as an ordinary Loup struct value, so validation is plain Loup code. The rules are device logic, so they live in a `@mode(portable)` library (§1-2.4.7) that the firmware and this host harness both import: each rule is a function value `fn(Sample, int): bool`, and `ruleAt(i)` returns the table entry for rule `i`, so adding a rule is one more arm plus a bump of `RULE_COUNT`. `brokenMask` runs every rule and returns a bit per failure, which keeps the result allocation-free. The harness converts the `@repr(C)` struct the binding returns into the library's `Sample`; `validate` takes the sample function as a parameter, `cSample` is the binding over `imu_sample`, and this run passes a fake that stands in for the driver and replays three captured samples (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). It names the broken rules.
+@@@LIB
+@mode(portable)
+
+pub struct Sample {
+    pub let tUs: int;
+    pub let ax: int;
+    pub let ay: int;
+    pub let az: int;
+    pub let gz: int;
+}
+
+pub const RULE_COUNT: int = 3;
+
+func gyroInRange(s: Sample, lastT: int): bool {
+    return s.gz > -2000 and s.gz < 2000;
+}
+
+func accelPlausible(s: Sample, lastT: int): bool {
+    return s.ax * s.ax + s.ay * s.ay + s.az * s.az < 4000000;
+}
+
+func timeMoves(s: Sample, lastT: int): bool {
+    return s.tUs > lastT;
+}
+
+pub func ruleAt(i: int): fn(Sample, int): bool {
+    return match i {
+        0 => gyroInRange,
+        1 => accelPlausible,
+        _ => timeMoves
+    };
+}
+
+pub func brokenMask(s: Sample, lastT: int): int {
+    var mask = 0;
+    for (i in 0..RULE_COUNT) {
+        let rule = ruleAt(i);
+        if (not rule(s, lastT)) {
+            mask = mask | (1 << i);
+        }
+    }
+    return mask;
+}
+@@@CODE
+@mode(host.native)
+
+from imucheck import (Sample, brokenMask, RULE_COUNT);
+
+@repr(C)
+struct ImuSample {
+    var tUs: uint32;
+    var ax: int16;
+    var ay: int16;
+    var az: int16;
+    var gz: int16;
+}
+
+extern native "imu" func imu_sample(): ImuSample;
+
+func toSample(r: ImuSample): Sample {
+    return Sample(tUs = r.tUs as int, ax = r.ax as int, ay = r.ay as int, az = r.az as int, gz = r.gz as int);
+}
+
+# The binding: one struct by value per call.
+func cSample(): ImuSample {
+    return imu_sample();
+}
+
+# Stands in for the C driver in this run: three captured samples, one per call.
+let CAPTURED = [ImuSample(tUs = 1000u32, ax = 10i16, ay = -5i16, az = 998i16, gz = 12i16),
+                ImuSample(tUs = 2000u32, ax = 32000i16, ay = 0i16, az = 0i16, gz = 3000i16),
+                ImuSample(tUs = 1500u32, ax = 3i16, ay = 2i16, az = 1001i16, gz = 0i16)];
+var replayed: int = 0;
+
+func fakeSample(): ImuSample {
+    let s = CAPTURED[replayed];
+    replayed = replayed + 1;
+    return s;
+}
+
+func validate(next: fn(): ImuSample, count: int): void {
+    let names = ["gyro range", "accel magnitude", "monotonic time"];
+    var lastT = -1;
+    for (k in 0..count) {
+        let s = toSample(next());
+        let mask = brokenMask(s, lastT);
+        var broken: list[string] = [];
+        for (i in 0..RULE_COUNT) {
+            if ((mask & (1 << i)) != 0) {
+                broken.push(names[i]);
+            }
+        }
+        lastT = s.tUs;
+        let verdict = if (broken.length() == 0) { "ok" } else { "rejected: " + broken.join(", ") };
+        println(i"t={$ s.tUs $}: {$ verdict $}");
+    }
+}
+
+func main(): void {
+    validate(fakeSample, 3);
+}
+@@@END
+
+@@@ROW c1bcd634-ee83-5bed-99ca-d33c4b099967
+@@@LOUP_TOPIC explicit thread fan-out over a reentrant C routine
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a linear-algebra package where a reentrant C `ddot` routine computes dot products. Show the imperative way to parallelize a 1,000-row matrix–vector product: compute row ranges explicitly, start one thread per range, join in order, and check the result against a sequential run.
+@@@EXPLANATION
+Imperative fan-out in Loup is explicit: compute each worker's half-open row range from the row count and the worker count (the last range absorbs the remainder), start one `Thread.spawnWith` per range, keep the `ThreadHandle`s in a list, and `join()` them in order. Each worker reads shared immutable inputs and returns its own partial result, so the only shared code is the C routine, which in the native build must carry an `@unsafe("threadSafe: …")` declaration. Checking against a sequential computation is the cheapest guard against an off-by-one in the ranges. `cDot` is the binding over the C routine; the workers take the dot function as a parameter, and this run passes a fake that stands in for the C library (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program uses a generated matrix and vector and compares the parallel sum of the result with the sequential one.
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: ddot_i64 reads its inputs only (libblas-int docs, Threading)")
+extern native "blas" func ddot_i64(n: int32, x: buffer[int64, 8], y: buffer[int64, 8]): int64;
+const ROWS: int = 1000;
+const COLS: int = 8;
+
+func cell(r: int, c: int): int {
+    return (r * 7 + c * 3) % 11 - 5;
+}
+
+# The binding: one row times the vector in C.
+func cDot(row: list[int], v: list[int]): int {
+    var x: buffer[int64, 8];
+    var y: buffer[int64, 8];
+    for (c in 0..COLS) {
+        x[c] = row[c] as int64;
+        y[c] = v[c] as int64;
+    }
+    return ddot_i64(COLS as int32, x, y) as int;
+}
+
+# Stands in for the C routine in this run.
+func fakeDot(row: list[int], v: list[int]): int {
+    var dot = 0;
+    for (c in 0..COLS) {
+        dot = dot + row[c] * v[c];
+    }
+    return dot;
+}
+
+func rowsTimesVector(dot: fn(list[int], list[int]): int, lo: int, to: int, v: list[int]): int {
+    var acc = 0;
+    for (r in lo..to) {
+        var row: list[int] = [];
+        for (c in 0..COLS) {
+            row.push(cell(r, c));
+        }
+        acc = acc + dot(row, v);
+    }
+    return acc;
+}
+
+func main(): void {
+    let v = [1, -2, 3, 0, 4, 1, -1, 2];
+    let workers = 3;
+    let per = ROWS / workers;
+    var hs: list[ThreadHandle[int]] = [];
+    for (w in 0..workers) {
+        let lo = w * per;
+        let to = if (w == workers - 1) {
+            ROWS
+        } else {
+            lo + per
+        };
+        println(i"worker {$ w $}: rows [{$ lo $}, {$ to $})");
+        hs.push(Thread.spawnWith(func() => rowsTimesVector(fakeDot, lo, to, v)));
+    }
+    var parallel = 0;
+    for (h in hs) {
+        parallel = parallel + h.join();
+    }
+    let sequential = rowsTimesVector(fakeDot, 0, ROWS, v);
+    println(i"sum of y: parallel {$ parallel $}, sequential {$ sequential $}");
+}
+@@@END
+
+@@@ROW c8008386-c88c-5585-a10e-c5e36b067675
+@@@LOUP_TOPIC system.env capability API instead of libc getenv
+@@@CHECK run
+@@@INSTRUCTION
+Our backup CLI used to read environment settings through `extern native "c" func getenv(...)`. A colleague says Loup has a better built-in path. How does using the runtime's environment API instead of a raw libc call make the CLI more maintainable, and what does the orchestration of settings look like?
+@@@EXPLANATION
+Host access in Loup goes through the runtime's capability-gated APIs rather than ambient C calls; `system.env` exposes `getOrDefault(name, fallback)` and `platform()` and works in scripts, while `getenv` through `extern native` would only work in a native build and bypass the capability checks. Using the built-in API keeps the CLI runnable under `loup run`, testable, and portable, and the defaults live next to the names. The program orchestrates its settings from environment variables with documented defaults and prints the effective configuration; the values depend on the environment it runs in only where a variable is set.
+@@@CODE
+@mode(host.scripted)
+
+from system.env import (getOrDefault);
+from system.text import (parseInt);
+
+struct Setting {
+    var name: string = "";
+    var fallback: string = "";
+    var help: string = "";
+}
+
+let SETTINGS = [
+    Setting(name = "BACKUP_LOUP_DEMO_TARGET", fallback = "/mnt/backup", help = "destination root"),
+    Setting(name = "BACKUP_LOUP_DEMO_KEEP", fallback = "7", help = "snapshots to keep"),
+    Setting(name = "BACKUP_LOUP_DEMO_COMPRESS", fallback = "zstd", help = "compression codec"),
+];
+
+var effective: dict[string, string] = {};
+for (s in SETTINGS) {
+    effective[s.name] = getOrDefault(s.name, s.fallback);
+}
+for (s in SETTINGS) {
+    println(i"{$ s.name $} = {$ effective[s.name] $}  ({$ s.help $})");
+}
+let keep = parseInt(effective["BACKUP_LOUP_DEMO_KEEP"]).unwrap_or(7);
+println(i"will prune snapshots older than the newest {$ keep $}");
+@@@END
+
+@@@ROW e1861002-5e4a-5723-ac10-7cdf5c112124
+@@@LOUP_TOPIC bytes parameters instead of string conversion at the C boundary
+@@@CHECK run
+@@@INSTRUCTION
+Code review comment on our audio-fingerprinting module: "this converts every PCM chunk from `bytes` to `string` before calling the C fingerprinter." Why does that conversion hurt memory efficiency at the C boundary, and what should the call look like instead? Show the numbers for a 3-minute track.
+@@@EXPLANATION
+A `string` argument is copied into a NUL-terminated UTF-8 buffer for each call (§2-3.4), so turning PCM `bytes` into a `string` first means building a second copy of the chunk in Loup and then a third for the C call; binary data also contains zero bytes, which C would treat as the end of the string. Declaring the C parameter as `bytes` (with an explicit length) passes the chunk itself. The program computes the extra bytes allocated for a 3-minute 16-bit mono 44.1 kHz track processed in 4 KiB chunks under both designs, and counts how many chunks contain a zero byte that would have truncated the string version. Both shapes are written as bindings (`feedAsString`, `feedAsBytes`) over real declarations, so the review compares code that type-checks; this run only computes the costs, since interpreters do not execute `extern native` calls (§2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "fprint" func fp_new(): NativeHandle;
+extern native "fprint" func fp_feed(ctx: NativeHandle, chunk: string): int32; # before
+extern native "fprint" func fp_feed_bytes(ctx: NativeHandle, chunk: bytes, len: uint64): int32; # after
+const CHUNK: int = 4096;
+
+# The two bindings under review.
+func feedAsString(ctx: NativeHandle, chunk: bytes): int {
+    return fp_feed(ctx, chunk.decodeUtf8()) as int;
+}
+
+func feedAsBytes(ctx: NativeHandle, chunk: bytes): int {
+    return fp_feed_bytes(ctx, chunk, chunk.length() as uint64) as int;
+}
+
+func main(): void {
+    let seconds = 180;
+    let totalBytes = seconds * 44100 * 2;
+    let chunks = (totalBytes + CHUNK - 1) / CHUNK;
+    let viaString = chunks * (CHUNK + CHUNK + 1); # Loup string copy + NUL-terminated call copy
+    println(i"PCM bytes: {$ totalBytes $} in {$ chunks $} chunks");
+    println(i"extra bytes via string: {$ viaString $}");
+    println("extra bytes via bytes parameter: 0");
+    var truncating = 0;
+    for (c in 0..20) {
+        var sample: list[int] = [];
+        for (i in 0..64) {
+            sample.push((c * 13 + i * 29) % 256);
+        }
+        let chunk = bytesFromInts(sample);
+        if (chunk.contains(bytesFromInts([0]))) {
+            truncating = truncating + 1;
+        }
+    }
+    println(i"chunks with a zero byte in a 20-chunk sample: {$ truncating $}");
+}
+@@@END
+
+@@@ROW e5322270-c8c6-5304-bcd4-d708eb47ac46
+@@@LOUP_TOPIC enum job kinds with an Atomic progress counter
+@@@CHECK run
+@@@INSTRUCTION
+I want a job runner where some job kinds call reentrant C routines (resize, checksum) and others are pure Loup, all executed on worker threads with a shared progress counter. How can an enum of job kinds plus an `Atomic` counter keep this extensible and thread-safe? Implement it with five jobs.
+@@@EXPLANATION
+An enum with payloads describes each job as data (`Resize(w, h)`, `Checksum(text)`, `Upper(text)`), and one `run(job)` function matches on it, so a new job kind is a new variant plus a new arm, and `match` exhaustiveness makes the compiler point at every place that must handle it. Enums whose payloads are `Sendable` are themselves `Sendable`, so jobs can be passed to threads directly. Progress is shared mutable state, which belongs in an `Atomic[int]` updated with `fetchAdd`. The program runs five jobs on five threads and prints each result and the final progress count. The C-backed kinds are bound in `cResize`/`cChecksum`; `run` takes them as parameters, and this run passes fakes that stand in for the C libraries (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: img_resize allocates per call (libimg docs, Threading)")
+extern native "img" func img_resize(w: int32, h: int32): int64;
+@unsafe("threadSafe: ck_adler is a pure function of its input")
+extern native "ck" func ck_adler(text: string): uint32;
+
+enum Job {
+    Resize(w: int, h: int),
+    Checksum(text: string),
+    Upper(text: string),
+}
+
+let DONE: Atomic[int] = Atomic.new(0);
+
+# The bindings for the two C-backed kinds.
+func cResize(w: int, h: int): string {
+    let packed = img_resize(w as int32, h as int32) as int;
+    return i"resized to {$ packed >> 32 $}x{$ packed & 0xFFFFFFFF $}";
+}
+func cChecksum(t: string): string {
+    return i"sum {$ ck_adler(t) $}";
+}
+
+# Stand in for the two C libraries in this run.
+func fakeResize(w: int, h: int): string {
+    return i"resized to {$ w / 2 $}x{$ h / 2 $}";
+}
+func fakeChecksum(t: string): string {
+    return i"sum {$ t.length() * 131 % 997 $}";
+}
+
+func run(resize: fn(int, int): string, checksum: fn(string): string, job: Job): string {
+    let result = match job {
+        Resize(w, h) => resize(w, h),
+        Checksum(t) => checksum(t),
+        Upper(t) => t.toUpperCase(),                 # pure Loup
+    };
+    DONE.fetchAdd(1);
+    return result;
+}
+
+func main(): void {
+    let jobs = [Job.Resize(w = 640, h = 480), Job.Checksum(text = "invoice-77"),
+                Job.Upper(text = "done"), Job.Resize(w = 100, h = 50), Job.Checksum(text = "x")];
+    var hs: list[ThreadHandle[string]] = [];
+    for (j in jobs) {
+        hs.push(Thread.spawnWith(func() => run(fakeResize, fakeChecksum, j)));
+    }
+    for (h in hs) {
+        println(h.join());
+    }
+    println(i"progress: {$ DONE.load() $}/{$ jobs.length() $}");
+}
+@@@END
+
+@@@ROW ec585bd1-1aa6-513d-9e6a-b6d6384fec8e
+@@@LOUP_TOPIC @repr(C) and @align(16) descriptors in freestanding
+@@@CHECK run
+@@@INSTRUCTION
+Our NIC firmware passes receive descriptors to a C DMA library that requires 16-byte-aligned, C-laid-out records. In freestanding Loup, how do `@repr(C)` and `@align(16)` serve that requirement idiomatically, and how do I confirm the size and alignment before the driver uses them?
+@@@EXPLANATION
+`@repr(C)` fixes the field order and C padding so the C library reads the fields where it expects them, and `@align(16)` raises the struct's alignment so every descriptor (and every element of an array of them) starts on a 16-byte boundary, as DMA engines often require (§3-3). Both are compile-time properties: `size_of` and `align_of` fold to constants, so checking them costs nothing at run time. The program's `main`, run on the host as the compile check, prints its size and alignment, and computes the byte offset of each descriptor in a ring of eight, all multiples of 16. `post` is the binding that hands a descriptor to `dma_post_rx`; it is type-checked here but not run, since the host check cannot execute `extern native` calls (§2-3.4).
+@@@CODE
+@mode(freestanding)
+
+@repr(C)
+@align(16)
+struct RxDesc {
+    var bufferAddr: uint64;
+    var length: uint16;
+    var checksum: uint16;
+    var status: uint32;
+}
+
+extern native "dma" func dma_post_rx(d: RxDesc): int32;
+
+const RING = 8
+
+# The binding: one descriptor, by value, in its C layout.
+func post(d: RxDesc): int {
+    return dma_post_rx(d) as int
+}
+
+func main(): void {
+    let size = size_of[RxDesc]() as int
+    let align = align_of[RxDesc]() as int
+    println(size)
+    println(align)
+    for (var i = 0; i < RING; i = i + 1) {
+        let offset = i * size
+        if (offset % align != 0) {
+            println("misaligned descriptor")
+        }
+    }
+    println(RING * size)
+}
+@@@END
+
+@@@ROW edcd1618-aaa6-54f0-8278-a32c1ab12b1b
+@@@LOUP_TOPIC reference-counted C handle lifetime across threads
+@@@CHECK run
+@@@INSTRUCTION
+Our logging library hands one C log sink to several worker threads. Who closes the sink, and when? Explain how Loup's reference counting manages the C handle's lifetime across threads, and show a library-style sink that is closed exactly once, after the last worker is done.
+@@@EXPLANATION
+With a class that owns the C handle and closes it in `finalize()`, the handle's lifetime is the object's lifetime, which reference counting tracks: every thread that captured the sink holds a reference, and `finalize()` runs once, when the last reference goes. Making the class `synchronized` serializes the writes and lets it be shared across threads. The library therefore never asks users to close the sink by hand; at most, the owner ends it early with `del` once the workers have been joined. The synchronized sink holds a `SinkLib`: `CSink` is the binding over the C handle, and this run gives it a fake that stands in for the C library and prints when `sink_close` would run (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program shares one sink with three workers, joins them and deletes the last reference.
+@@@CODE
+@mode(host.native)
+
+extern native "sink" func sink_open(path: string): NativeHandle;
+extern native "sink" func sink_write(h: NativeHandle, msg: string): int32;
+extern native "sink" func sink_close(h: NativeHandle): void;
+
+interface SinkLib {
+    func write(msg: string): void;
+    func close(): void;
+}
+
+# The binding over the C sink.
+class CSink implements SinkLib, Sendable {
+    let h: NativeHandle;
+
+    new(path: string) {
+        this.h = sink_open(path);
+    }
+
+    pub func write(msg: string): void {
+        sink_write(this.h, msg);
+    }
+
+    pub func close(): void {
+        sink_close(this.h);
+    }
+}
+
+# Stands in for the C sink in this run.
+class FakeSink implements SinkLib {
+    pub func write(msg: string): void {}
+
+    pub func close(): void {
+        println("sink_close called");
+    }
+}
+
+synchronized class LogSink implements Sendable {
+    let lib: SinkLib;
+    var lines: int = 0;
+
+    new(lib: SinkLib) {
+        this.lib = lib;
+    }
+
+    pub modifier func write(msg: string): void {
+        this.lib.write(msg);
+        this.lines = this.lines + 1;
+    }
+
+    pub modifier func count(): int {
+        return this.lines;
+    }
+
+    func finalize(): void {
+        this.lib.close();
+    } # runs once, after the last reference
+}
+
+func worker(sink: LogSink, id: int): int {
+    for (i in 0..4) {
+        safe {
+            sink.write(i"worker {$ id $} step {$ i $}");
+        }
+    }
+    return id;
+}
+
+func main(): void {
+    let sink = LogSink(FakeSink());
+    var hs: list[ThreadHandle[int]] = [];
+    for (w in 0..3) {
+        hs.push(Thread.spawnWith(func() => worker(sink, w)));
+    }
+    for (h in hs) {
+        h.join();
+    }
+    safe {
+        println(i"lines written: {$ sink.count() $}");
+    }
+    println("all workers joined");
+    del sink;
+    println("library done");
+}
+@@@END
+
+@@@ROW f99e095e-26fe-54a9-917c-aba8c3f9eb47
+@@@LOUP_TOPIC Atomic fetchAdd sequence numbers for parallel encoding
+@@@CHECK run
+@@@INSTRUCTION
+Web server responses are serialized by a C protobuf encoder on many threads, and every response must carry a unique, increasing sequence number. Without a lock, two responses sometimes got the same number. How do Loup's atomics make the numbering thread-safe while the serialization itself runs in parallel?
+@@@EXPLANATION
+Reading a counter and then writing it back is two steps, so two threads can read the same value. `Atomic[int].fetchAdd(1)` does the read and the increment as one indivisible operation and returns the previous value, so every caller gets a distinct number (§2-1.8.2). Only the numbering is shared; the serialization of each response uses the thread's own data and can run in parallel without any lock. The program serializes ten responses on ten threads, collects their sequence numbers, and verifies that they are all distinct and cover 1 to 10. `cEncode` is the binding over the C encoder; `serialize` takes the encoder as a parameter, and this run passes a fake that stands in for it (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: pb_encode_response builds into a fresh buffer per call (libpbr docs)")
+extern native "pbr" func pb_encode_response(seq: int64, status: int32, body: string): string;
+let SEQ: Atomic[int] = Atomic.new(0);
+
+# The binding: the encoder itself, run in parallel.
+func cEncode(seq: int, status: int, body: string): string {
+    return pb_encode_response(seq as int64, status as int32, body);
+}
+
+# Stands in for the C encoder in this run.
+func fakeEncode(seq: int, status: int, body: string): string {
+    return i"{$ seq $}|{$ status $}|{$ body.length() $}";
+}
+
+func serialize(encode: fn(int, int, string): string, status: int, body: string): string {
+    let seq = SEQ.fetchAdd(1) + 1; # the only shared step
+    return encode(seq, status, body);
+}
+
+func main(): void {
+    var hs: list[ThreadHandle[string]] = [];
+    for (r in 0..10) {
+        hs.push(Thread.spawnWith(func() => serialize(fakeEncode, 200, i"payload-{$ r $}")));
+    }
+    var seen: set[int] = set[int]();
+    for (h in hs) {
+        let frame = h.join();
+        seen.add(frame.split("|")[0].toInt());
+    }
+    var expected = true;
+    for (n in 1..11) {
+        if (not seen.contains(n)) {
+            expected = false;
+        }
+    }
+    println(i"distinct sequence numbers: {$ seen.length() $}");
+    println(i"cover 1..10 exactly: {$ expected $}");
+}
+@@@END
+
+@@@ROW ff301ed5-5e67-5066-80aa-1219672cb587
+@@@LOUP_TOPIC buffer[uint16, N] instead of list[int] for C arrays
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+A wearable's heart-rate history (1,440 readings per day, each 0–250) is handed to a C compression routine. Today it's a `list[int]`. How does refactoring it into a `buffer[uint16, 1440]` meet the device's memory limits at zero cost at the C boundary? Show the before/after sizes and the refactored code.
+@@@EXPLANATION
+A `list[int]` stores 64-bit integers in a growable, reference-counted container, so 1,440 readings take at least 11,520 bytes plus the list's own bookkeeping, and C cannot take it directly. A `buffer[uint16, 1440]` stores exactly 1,440 two-byte elements with no header (§3-3.17b), 2,880 bytes, which is also exactly the layout of a C `uint16_t[1440]`, so it can be an `extern native` parameter with nothing to convert. Readings that fit in 16 bits lose nothing; the conversion is checked (`as uint16`), so an out-of-range value would fail loudly. The program fills both representations from the same data and prints their payload sizes and a checksum to show the values agree. `compress` is the binding that passes the buffer to `hr_compress`; it is type-checked here but not run, since interpreters do not execute `extern native` calls (§2-3.4).
+@@@CODE
+@mode(host.native)
+
+const MINUTES: int = 1440;
+extern native "hrz" func hr_compress(day: buffer[uint16, 1440], n: int32): int32;
+
+# The binding: the buffer goes to C as uint16_t[1440], nothing converted.
+func compress(day: buffer[uint16, 1440]): int {
+    return hr_compress(day, MINUTES as int32) as int;
+}
+
+func reading(m: int): int {
+    return 60 + (m * 17) % 90;
+}
+
+func main(): void {
+    var before: list[int] = [];
+    for (m in 0..MINUTES) {
+        before.push(reading(m));
+    }
+    var after: buffer[uint16, 1440];
+    for (m in 0..MINUTES) {
+        after[m] = reading(m) as uint16;
+    }
+    var sumA = 0;
+    var sumB = 0;
+    for (m in 0..MINUTES) {
+        sumA = sumA + before[m];
+        sumB = sumB + (after[m] as int);
+    }
+    println(i"list[int] payload:          {$ MINUTES * (size_of[int]() as int) $} bytes (+ list header)");
+    println(i"buffer[uint16, 1440]:       {$ MINUTES * (size_of[uint16]() as int) $} bytes, no header");
+    println(i"checksums agree: {$ sumA == sumB $} ({$ sumB $})");
+}
+@@@END
+
+@@@ROW 3951571d-b334-5c45-814a-6da5dac01fee
+@@@LOUP_TOPIC synchronized class cache over C lookups
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor a module-level `var cache: dict[string, int]` that memoizes results of an expensive C DNS lookup, now that several resolver threads use it? I want the cache to stay a single shared instance and be thread-safe.
+@@@EXPLANATION
+A module-level `dict` mutated from several threads is a data race in waiting, so the cache moves into a `synchronized class`: its `modifier` methods all run under the instance's lock, and the class can be shared with threads (§3-2.4.13). The check-then-insert happens inside one method, so two threads cannot both miss and both call C for the same name. A single module-level `let` holds the one instance. The program resolves names from four threads and reports how many real lookups happened versus cache hits. The cache takes the lookup function at construction: `cLookup` is the binding over `dns_lookup`, and this run passes a fake that stands in for the C resolver (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "resolv" func dns_lookup(name: string): int64;
+
+# The binding: the expensive C call the cache saves.
+func cLookup(name: string): int {
+    return dns_lookup(name) as int;
+}
+
+# Stands in for the C resolver in this run.
+func fakeLookup(name: string): int {
+    return name.length() * 1000 + 7;
+}
+
+synchronized class ResolverCache implements Sendable {
+    let lookup: fn(string): int;
+    var entries: dict[string, int] = {};
+    var lookups: int = 0;
+    var hits: int = 0;
+
+    new(lookup: fn(string): int) {
+        this.lookup = lookup;
+    }
+
+    pub modifier func resolve(name: string): int {
+        match this.entries.get(name) {
+            Some(addr) => {
+                this.hits = this.hits + 1;
+                return addr;
+            }
+            None => {}
+        }
+        this.lookups = this.lookups + 1;
+        let call = this.lookup;
+        let addr = call(name);
+        this.entries[name] = addr;
+        return addr;
+    }
+
+    pub modifier func stats(): string {
+        return i"C lookups {$ this.lookups $}, hits {$ this.hits $}";
+    }
+}
+
+let CACHE = ResolverCache(fakeLookup);
+
+func resolveAll(names: list[string]): int {
+    var s = 0;
+    for (n in names) {
+        safe {
+            s = s + CACHE.resolve(n);
+        }
+    }
+    return s;
+}
+
+func main(): void {
+    let work = [["db", "api"], ["api", "cache"], ["db", "db"], ["cache", "api"]];
+    var hs: list[ThreadHandle[int]] = [];
+    for (w in work) {
+        hs.push(Thread.spawnWith(func() => resolveAll(w)));
+    }
+    for (h in hs) {
+        h.join();
+    }
+    safe {
+        println(CACHE.stats());
+    }
+}
+@@@END
+
+@@@ROW 5077fcf0-02b3-525f-899d-4a128bb654d3
+@@@LOUP_TOPIC freestanding boot sequence of extern native calls
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a microcontroller's boot sequence in freestanding Loup when every step is a vendor C call (`clk_init`, `gpio_init`, `adc_init`, `radio_init`) and the order must never change, without paying for anything at run time beyond the calls themselves?
+@@@EXPLANATION
+Declare the vendor calls with `extern native` (accepted in freestanding) and make the order explicit in one function, with each step's identifier and expected status as constants, so the sequence is visible in one place and there is no run-time table or allocation. Each step's status is checked immediately and the boot stops at the first failure with the step number, which is what you need on a board with no debugger attached. The program keeps the sequence in a single function that takes the step runner as a parameter: `vendorStep` is the firmware binding over the four vendor calls, and the program's `main`, run on the host as the compile check, passes a fake that stands in for the vendor library, with the ADC step failing to show the stop (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(freestanding)
+
+extern native "vendor" func clk_init(mhz: int32): int32
+extern native "vendor" func gpio_init(): int32
+extern native "vendor" func adc_init(channels: int32): int32
+extern native "vendor" func radio_init(power_dbm: int32): int32
+
+const STEP_CLK = 1
+const STEP_GPIO = 2
+const STEP_ADC = 3
+const STEP_RADIO = 4
+
+# The firmware binding: one vendor call per step, in this order only.
+func vendorStep(step: int): int {
+    if (step == STEP_CLK) { return clk_init(72i32) as int }
+    if (step == STEP_GPIO) { return gpio_init() as int }
+    if (step == STEP_ADC) { return adc_init(4i32) as int }
+    return radio_init(10i32) as int
+}
+
+# Stands in for the vendor library in this run: the ADC step fails.
+func fakeStep(step: int): int {
+    if (step == STEP_ADC) {
+        return -3
+    }
+    return 0
+}
+
+func boot(runStep: fn(int): int): int {
+    for (var s = STEP_CLK; s <= STEP_RADIO; s = s + 1) {
+        let rc = runStep(s)
+        println(s)
+        if (rc != 0) {
+            return s
+        }
+    }
+    return 0
+}
+
+func main(): void {
+    let failedAt = boot(fakeStep)
+    println(failedAt)
+}
+@@@END
+
+@@@ROW 6e9d9cbb-488f-56d3-acfe-22284860fb63
+@@@LOUP_TOPIC errno-to-exception mapping in C wrappers
+@@@CHECK run
+@@@INSTRUCTION
+How do you handle C functions that report failure as `-1` plus an `errno` code in idiomatic Loup? I'm wrapping `open`/`read`/`rename` for a systems utility and want callers to catch specific Loup exceptions like "no such file" instead of comparing integers.
+@@@EXPLANATION
+Convert at the boundary: each wrapper checks the C return value and, on `-1`, reads the error code and throws a Loup exception class chosen from the code, carrying the operation, the path and the numeric value for logs. A small class hierarchy (`SysError` with subclasses per common code) lets callers catch exactly what they can handle (`catch (NoSuchFile as e)`) and let the rest propagate, which matches Loup's hard-fail-by-default rule. `cRename` is the binding over libc `rename` plus an errno shim; `renameChecked` takes it as a parameter, and this run passes a fake that stands in for libc and replays four results through the mapping (a success, two mapped errno values and one unmapped code that falls back to `SysError`) (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "c" func rename(src: string, dst: string): int32;
+extern native "errshim" func last_errno(): int32; # small C shim that returns errno
+class SysError : Exception {}
+class NoSuchFile : SysError {}
+class PermissionDenied : SysError {}
+class AlreadyExists : SysError {}
+
+# The binding: 0 on success, otherwise the errno the call left behind.
+func cRename(src: string, dst: string): int {
+    if (rename(src, dst) == 0i32) {
+        return 0;
+    }
+    return last_errno() as int;
+}
+
+# Stands in for libc in this run: replays a scripted errno.
+var scriptedErrno: int = 0;
+
+func fakeRename(src: string, dst: string): int {
+    return scriptedErrno;
+}
+
+func raiseErrno(op: string, path: string, errno: int): void {
+    let detail = i"{$ op $} {$ path $}: errno {$ errno $}";
+    if (errno == 2) {
+        throw NoSuchFile(detail);
+    }
+    if (errno == 13) {
+        throw PermissionDenied(detail);
+    }
+    if (errno == 17) {
+        throw AlreadyExists(detail);
+    }
+    throw SysError(detail);
+}
+
+func renameChecked(call: fn(string, string): int, src: string, dst: string): void {
+    let errno = call(src, dst);
+    if (errno != 0) {
+        raiseErrno("rename", src, errno);
+    }
+}
+
+func main(): void {
+    for (e in [0, 2, 13, 28]) {
+        scriptedErrno = e;
+        try {
+            renameChecked(fakeRename, "draft.txt", "final.txt");
+            println("renamed");
+        } catch (NoSuchFile as x) {
+            println(i"missing: {$ x.message $}");
+        } catch (PermissionDenied as x) {
+            println(i"denied: {$ x.message $}");
+        } catch (SysError as x) {
+            println(i"other: {$ x.message $}");
+        }
+    }
+}
+@@@END
+
+@@@ROW 7a508a7d-fc0e-5ada-899d-a0f4af3292cd
+@@@LOUP_TOPIC generator wrapper over a streaming C API
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+How do you wrap a C streaming decompressor (`inflate_next(ctx, out, cap)` returns the number of bytes produced, 0 at the end) so Loup code can write `for (chunk in decompress(file))` and only one chunk is in memory at a time, even for a 10 GB archive?
+@@@EXPLANATION
+A generator is the natural wrapper: `gen func decompress(...): Iterable[bytes]` calls the C function in a loop and `yield`s each chunk as it is produced, so the consumer's `for` loop pulls chunks one at a time and nothing accumulates. When the C function reports 0, the generator returns and the loop ends. Memory use is one chunk plus the C context no matter how big the archive is. `CInflater` is the binding over `inflate_next`; the generator works on any `Inflater`, and this run passes a fake that stands in for the C decompressor and produces a fixed number of chunks (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The consumer computes a running total without storing the chunks.
+@@@CODE
+@mode(host.native)
+
+extern native "zinf" func inflate_open(path: string): NativeHandle;
+extern native "zinf" func inflate_next(ctx: NativeHandle, out: buffer[uint8, 4096], cap: int32): int32;
+extern native "zinf" func inflate_close(ctx: NativeHandle): void;
+
+interface Inflater {
+    func next(): bytes;
+}
+
+# The binding: C fills the owned buffer; only the produced prefix is handed on.
+class CInflater implements Inflater {
+    let ctx: NativeHandle;
+    var out: buffer[uint8, 4096];
+
+    new(path: string) {
+        this.ctx = inflate_open(path);
+    }
+
+    pub modifier func next(): bytes {
+        let n = inflate_next(this.ctx, this.out, 4096i32) as int;
+        var produced: list[int] = [];
+        for (i in 0..n) {
+            produced.push(this.out[i] as int);
+        }
+        return bytesFromInts(produced);
+    }
+
+    func finalize(): void {
+        inflate_close(this.ctx);
+    }
+}
+
+# Stands in for the C decompressor in this run: a fixed number of chunks.
+class FakeInflater implements Inflater {
+    var remaining: int;
+
+    new(chunks: int) {
+        this.remaining = chunks;
+    }
+
+    pub modifier func next(): bytes {
+        if (this.remaining == 0) {
+            return bytesFromInts([]);
+        }
+        this.remaining = this.remaining - 1;
+        return bytesFromInts([this.remaining % 256, 7, 7, 7]);
+    }
+}
+
+gen func decompress(ctx: Inflater): Iterable[bytes] {
+    while (true) {
+        var chunk = bytesFromInts([]);
+        safe {
+            chunk = ctx.next();
+        }
+        if (chunk.length() == 0) {
+            break;
+        }
+        yield chunk;
+    }
+}
+
+func main(): void {
+    var total = 0;
+    var count = 0;
+    for (chunk in decompress(FakeInflater(5))) {
+        total = total + chunk.length();
+        count = count + 1;
+        println(i"chunk {$ count $}: {$ chunk.toHex() $}");
+    }
+    println(i"{$ count $} chunks, {$ total $} bytes, never more than one held");
+}
+@@@END
+
+@@@ROW 8bb0e7ce-7bc6-5bb5-bc62-afe62c596e22
+@@@LOUP_TOPIC comparator callbacks passed to extern native
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+How do you implement sorting through a C `qsort`-style routine that takes a comparator callback, so a Loup function decides the order? I'm sorting 10 trade records by price then id in a systems component, and I want to know how many times C calls back into Loup.
+@@@EXPLANATION
+Declare the C routine with a function-typed parameter, `cmp: fn(int, int): int`, and pass a top-level Loup function as the comparator (§2-3.4); C calls it with two indices and expects a negative, zero or positive result. Keep the comparator fast and side-effect-free apart from instrumentation, because it runs O(n log n) times inside C and must not throw back into C. The program declares the externs, binds them in `cSort`, implements the comparator over Loup-side records, and takes the sort routine as a parameter; this run passes a small insertion sort that stands in for the C routine and counts the callbacks (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "csort" func sort_new(n: int32, cmp: fn(int, int): int): NativeHandle;
+extern native "csort" func sort_at(s: NativeHandle, k: int32): int32;
+extern native "csort" func sort_free(s: NativeHandle): void;
+
+struct Trade {
+    var id: int = 0;
+    var priceCents: int = 0;
+}
+
+let trades = [
+    Trade(id = 7, priceCents = 1050), Trade(id = 2, priceCents = 990), Trade(id = 9, priceCents = 1050),
+    Trade(id = 4, priceCents = 1200), Trade(id = 1, priceCents = 990), Trade(id = 5, priceCents = 1001),
+    Trade(id = 3, priceCents = 1200), Trade(id = 8, priceCents = 875), Trade(id = 6, priceCents = 1001),
+    Trade(id = 0, priceCents = 990),
+];
+var callbacks: int = 0;
+
+func byPriceThenId(a: int, b: int): int {
+    callbacks = callbacks + 1;
+    let ta = trades[a];
+    let tb = trades[b];
+    if (ta.priceCents != tb.priceCents) {
+        return ta.priceCents - tb.priceCents;
+    }
+    return ta.id - tb.id;
+}
+
+# The binding: C sorts n indices, calling back into Loup for each comparison.
+func cSort(n: int, cmp: fn(int, int): int): list[int] {
+    let s = sort_new(n as int32, cmp);
+    var order: list[int] = [];
+    for (k in 0..n) {
+        order.push(sort_at(s, k as int32) as int);
+    }
+    sort_free(s);
+    return order;
+}
+
+# Stands in for the C routine in this run: an insertion sort that only talks to `cmp`.
+func fakeSort(n: int, cmp: fn(int, int): int): list[int] {
+    var order: list[int] = [];
+    for (i in 0..n) {
+        order.push(i);
+    }
+    for (i in 1..n) {
+        var j = i;
+        while (j > 0 and cmp(order[j - 1], order[j]) > 0) {
+            let t = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = t;
+            j = j - 1;
+        }
+    }
+    return order;
+}
+
+func printSorted(sort: fn(int, fn(int, int): int): list[int]): void {
+    for (i in sort(trades.length(), byPriceThenId)) {
+        println(i"{$ trades[i].priceCents $} #{$ trades[i].id $}");
+    }
+    println(i"comparator callbacks: {$ callbacks $}");
+}
+
+func main(): void {
+    printSorted(fakeSort);
+}
+@@@END
+
+@@@ROW b24419c6-4c33-545b-8922-195db15b4993
+@@@LOUP_TOPIC interning names to integer ids for C calls
+@@@CHECK run
+@@@INSTRUCTION
+How do you cut string-copy overhead when a C metrics library is called 50,000 times with the same handful of metric names? Every call passes the name as a `string`. I'd like a low-level optimization that keeps the C API but stops repeating the copies.
+@@@EXPLANATION
+Each `string` argument is copied into a NUL-terminated buffer for every call, so repeating the same name 50,000 times repeats the copy 50,000 times. If the C library offers registration (`metric_register(name)` returning an integer id) the Loup side can intern names: register each distinct name once, keep the ids in a `dict[string, int]`, and call `metric_add_id(id, value)` afterwards, which passes only integers. Both designs take their calls as parameters, the `c…` functions are the bindings, and this run passes fakes that stand in for the C library and count the bytes copied for names over 50,000 updates across four metric names (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+extern native "metr" func metric_add(name: string, v: int64): void;
+extern native "metr" func metric_register(name: string): int32;
+extern native "metr" func metric_add_id(id: int32, v: int64): void;
+
+# The bindings for both designs.
+func cAdd(name: string, v: int): void {
+    metric_add(name, v as int64);
+}
+
+func cRegister(name: string): int {
+    return metric_register(name) as int;
+}
+
+func cAddId(id: int, v: int): void {
+    metric_add_id(id as int32, v as int64);
+}
+
+# Stand in for libmetr in this run, counting the name bytes copied into C.
+var copied: int = 0;
+
+func fakeAdd(name: string, v: int): void {
+    copied = copied + name.length() + 1;
+}
+
+var registeredIds: int = 0;
+
+func fakeRegister(name: string): int {
+    copied = copied + name.length() + 1;
+    registeredIds = registeredIds + 1;
+    return registeredIds;
+}
+
+func fakeAddId(id: int, v: int): void {}
+
+func namePerCall(add: fn(string, int): void, names: list[string], updates: int): void {
+    for (u in 0..updates) {
+        add(names[u % names.length()], u);
+    }
+}
+
+func interned(register: fn(string): int, addId: fn(int, int): void, names: list[string], updates: int): int {
+    var ids: dict[string, int] = {};
+    for (u in 0..updates) {
+        let name = names[u % names.length()];
+        let id = ids.get(name) ?? -1;
+        if (id < 0) {
+            ids[name] = register(name);
+        }
+        addId(ids[name], u);
+    }
+    return ids.length();
+}
+
+func main(): void {
+    let names = ["http.requests", "http.errors", "db.query_ms", "cache.hit"];
+    namePerCall(fakeAdd, names, 50000);
+    println(i"name per call: {$ copied $} bytes copied");
+    copied = 0;
+    let registered = interned(fakeRegister, fakeAddId, names, 50000);
+    println(i"interned ids:  {$ copied $} bytes copied, {$ registered $} registrations");
+}
+@@@END
+
+@@@ROW be7d12da-a36d-514a-a725-09e5958d6328
+@@@LOUP_TOPIC Mutex.tryLock backpressure around a C connection
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor a web handler so that, when the single C license-check connection is busy, the request gets a quick 503 instead of piling up behind a lock? Right now every handler calls `lic.lock()` and waits.
+@@@EXPLANATION
+Waiting on a lock under load turns a slow dependency into a pile-up of blocked requests. `Mutex.tryLock()` returns `Option[MutexGuard[T]]`: `Some(guard)` when the lock was free, `None` immediately when it is held, so the handler can answer 503 and let the client retry (§2-1.8.2). The guard must be released explicitly with `release()` (or the scoped `tryWithLock` used instead), because guards are not released on drop (§2-1.8.2). `cCheck` is the binding over `lic_check`; the handler takes the check as a parameter, and this run passes a fake that stands in for the license server (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). The program holds the connection for one request and shows the busy path and the normal path.
+@@@CODE
+@mode(host.native)
+
+extern native "lic" func lic_check(user: string): int32;
+let LICENSE_CONN: Mutex[int] = Mutex.new(0);
+
+# The binding: one check over the single license connection.
+func cCheck(user: string): bool {
+    return lic_check(user) == 0i32;
+}
+
+# Stands in for the license server in this run.
+func fakeCheck(user: string): bool {
+    return true;
+}
+
+func checkLicense(check: fn(string): bool, user: string): string {
+    match LICENSE_CONN.tryLock() {
+        None => {
+            return i"503 {$ user $}: license server busy, retry";
+        }
+        Some(guard) => {
+            let ok = check(user);
+            guard.set(guard.get() + 1);
+            let calls = guard.get();
+            guard.release();
+            let verdict = if (ok) {
+                "licensed"
+            } else {
+                "not licensed"
+            };
+            return i"200 {$ user $}: {$ verdict $} (check #{$ calls $})";
+        }
+    }
+}
+
+func main(): void {
+    println(checkLicense(fakeCheck, "ana"));
+    let held = LICENSE_CONN.lock(); # another request is mid-check
+    println(checkLicense(fakeCheck, "bo"));
+    held.release();
+    println(checkLicense(fakeCheck, "cy"));
+}
+@@@END
+
+@@@ROW c8eeb3f8-bfe6-5488-a4c9-a7afdec3a66a
+@@@LOUP_TOPIC atomic {} blocks ordering async writes to a C log
+@@@CHECK run
+@@@INSTRUCTION
+How do you serialize records from several async tasks into one C audit-log handle so that sequence numbers and line order always agree, even once tasks start interleaving at `await` points?
+@@@EXPLANATION
+The hazard is a check-then-act split by an `await`: a task takes the next sequence number, suspends, and another task writes first. An `atomic { … }` block is a region with no suspension points (`E_ATOMIC_AWAIT` rejects an `await` inside it), so taking the number and appending the line happen together (§2-1.7). Any slow preparation (formatting, hashing) is awaited before entering the block. The program has three tasks write two records each and checks that the log's sequence numbers are in line order.
+@@@CODE
+@mode(host.scripted)
+
+var nextSeq: int = 1;
+var auditLog: list[string] = []; # native: audit_write(handle, line)
+
+async func prepare(user: string, action: string): Task[string] {
+    return i"{$ user $} {$ action $}";
+}
+
+async func record(user: string, action: string): Task[void] {
+    let body = await prepare(user, action);
+    atomic {
+        auditLog.push(i"{$ nextSeq $} {$ body $}");
+        nextSeq = nextSeq + 1;
+    }
+}
+
+async func session(user: string): Task[void] {
+    await record(user, "login");
+    await record(user, "export");
+}
+
+await session("ines");
+await session("tomas");
+await session("wei");
+var ordered = true;
+var expect = 1;
+for (line in auditLog) {
+    println(line);
+    if (line.split(" ")[0].toInt() != expect) {
+        ordered = false;
+    }
+    expect = expect + 1;
+}
+
+println(i"sequence matches line order: {$ ordered $}");
+@@@END
+
+@@@ROW d8b27e68-ab28-5f71-a28c-a1c53b3d4a83
+@@@LOUP_TOPIC thread-per-file parallelism over a reentrant C routine
+@@@CHECK run
+@@@INSTRUCTION
+How do you parallelize a CLI that computes a perceptual hash (a reentrant C routine) for every image named on the command line, without copying image data between threads? Assume the file list is long and images are large.
+@@@EXPLANATION
+Pass each thread the file name, not the pixels: the worker loads its own image, hashes it, and returns a small result, so image data is never shared or copied between threads and the closure captures only a `string`. The C routine, being reentrant, is declared with `@unsafe("threadSafe: …")` in the native module, which is what allows workers to call it concurrently. The main thread keeps the handles in order and prints results in command-line order. The program derives pixels from the file name in place of loading; `cHash` is the binding over the C routine, and the workers take the hash as a parameter, so this run passes a pure-Loup average hash that stands in for the C library (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+@unsafe("threadSafe: phash16 reads only the pixels it is given (libphash docs, Threading)")
+extern native "phash" func phash16(px: bytes): uint16;
+
+func loadPixels(path: string): list[int] {
+    var px: list[int] = [];
+    for (i in 0..16) {
+        px.push((path.length() * 37 + i * 53 + path.indexOf(".") * 11) % 256);
+    }
+    return px;
+}
+
+# The binding: the reentrant C hash.
+func cHash(px: list[int]): int {
+    return phash16(bytesFromInts(px)) as int;
+}
+
+# Stands in for libphash in this run: 16-bit average hash.
+func fakeHash(px: list[int]): int {
+    var sum = 0;
+    for (p in px) {
+        sum = sum + p;
+    }
+    let avg = sum / px.length();
+    var bits = 0;
+    for (i in 0..px.length()) {
+        if (px[i] > avg) {
+            bits = bits | (1 << i);
+        }
+    }
+    return bits;
+}
+
+func hashFile(hash: fn(list[int]): int, path: string): string {
+    let px = loadPixels(path); # loaded inside the worker
+    return i"{$ path $}: {$ hash(px) $}";
+}
+
+func main(): void {
+    let args = ["beach.jpg", "beach_copy.jpg", "dog.png", "receipt.tiff"];
+    var hs: list[ThreadHandle[string]] = [];
+    for (a in args) {
+        hs.push(Thread.spawnWith(func() => hashFile(fakeHash, a)));
+    }
+    for (h in hs) {
+        println(h.join());
+    }
+}
+@@@END
+
+@@@ROW dfbb61c4-c123-57e3-8273-fa1be0bf858d
+@@@LOUP_TOPIC bounded pool of C scratch buffers
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor a C-backed spectrogram tool that gives each of 8 threads its own 2 MB scratch buffer, when the device only has 6 MB free? I need it thread-safe and within budget, even if some threads wait.
+@@@EXPLANATION
+Per-thread scratch buys parallelism with memory: eight 2 MB buffers need 16 MB. When the budget is smaller, cap the number of scratch buffers (here two, 4 MB) and make threads borrow one from a small pool guarded by a `synchronized class`; a thread that finds the pool empty waits and retries. The pool is the only shared state, and each borrowed buffer is used by one thread at a time, so the C routine needs no thread-safety claim about shared scratch. `cCompute` is the binding over `spec_compute`; each job takes it as a parameter, and this run passes a fake that stands in for the C routine (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4). Eight jobs run against a two-buffer pool, and the program reports the peak memory used for scratch.
+@@@CODE
+@mode(host.native)
+
+const SCRATCH_MB: int = 2;
+extern native "spectro" func spec_compute(slot: int32, frames: int32): int32;
+
+# The binding: works in the borrowed scratch slot only.
+func cCompute(slot: int, frames: int): int {
+    return spec_compute(slot as int32, frames as int32) as int;
+}
+
+# Stands in for the C routine in this run.
+func fakeCompute(slot: int, frames: int): int {
+    return 64 + frames;
+}
+
+synchronized class ScratchPool implements Sendable {
+    var free: int = 2;
+    var inUse: int = 0;
+    var peak: int = 0;
+
+    pub modifier func tryTake(): int {
+        if (this.free == 0) {
+            return -1;
+        }
+        this.free = this.free - 1;
+        this.inUse = this.inUse + 1;
+        if (this.inUse > this.peak) {
+            this.peak = this.inUse;
+        }
+        return this.free; # the slot index handed out
+    }
+
+    pub modifier func giveBack(): void {
+        this.free = this.free + 1;
+        this.inUse = this.inUse - 1;
+    }
+
+    pub modifier func peakMb(): int {
+        return this.peak * SCRATCH_MB;
+    }
+}
+
+func job(pool: ScratchPool, compute: fn(int, int): int, n: int): int {
+    var slot = -1;
+    while (slot < 0) {
+        safe {
+            slot = pool.tryTake();
+        }
+    }
+    let bins = compute(slot, n);
+    safe {
+        pool.giveBack();
+    }
+    return bins;
+}
+
+func main(): void {
+    let pool = ScratchPool();
+    var hs: list[ThreadHandle[int]] = [];
+    for (n in 0..8) {
+        hs.push(Thread.spawnWith(func() => job(pool, fakeCompute, n)));
+    }
+    var total = 0;
+    for (h in hs) {
+        total = total + h.join();
+    }
+    println(i"bins computed: {$ total $}");
+    safe {
+        println(i"peak scratch: {$ pool.peakMb() $} MB (per-thread design: {$ 8 * SCRATCH_MB $} MB)");
+    }
+}
+@@@END
+
+@@@ROW f3247870-cf70-55bd-bb0f-52de7071e83b
+@@@LOUP_TOPIC debugging @repr(C) layout mismatches with size_of
+@@@CHECK run
+@@@EXT lphc
+@@@INSTRUCTION
+How do you debug a layout mismatch where the C side of our audio library reads garbage from the `sampleRate` field of a struct we pass? The C header says the struct is 16 bytes; I suspect a field type on the Loup side.
+@@@EXPLANATION
+Compare the layouts mechanically. `size_of[T]()` on the Loup `@repr(C)` struct gives the total, and computing each field's offset by C's rules (each field starts at the next multiple of its own size) shows where the two declarations diverge. A classic cause is declaring a field as `int` (`int64_t`, 8 bytes) where C has `int32_t`, which shifts every following field. The program declares the buggy and the fixed struct, prints the offsets computed from the field widths and the `size_of` of each, and shows that only the fixed one matches the header's 16 bytes and puts `sampleRate` at offset 8. `open` is the binding that passes the fixed struct to `aud_open`; it is type-checked here but not run, since interpreters do not execute `extern native` calls (§2-3.4).
+@@@CODE
+@mode(host.native)
+
+@repr(C)
+struct ConfigBuggy {
+    var channels: uint16;
+    var bits: uint16;
+    var frames: int; # BUG: C has int32_t
+    var sampleRate: uint32;
+    var flags: uint32;
+}
+
+@repr(C)
+struct ConfigFixed {
+    var channels: uint16;
+    var bits: uint16;
+    var frames: int32;
+    var sampleRate: uint32;
+    var flags: uint32;
+}
+
+extern native "aud" func aud_open(cfg: ConfigFixed): NativeHandle;
+
+# The binding: only the fixed struct can be handed to C.
+func open(cfg: ConfigFixed): NativeHandle {
+    return aud_open(cfg);
+}
+
+func offsets(widths: list[int]): list[int] {
+    var out: list[int] = [];
+    var at = 0;
+    for (w in widths) {
+        while (at % w != 0) {
+            at = at + 1;
+        }
+        out.push(at);
+        at = at + w;
+    }
+    return out;
+}
+
+func main(): void {
+    println(i"buggy: size {$ size_of[ConfigBuggy]() $}, offsets {$ offsets([2, 2, 8, 4, 4]) $}");
+    println(i"fixed: size {$ size_of[ConfigFixed]() $}, offsets {$ offsets([2, 2, 4, 4, 4]) $}");
+    println("header: size 16, sampleRate at offset 8");
+}
+@@@END
+
+@@@ROW f8567900-6346-5d61-a543-8db6ca8669eb
+@@@LOUP_TOPIC generator over a C row iterator
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+How do you give users of our package a high-level, Loup-native way to walk the rows of a C CSV reader (`csv_next_row(ctx)` returns the field count, -1 at end of file)? They should write an ordinary `for` loop over typed rows and never see the context handle.
+@@@EXPLANATION
+Wrap the C iteration protocol in a generator: `gen func rows(path): Iterable[Result[Row, string]]` owns the reader context, loops on the C "next" function, converts each raw row into a Loup struct, and `yield`s it; when C reports the end, the generator returns. Users get an ordinary `for` loop, and the handle never escapes the generator. Validation also lives there: a malformed row is yielded as an `Err` carrying the line number, so the caller decides whether to stop or skip, and rows before it have already been processed lazily. `CsvReader` is the binding over the C reader; the generator works on any `CsvSource`, and this run passes a fake that stands in for the C library and serves four lines, one of them malformed (the binding is type-checked, not executed: interpreters do not run `extern native` calls, §2-3.4).
+@@@CODE
+@mode(host.native)
+
+from system.text import (parseInt);
+
+extern native "csvr" func csv_open(path: string): NativeHandle;
+extern native "csvr" func csv_next_row(ctx: NativeHandle): int32;
+extern native "csvr" func csv_field(ctx: NativeHandle, i: int32): string;
+extern native "csvr" func csv_close(ctx: NativeHandle): void;
+
+struct Row {
+    var sku: string = "";
+    var qty: int = 0;
+}
+
+interface CsvSource {
+    func nextRow(): list[string];
+    # empty at end of file
+}
+
+# The binding: owns the context, which never leaves the generator.
+class CsvReader implements CsvSource {
+    let ctx: NativeHandle;
+
+    new(path: string) {
+        this.ctx = csv_open(path);
+    }
+
+    pub func nextRow(): list[string] {
+        let n = csv_next_row(this.ctx) as int;
+        var fields: list[string] = [];
+        for (i in 0..n) {
+            fields.push(csv_field(this.ctx, i as int32));
+        }
+        return fields;
+    }
+
+    func finalize(): void {
+        csv_close(this.ctx);
+    }
+}
+
+# Stands in for the C reader in this run: four lines, one malformed.
+class FakeCsv implements CsvSource {
+    let lines: list[string] = ["A-100,4", "B-200,12", "C-300", "D-400,1"];
+    var at: int = 0;
+
+    pub modifier func nextRow(): list[string] {
+        if (this.at == this.lines.length()) {
+            return [];
+        }
+        let fields = this.lines[this.at].split(",");
+        this.at = this.at + 1;
+        return fields;
+    }
+}
+
+gen func rows(src: CsvSource, path: string): Iterable[Result[Row, string]] {
+    var line = 0;
+    while (true) {
+        var fields: list[string] = [];
+        safe {
+            fields = src.nextRow();
+        }
+        if (fields.length() == 0) {
+            break;
+        }
+        line = line + 1;
+        if (fields.length() != 2) {
+            yield Err(i"{$ path $}:{$ line $}: expected 2 fields, got {$ fields.length() $}");
+        } else {
+            match parseInt(fields[1]) {
+                Ok(q) => {
+                    yield Ok(Row(sku = fields[0], qty = q));
+                }
+                Err(e) => {
+                    yield Err(i"{$ path $}:{$ line $}: quantity '{$ fields[1] $}' is not a number");
+                }
+            }
+        }
+    }
+}
+
+func main(): void {
+    var total = 0;
+    for (r in rows(FakeCsv(), "stock.csv")) {
+        var stop = false;
+        match r {
+            Ok(row) => {
+                println(i"{$ row.sku $} x{$ row.qty $}");
+                total = total + row.qty;
+            }
+            Err(e) => {
+                println(i"stopped: {$ e $}");
+                stop = true;
+            }
+        }
+        if (stop) {
+            break;
+        }
+    }
+    println(i"quantity before the error: {$ total $}");
+}
+@@@END
+
+@@@ROW 1e11e243-b535-508a-9469-d968748916e3
+@@@LOUP_TOPIC common extern native pitfalls
+@@@CHECK run
+@@@INSTRUCTION
+I'm debugging a memory-hungry CLI that wraps a C image library, and I keep hitting strange FFI bugs. What are the common pitfalls when calling C from Loup, and how does each one show up? Please demonstrate the ones that can be shown without a native build.
+@@@EXPLANATION
+Five pitfalls come up repeatedly. (1) A `string` with an embedded `\0` is silently truncated by C, because strings cross as NUL-terminated copies; check for `\0` before the call. (2) Declaring a C `int32_t` as Loup `int` (64-bit) shifts every later argument or field; match widths exactly. (3) Narrowing a Loup integer for a C parameter with `as` is checked, so `300 as uint8` throws `NumericOverflowError` rather than wrapping; mask first if wrapping is intended. (4) Holding C resources in raw handles leaks them on error paths; own them in a class with `finalize()` or use `with`. (5) `loup run` type-checks `extern native` calls but cannot execute them, so the C path must be exercised in a native build or kept behind a seam. The program demonstrates (1), (2) and (3), and `loadImage` is a binding over `img_load` with all three fixes applied; it is type-checked but not run, which is pitfall (5) itself.
+@@@CODE
+@mode(host.native)
+
+extern native "imglib" func img_load(path: string, quality: uint8): int32;
+
+# The binding with the fixes applied: NUL checked, width matched, quality clamped before narrowing.
+func loadImage(path: string, quality: int): int {
+    if (path.contains("\0")) {
+        throw ValueError(i"path contains NUL; C would see only part of it");
+    }
+    let q = if (quality > 100) {
+        100
+    } else {
+        quality
+    };
+    return img_load(path, q as uint8) as int;
+}
+
+func main(): void {
+    # (1) embedded NUL: C would see only "logo"
+    let name = "logo\0.png";
+    let cut = name.substring(0, name.indexOf("\0"));
+    println(i"pitfall 1: Loup length {$ name.length() $}, C would see '{$ cut $}'");
+    # (2) width mismatch: int is 8 bytes, int32 is 4
+    println(i"pitfall 2: size_of[int] = {$ size_of[int]() $}, size_of[int32] = {$ size_of[int32]() $}");
+    # (3) checked narrowing
+    let quality = 300;
+    try {
+        let q = quality as uint8;
+        println(q);
+    } catch (NumericOverflowError as e) {
+        println(i"pitfall 3: {$ e.message $}");
+    }
+    let masked = (quality & 0xFF) as uint8;
+    let clamped = if (quality > 100) {
+        100
+    } else {
+        quality
+    };
+    println(i"fix 3: masked explicitly -> {$ masked $}; better: clamp -> {$ clamped $}");
+}
+@@@END

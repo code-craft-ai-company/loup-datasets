@@ -1,0 +1,1678 @@
+@@@ROW 11f55a58-3107-5dad-94e2-646250ae3195
+@@@LOUP_TOPIC payload error enums in a portable sensor library
+@@@LIB_NAME adcsample
+@@@CHECK run
+@@@INSTRUCTION
+Our firmware team validates every sample from a 12-bit ADC inside a sensor-polling loop. What practices should we follow when designing the error type for that validation so that rejecting a bad sample costs no heap allocation and no stack unwinding?
+@@@EXPLANATION
+For a hot validation path, model the failure as a value rather than an exception: a small payload enum used as the `E` of `Result[T, E]`. Unit variants (`Disconnected`) and int payloads (`Saturated(raw)`) carry no strings, so building one allocates nothing, and returning `Err(...)` is an ordinary return rather than an unwind. Exhaustive `match` (§1-9.4) means adding a new fault later forces every handler to be updated. The validator lives in a `@mode(portable)` library (§1-2.4.7): the same source is compiled into the freestanding firmware image, where `throw`/`catch` do not exist (§1-18), and into this host harness, which feeds it a fixed batch of raw readings and counts each fault kind. Text is produced only by the harness, never by the device code.
+@@@LIB
+@mode(portable)
+
+## Why a raw ADC sample was rejected. No strings: cheap to build and compare.
+pub enum SampleFault {
+    Disconnected,
+    Saturated(raw: int),
+    BelowFloor(raw: int),
+}
+
+pub const ADC_MAX = 4095;
+pub const FLOOR = 40;
+
+pub func validate(raw: int): Result[int, SampleFault] {
+    if (raw < 0) {
+        return Err(SampleFault.Disconnected);
+    }
+    if (raw >= ADC_MAX) {
+        return Err(SampleFault.Saturated(raw = raw));
+    }
+    if (raw < FLOOR) {
+        return Err(SampleFault.BelowFloor(raw = raw));
+    }
+    return Ok(raw);
+}
+@@@CODE
+@mode(host.scripted)
+
+from adcsample import (SampleFault, validate);
+
+let samples = [512, -1, 4095, 13, 2048, 700];
+var accepted = 0;
+var disconnected = 0;
+var saturated = 0;
+var low = 0;
+for (raw in samples) {
+    match validate(raw) {
+        Ok(_) => { accepted = accepted + 1; },
+        Err(fault) => match fault {
+            Disconnected => { disconnected = disconnected + 1; },
+            Saturated(_) => { saturated = saturated + 1; },
+            BelowFloor(_) => { low = low + 1; },
+        },
+    }
+}
+println(i"accepted={$ accepted $} disconnected={$ disconnected $} saturated={$ saturated $} low={$ low $}");
+@@@END
+@@@ROW 3a41384d-982b-55ee-8d90-196ed8df18b0
+@@@LOUP_TOPIC payload error enums in Result[T, E]
+@@@CHECK run
+@@@INSTRUCTION
+I'm publishing a Loup package that parses ISO-8601 durations such as "PT1H30M". How should its public error type be shaped so that callers can declaratively match on each failure kind instead of string-comparing messages, and so the parser stays fast on the success path?
+@@@EXPLANATION
+A library should expose a closed payload enum as its error type and return `Result[int, DurationError]`. Callers then write a `match` with one arm per variant, and the compiler rejects a match that forgets a variant (§1-9.4), which is far more declarative than inspecting message text. Each variant carries exactly the data needed to explain the failure (the offending character and its position, or the unit letter), and a separate `describe` function turns a variant into text only when someone wants to print it, so the parser itself never formats strings. The program parses a few durations into seconds and shows a caller reacting differently to each variant.
+@@@CODE
+@mode(host.scripted)
+
+enum DurationError {
+    MissingPrefix,
+    BadUnit(unit: string, pos: int),
+    Empty,
+}
+
+func describe(e: DurationError): string {
+    return match e {
+        MissingPrefix => "duration must start with 'PT'",
+        BadUnit(u, p) => i"unknown unit '{$ u $}' at position {$ p $}",
+        Empty => "no components after 'PT'",
+    };
+}
+
+## Seconds in a duration like PT1H30M15S.
+func parseDuration(text: string): Result[int, DurationError] {
+    if (not text.startsWith("PT")) {
+        return Err(DurationError.MissingPrefix);
+    }
+    if (text.length() == 2) {
+        return Err(DurationError.Empty);
+    }
+    var total = 0;
+    var digits = 0;
+    var pos = 2;
+    for (ch in text.substring(2, text.length()).chars()) {
+        if ("0123456789".contains(ch)) {
+            digits = digits * 10 + ch.toInt();
+        } else if (ch == "H") {
+            total = total + digits * 3600;
+            digits = 0;
+        } else if (ch == "M") {
+            total = total + digits * 60;
+            digits = 0;
+        } else if (ch == "S") {
+            total = total + digits;
+            digits = 0;
+        } else {
+            return Err(DurationError.BadUnit(unit = ch, pos = pos));
+        }
+        pos = pos + 1;
+    }
+    return Ok(total);
+}
+
+for (input in ["PT1H30M", "1H", "PT", "PT5X"]) {
+    match parseDuration(input) {
+        Ok(secs) => println(i"{$ input $} = {$ secs $}s"),
+        Err(DurationError.MissingPrefix) => println(i"{$ input $}: retry with PT prefix"),
+        Err(e) => println(i"{$ input $}: {$ describe(e) $}"),
+    }
+}
+@@@END
+@@@ROW 40626ab9-92a9-5391-97c0-d49e0b8b946f
+@@@LOUP_TOPIC custom exception class hierarchies
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing the failure model for a command-line backup tool. Each failure should map to a distinct exit status and a single readable line on stderr. Show me a good way to lay out Loup exception classes for this so the top-level handler stays tiny.
+@@@EXPLANATION
+Give the tool one base exception class that carries what the top level needs, here an `exitStatus` field, and derive specific classes from it (`class UsageError : BackupError`). Code deep in the tool throws the specific class; the entry point needs a single `catch (BackupError as e)` because a catch clause also matches subclasses (§1-18.5). Anything that is not a `BackupError` is a bug and is deliberately not caught, so it still produces the full uncaught-exception report (§1-18.4). The program simulates three invocations and prints the line and the status each would exit with, instead of calling `exit` so all three runs are visible.
+@@@CODE
+@mode(host.scripted)
+
+class BackupError : Exception {
+    pub let exitStatus: int;
+
+    new(exitStatus: int, msg: string) {
+        super(msg);
+        this.exitStatus = exitStatus;
+    }
+}
+
+class UsageError : BackupError {
+    new(msg: string) {
+        super(64, msg);
+    }
+}
+
+class SourceMissing : BackupError {
+    new(path: string) {
+        super(66, i"source directory '{$ path $}' does not exist");
+    }
+}
+
+func runBackup(argv: list[string]): void {
+    if (argv.length() != 2) {
+        throw UsageError("usage: backup <source> <dest>");
+    }
+    if (argv[0] == "/nonexistent") {
+        throw SourceMissing(argv[0]);
+    }
+    println(i"backed up {$ argv[0] $} -> {$ argv[1] $}");
+}
+
+## The whole top level: one catch, one line, one status.
+func exitStatusFor(argv: list[string]): int {
+    try {
+        runBackup(argv);
+        return 0;
+    } catch (BackupError as e) {
+        println(i"backup: {$ e.message $}");
+        return e.exitStatus;
+    }
+}
+
+for (argv in [["/home/ada", "/mnt/usb"], ["/home/ada"], ["/nonexistent", "/mnt/usb"]]) {
+    println(i"exit status {$ exitStatusFor(argv) $}");
+}
+@@@END
+@@@ROW 411e4b98-8cdc-52ee-9278-70b288a075f8
+@@@LOUP_TOPIC exception chaining with throw ... from
+@@@CHECK run
+@@@INSTRUCTION
+My log-grep CLI calls readText on each path the user passes, and when a file is missing the user just sees a bare IoError mentioning read_text. What's the idiomatic way to wrap that failure in my own error type that names the pattern and the file, without losing the original OS error?
+@@@EXPLANATION
+Catch the `IoError` at the point where you know the extra context, then throw your own exception with `throw ... from e` (§1-6.10). The new exception carries the user-facing story (which search, which file) while its `cause` keeps the original `IoError` with its `code` (2 means the file does not exist). If the wrapped error goes uncaught, the runtime's report prints the whole cause chain (§1-18.4); if it is caught, the handler can still reach the OS error through `e.cause`. Do not convert the `IoError` into a string message: that throws away the error number that a caller may want to branch on.
+@@@CODE
+@mode(host.scripted)
+
+class SearchError : Exception {
+    pub let path: string;
+
+    new(path: string, msg: string) {
+        super(msg);
+        this.path = path;
+    }
+}
+
+func countMatches(pattern: string, path: string): int {
+    var text = "";
+    try {
+        text = readText(path);
+    } catch (IoError as e) {
+        throw SearchError(path, i"cannot search '{$ path $}' for '{$ pattern $}'") from e;
+    }
+    var hits = 0;
+    for (line in text.split("\n")) {
+        if (line.contains(pattern)) {
+            hits = hits + 1;
+        }
+    }
+    return hits;
+}
+
+try {
+    println(countMatches("ERROR", "missing-service.log"));
+} catch (SearchError as e) {
+    println(i"loggrep: {$ e.message $}");
+    match e.cause {
+        Some(c) => {
+            let io = c as IoError;
+            println(i"  caused by os error {$ io.code $}");
+        },
+        None => println("  no underlying cause"),
+    }
+}
+@@@END
+@@@ROW 5320a18e-0c85-55eb-a5f4-6f8ef03e1a64
+@@@LOUP_TOPIC custom exception class hierarchies
+@@@CHECK run
+@@@INSTRUCTION
+We're building the request handlers for a busy HTTP API. Each handler can fail with "not found", "bad request" or "conflict", and the router must turn any of them into the right status code. What error-class design keeps this maintainable as we add more handlers and more failure kinds?
+@@@EXPLANATION
+Put the protocol mapping in one base class, `HttpError`, whose constructor takes the status code, and give each failure kind a small subclass that fixes its status. Handlers throw the subclass with a message that makes sense to the client; the router catches `HttpError` once and builds the response from `status` and `message`. Adding a new kind (say `Gone`) is one three-line class and no change to the router. Unexpected exceptions such as a `KeyError` from a bug are caught separately and mapped to 500, so client errors and server bugs never blur together. Each request here is independent, so the same structure carries over when handlers run as concurrent tasks.
+@@@CODE
+@mode(host.scripted)
+
+class HttpError : Exception {
+    pub let status: int;
+
+    new(status: int, msg: string) {
+        super(msg);
+        this.status = status;
+    }
+}
+
+class NotFound : HttpError {
+    new(msg: string) {
+        super(404, msg);
+    }
+}
+
+class BadRequest : HttpError {
+    new(msg: string) {
+        super(400, msg);
+    }
+}
+
+class Conflict : HttpError {
+    new(msg: string) {
+        super(409, msg);
+    }
+}
+
+let accounts = {"ada": 120, "grace": 75};
+
+func handle(path: string): string {
+    let parts = path.split("/");
+    if (parts.length() != 3) {
+        throw BadRequest(i"malformed path {$ path $}");
+    }
+    let user = parts[2];
+    if (parts[1] == "create") {
+        if (accounts.get(user).is_some()) {
+            throw Conflict(i"account {$ user $} already exists");
+        }
+        return "created";
+    }
+    if (parts[1] == "debug") {
+        return str(accounts["root"]);
+    }
+    match accounts.get(user) {
+        Some(balance) => return i"balance {$ balance $}",
+        None => throw NotFound(i"no account {$ user $}"),
+    }
+}
+
+func route(path: string): void {
+    try {
+        println(i"200 {$ handle(path) $}");
+    } catch (HttpError as e) {
+        println(i"{$ e.status $} {$ e.message $}");
+    } catch (Exception as e) {
+        println(i"500 internal error ({$ e.message $})");
+    }
+}
+
+for (path in ["/balance/ada", "/balance/zed", "/create/grace", "/oops", "/debug/x"]) {
+    route(path);
+}
+@@@END
+@@@ROW 6bd8ce59-0644-57c1-a3a7-c20b60e44347
+@@@LOUP_TOPIC From[E] error conversion for the ? operator in a portable driver stack
+@@@LIB_NAME thermostat
+@@@CHECK run
+@@@INSTRUCTION
+In a thermostat controller, the I2C driver layer reports failures as a DriverFault struct (register address plus status byte), but the control loop should only ever see a ControlError. Implement that layering in Loup so the loop can use `?` on driver calls without hand-converting every error.
+@@@EXPLANATION
+Keep one error type per layer and let `?` translate between them. The driver returns `Result[int, DriverFault]`; the controller's functions return `Result[int, ControlError]`. Because `ControlError` implements `From[DriverFault]` with a `static func from`, a `?` applied to a driver result inside a controller function converts the fault automatically (§1-5.7); without that implementation the compiler reports `E_PROPAGATE_MISSING_FROM`. Both error types are structs, so the driver and controller fit in a `@mode(portable)` library (§1-2.4.7) that the firmware image compiles as-is; the host harness here simulates a dead sensor on register 41 and prints what the control loop would decide.
+@@@LIB
+@mode(portable)
+
+pub struct DriverFault {
+    pub let register: int;
+    pub let status: int;
+}
+
+pub struct ControlError implements From[DriverFault] {
+    pub let register: int;
+    pub let status: int;
+
+    pub static func from(f: DriverFault): ControlError {
+        return ControlError(register = f.register, status = f.status);
+    }
+}
+
+## Simulated I2C read: register 41 is wired to a dead sensor.
+pub func readRegister(register: int): Result[int, DriverFault] {
+    if (register == 41) {
+        return Err(DriverFault(register = register, status = 7));
+    }
+    return Ok(210 + register);
+}
+
+## Temperature in tenths of a degree from two registers.
+pub func readTemperature(hi: int, lo: int): Result[int, ControlError] {
+    let a = readRegister(hi)?;
+    let b = readRegister(lo)?;
+    return Ok((a + b) / 2);
+}
+@@@CODE
+@mode(host.scripted)
+
+from thermostat import (readTemperature, ControlError);
+
+func controlStep(hi: int, lo: int): void {
+    match readTemperature(hi, lo) {
+        Ok(t) => println(i"temp {$ t $} -> heater {$ t < 230 $}"),
+        Err(e) => println(
+            i"control loop paused: sensor bus fault at register {$ e.register $} (status {$ e.status $})"
+        ),
+    }
+}
+
+controlStep(10, 12);
+controlStep(10, 41);
+@@@END
+@@@ROW 6f288505-cc1c-5efa-856d-847240004c01
+@@@LOUP_TOPIC structured exception classes with fields and stackTrace
+@@@CHECK run
+@@@INSTRUCTION
+Code review request. A teammate's payroll module has this:
+
+```
+class PayrollError : Exception {}
+...
+throw PayrollError("bad row");
+```
+
+When production logs show "bad row" we can't tell which employee or field failed. What should the error type carry, and how do we get at the low-level details when debugging?
+@@@EXPLANATION
+A message-only error forces whoever debugs it to reconstruct context. Give the class the structured fields a debugger needs (`employeeId`, `field`) and build the message from them in the constructor, so logs are readable and code can still branch on the fields. Every exception also records where it was constructed: `stackTrace` is a list of frames, innermost first, with `file`, `line` and `function` (§1-18.1), so a log line can include the exact throw site without a debugger attached. The program shows the reviewed version: it rejects a row, then prints both the structured fields and the top stack frame.
+@@@CODE
+@mode(host.scripted)
+
+class PayrollError : Exception {
+    pub let employeeId: int;
+    pub let field: string;
+
+    new(employeeId: int, field: string, problem: string) {
+        super(i"employee {$ employeeId $}: {$ field $} {$ problem $}");
+        this.employeeId = employeeId;
+        this.field = field;
+    }
+}
+
+struct Row {
+    id: int;
+    hours: int;
+    rate: int;
+}
+
+func grossPay(row: Row): int {
+    if (row.hours < 0 or row.hours > 100) {
+        throw PayrollError(row.id, "hours", i"out of range ({$ row.hours $})");
+    }
+    if (row.rate <= 0) {
+        throw PayrollError(row.id, "rate", "must be positive");
+    }
+    return row.hours * row.rate;
+}
+
+let rows = [Row(id = 101, hours = 38, rate = 25), Row(id = 102, hours = 160, rate = 30)];
+for (row in rows) {
+    try {
+        println(i"{$ row.id $}: {$ grossPay(row) $}");
+    } catch (PayrollError as e) {
+        println(i"rejected: {$ e.message $}");
+        println(i"  id={$ e.employeeId $} field={$ e.field $}");
+        let top = e.stackTrace[0];
+        println(i"  thrown in {$ top.function $} at line {$ top.line $}");
+    }
+}
+@@@END
+@@@ROW a4044157-2071-53ef-a114-c6c1f1ad4159
+@@@LOUP_TOPIC Sendable struct errors returned from threads
+@@@CHECK run
+@@@INSTRUCTION
+We split image thumbnailing across worker threads, one shard of filenames per thread. When a shard fails I want the main thread to learn which shard and which file broke, but I don't want a thread failure to be an exception that tears down the join loop. How should the shard error be designed and wrapped?
+@@@EXPLANATION
+Have each thread return a `Result` whose error is a struct value. Structs, strings and ints are `Sendable`, so they cross the thread boundary freely, while a class instance captured or shared between threads is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1). The worker reports the file-level failure; the main thread wraps it with the shard index it already knows, producing a `ShardFailure` without any exception leaving a thread. `ThreadHandle.join()` would rethrow an exception thrown inside the thread, so returning `Err` keeps the join loop simple and lets every shard finish. Value errors also cost nothing extra to move: no stack trace is captured on this path.
+@@@CODE
+@mode(host.scripted)
+
+struct FileError {
+    file: string;
+    reason: string;
+}
+
+struct ShardFailure {
+    shard: int;
+    inner: FileError;
+}
+
+func thumbnailShard(files: list[string]): Result[int, FileError] {
+    var done = 0;
+    for (f in files) {
+        if (not f.endsWith(".png") and not f.endsWith(".jpg")) {
+            return Err(FileError(file = f, reason = "unsupported format"));
+        }
+        done = done + 1;
+    }
+    return Ok(done);
+}
+
+let shards = [["a.png", "b.jpg"], ["c.png", "notes.txt"], ["d.jpg"]];
+var handles: list[ThreadHandle[Result[int, FileError]]] = [];
+for (shard in shards) {
+    handles.push(Thread.spawnWith(func() => thumbnailShard(shard)));
+}
+
+var failures: list[ShardFailure] = [];
+var total = 0;
+var index = 0;
+for (h in handles) {
+    match h.join() {
+        Ok(n) => { total = total + n; },
+        Err(fe) => failures.push(ShardFailure(shard = index, inner = fe)),
+    }
+    index = index + 1;
+}
+println(i"thumbnails made: {$ total $}");
+for (f in failures) {
+    println(i"shard {$ f.shard $}: {$ f.inner.file $} ({$ f.inner.reason $})");
+}
+@@@END
+@@@ROW cb01c9e0-4206-57e7-b7f4-3a9e35e82449
+@@@LOUP_TOPIC payload error enums in Result[T, E]
+@@@CHECK run
+@@@INSTRUCTION
+Refactor this signup endpoint helper so its errors stop being raw strings:
+
+```
+func register(email: string, age: int): Result[string, string] {
+    if (not email.contains("@")) { return Err("bad email"); }
+    if (age < 13) { return Err("too young"); }
+    return Ok(email);
+}
+```
+
+The web layer currently does `if (err == "too young")` to choose a response, which breaks whenever someone edits the wording.
+@@@EXPLANATION
+Replace the string with an enum that names each rejection, and keep the wording in one function that renders it. The web layer then matches on variants, so the compiler checks that every rejection gets a response (§1-9.4), and editing a message can no longer change behaviour. Payloads keep the useful data (the minimum age, the offending email) so the response can still be specific. The refactored helper has the same shape as before, `Result[string, SignupError]`, so its callers change only in their `match`. The program runs three signups through the new helper and maps each outcome to an HTTP status.
+@@@CODE
+@mode(host.scripted)
+
+enum SignupError {
+    InvalidEmail(email: string),
+    UnderMinimumAge(minimum: int),
+}
+
+func render(e: SignupError): string {
+    return match e {
+        InvalidEmail(addr) => i"'{$ addr $}' is not an email address",
+        UnderMinimumAge(min) => i"you must be at least {$ min $} to sign up",
+    };
+}
+
+func register(email: string, age: int): Result[string, SignupError] {
+    if (not email.contains("@")) {
+        return Err(SignupError.InvalidEmail(email = email));
+    }
+    if (age < 13) {
+        return Err(SignupError.UnderMinimumAge(minimum = 13));
+    }
+    return Ok(email);
+}
+
+func respond(email: string, age: int): void {
+    match register(email, age) {
+        Ok(addr) => println(i"201 welcome {$ addr $}"),
+        Err(e) => {
+            let status = match e {
+                InvalidEmail(_) => 422,
+                UnderMinimumAge(_) => 403,
+            };
+            println(i"{$ status $} {$ render(e) $}");
+        },
+    }
+}
+
+respond("ada@example.org", 36);
+respond("ada.example.org", 36);
+respond("kid@example.org", 9);
+@@@END
+@@@ROW fad027eb-730f-55f1-b285-55f87b3574f2
+@@@LOUP_TOPIC compact struct and unit-enum error values
+@@@CHECK run
+@@@INSTRUCTION
+A CSV linting command validates about 50,000 lines and reports every bad cell at the end. Right now each error copies the whole offending line into its message, and memory balloons on dirty files. How should I wrap per-cell failures so they stay small?
+@@@EXPLANATION
+Record where the problem is, not a copy of the data around it. A `CellFault` struct holding the line number, the column index and a unit-only enum for the kind is a few machine words, however long the line is; the report is rendered at the end from those coordinates. The unit-only `Kind` enum carries no payload at all, so each fault is three small fields. If the user wants the text, the reporter can re-read the one line it is about to print. The program lints a small sample, accumulates compact faults in one list, and prints them only at the end.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+enum Kind {
+    Empty;
+    NotNumeric;
+    WrongColumnCount;
+}
+
+struct CellFault {
+    line: int;
+    column: int;
+    kind: Kind;
+}
+
+func lint(lines: list[string]): list[CellFault] {
+    var out: list[CellFault] = [];
+    var lineNo = 0;
+    for (line in lines) {
+        lineNo = lineNo + 1;
+        let cells = line.split(",");
+        if (cells.length() != 3) {
+            out.push(CellFault(line = lineNo, column = 0, kind = Kind.WrongColumnCount));
+            continue;
+        }
+        var col = 0;
+        for (cell in cells) {
+            col = col + 1;
+            if (cell.trim().length() == 0) {
+                out.push(CellFault(line = lineNo, column = col, kind = Kind.Empty));
+            } else if (col > 1 and parseInt(cell.trim()).is_err()) {
+                out.push(CellFault(line = lineNo, column = col, kind = Kind.NotNumeric));
+            }
+        }
+    }
+    return out;
+}
+
+let data = ["sku-1,4,250", "sku-2,,99", "sku-3,7", "sku-4,two,10"];
+let faults = lint(data);
+println(i"{$ faults.length() $} faults in {$ data.length() $} lines");
+for (f in faults) {
+    println(i"line {$ f.line $} col {$ f.column $}: {$ f.kind $}");
+}
+@@@END
+@@@ROW 036e87e0-bd7c-5af3-b4fa-aae1380f39fe
+@@@LOUP_TOPIC string errors vs error enums vs exception classes
+@@@CHECK run
+@@@INSTRUCTION
+On a smart electricity meter with very little RAM, I'm choosing between three ways to report a failed tariff lookup: returning a string message, returning a payload enum, or throwing an exception subclass. Compare the three in Loup, side by side, for how much state each failure carries and how maintainable the handling code is.
+@@@EXPLANATION
+All three work, but they carry different amounts of state and give different guarantees. A `Result[int, string]` is easy to write but every failure builds a string and callers can only compare text. A payload enum like `TariffError.UnknownBand(band)` carries only an int and lets the compiler check that every caller's `match` is exhaustive, which is the most maintainable choice. An exception subclass carries a message, an optional cause and a captured stack trace (§1-18.1), which is great for diagnosing rare bugs but is the heaviest per failure and is unavailable in freestanding builds. The program performs the same failing lookup three ways and prints what each caller receives.
+@@@CODE
+@mode(host.scripted)
+
+let rates = {1: 12, 2: 18, 3: 31};
+
+# 1. String error: simple, but the caller can only compare text.
+func rateAsString(band: int): Result[int, string] {
+    match rates.get(band) {
+        Some(r) => return Ok(r),
+        None => return Err(i"unknown tariff band {$ band $}"),
+    }
+}
+
+# 2. Payload enum: one int of state, exhaustively matchable.
+enum TariffError {
+    UnknownBand(band: int),
+}
+
+func rateAsEnum(band: int): Result[int, TariffError] {
+    match rates.get(band) {
+        Some(r) => return Ok(r),
+        None => return Err(TariffError.UnknownBand(band = band)),
+    }
+}
+
+# 3. Exception: message + cause + stack trace, unwinds to a handler.
+class TariffMissing : Exception {}
+
+func rateOrThrow(band: int): int {
+    match rates.get(band) {
+        Some(r) => return r,
+        None => throw TariffMissing(i"unknown tariff band {$ band $}"),
+    }
+}
+
+println(repr(rateAsString(9)));
+match rateAsEnum(9) {
+    Ok(r) => println(r),
+    Err(UnknownBand(b)) => println(i"enum error, band={$ b $}"),
+}
+try {
+    println(rateOrThrow(9));
+} catch (TariffMissing as e) {
+    println(i"exception: {$ e.message $} (trace frames: {$ e.stackTrace.length() $})");
+}
+@@@END
+@@@ROW 1c7afd7c-6b34-5de7-8455-8a7a562133fd
+@@@LOUP_TOPIC From[E] conversion vs map_err vs throw ... from
+@@@CHECK run
+@@@INSTRUCTION
+In a geocoding library, low-level HTTP failures need to become the library's own GeocodeError. Contrast the three wrapping techniques Loup offers (implementing From so `?` converts, calling `map_err` at the call site, and catching then rethrowing with `throw ... from`) and say which scales best as the library grows.
+@@@EXPLANATION
+`From[E]` puts the conversion on the target type once; every `?` in every function that returns `Result[_, GeocodeError]` then converts automatically (§1-5.7), which scales best when many functions call the same lower layer. `map_err` converts at a single call site and is the right tool when one call needs a special message. `throw ... from e` is the exception-world equivalent: the new exception keeps the old one as its `cause` (§1-6.10) and is appropriate when the lower layer throws rather than returning a `Result`. The program wraps the same transport failure all three ways and prints the result of each.
+@@@CODE
+@mode(host.scripted)
+
+struct HttpFailure {
+    status: int;
+}
+
+class GeocodeError : Exception implements From[HttpFailure] {
+    pub static func from(f: HttpFailure): GeocodeError {
+        return GeocodeError(i"geocoding service returned {$ f.status $}");
+    }
+}
+
+func fetch(query: string): Result[string, HttpFailure] {
+    if (query.length() == 0) {
+        return Err(HttpFailure(status = 400));
+    }
+    return Ok("51.50,-0.12");
+}
+
+# 1. From + ?: conversion written once, applied everywhere.
+func lookupWithFrom(q: string): Result[string, GeocodeError] {
+    let body = fetch(q)?;
+    return Ok(body);
+}
+
+# 2. map_err: conversion chosen at this call site.
+func lookupWithMapErr(q: string): Result[string, string] {
+    return fetch(q).map_err(func(f: HttpFailure): string { return i"lookup of '{$ q $}' failed ({$ f.status $})"; });
+}
+
+# 3. Exceptions: a throwing transport layer, caught and rethrown with the original as cause.
+class TransportError : Exception {}
+
+func fetchOrThrow(query: string): string {
+    if (query.length() == 0) {
+        throw TransportError("HTTP 400 from geocoding service");
+    }
+    return "51.50,-0.12";
+}
+
+func lookupOrThrow(q: string): string {
+    try {
+        return fetchOrThrow(q);
+    } catch (TransportError as e) {
+        throw GeocodeError(i"cannot geocode '{$ q $}'") from e;
+    }
+}
+
+match lookupWithFrom("") {
+    Ok(v) => println(v),
+    Err(e) => println(i"From:    {$ e.message $}"),
+}
+println(i"map_err:  {$ lookupWithMapErr("").unwrap_err() $}");
+try {
+    lookupOrThrow("");
+} catch (GeocodeError as e) {
+    println(i"from e:  {$ e.message $}, has cause {$ e.cause.is_some() $}");
+}
+@@@END
+@@@ROW 37b5771e-ff57-59a5-8832-4461ff016f96
+@@@LOUP_TOPIC error enums vs sentinel codes vs Option in a portable motor driver
+@@@LIB_NAME stepper
+@@@CHECK run
+@@@INSTRUCTION
+Old embedded C habits die hard: our motor-driver code returns -1, -2 or -3 for errors. Compare that sentinel-integer approach with a Loup error enum and with returning Option for a stepper-motor position command, and explain which scales once the driver supports a dozen fault kinds.
+@@@EXPLANATION
+A sentinel int mixes errors into the value space: nothing stops a caller from using -2 as a position, and a new code silently falls into whatever `else` branch existed. `Option[int]` removes the mixing (the caller must handle `None`) but says nothing about why the command failed. A `Result[int, MotorFault]` with one variant per fault keeps values and errors apart, carries data per fault, and makes every `match` exhaustive, so adding the thirteenth fault is a compile error at each unhandled site rather than a silent bug (§1-9.4). All three variants of the driver are in one `@mode(portable)` library (§1-2.4.7), the code that would be flashed; the host harness issues the same bad command through each API and prints what the caller sees.
+@@@LIB
+@mode(portable)
+
+pub const MAX_STEPS = 2000;
+
+# C style: negative numbers are errors.
+pub func moveSentinel(target: int, enabled: bool): int {
+    if (not enabled) {
+        return -1;
+    }
+    if (target > MAX_STEPS) {
+        return -2;
+    }
+    return target;
+}
+
+# Option: absence is explicit, but the reason is lost.
+pub func moveOption(target: int, enabled: bool): Option[int] {
+    if (not enabled or target > MAX_STEPS) {
+        return None;
+    }
+    return Some(target);
+}
+
+# Result + enum: explicit and explained.
+pub enum MotorFault {
+    DriverDisabled,
+    BeyondTravel(requested: int, limit: int),
+}
+
+pub func moveResult(target: int, enabled: bool): Result[int, MotorFault] {
+    if (not enabled) {
+        return Err(MotorFault.DriverDisabled);
+    }
+    if (target > MAX_STEPS) {
+        return Err(MotorFault.BeyondTravel(requested = target, limit = MAX_STEPS));
+    }
+    return Ok(target);
+}
+@@@CODE
+@mode(host.scripted)
+
+from stepper import (moveSentinel, moveOption, moveResult, MotorFault);
+
+let pos = moveSentinel(2500, true);
+println(i"sentinel: position {$ pos $} (oops, used as a position)");
+println(i"option:   {$ repr(moveOption(2500, true)) $}");
+match moveResult(2500, true) {
+    Ok(p) => println(i"result:   at {$ p $}"),
+    Err(MotorFault.DriverDisabled) => println("result:   enable the driver first"),
+    Err(MotorFault.BeyondTravel(r, l)) => println(i"result:   {$ r $} exceeds travel limit {$ l $}"),
+}
+@@@END
+@@@ROW 739a154a-4967-5a1c-80ba-c1640c2e441a
+@@@LOUP_TOPIC exception chaining vs nested Result errors
+@@@CHECK run
+@@@INSTRUCTION
+For a page-table allocator in a hobby OS userland tool, which is better for wrapping a lower-level failure: Loup exception chaining with `throw ... from`, or returning a Result whose error struct holds the inner error as a field? Put both side by side and tell me when to prefer each.
+@@@EXPLANATION
+Exception chaining keeps the wrapped error in the standard `cause` slot, and the runtime prints the whole chain for an uncaught failure (§1-6.10); the intermediate functions do not mention the error in their signatures. A `Result` whose error struct nests the inner error is explicit in every signature and has to be passed on step by step, but it is a plain value: it costs no unwinding, works in freestanding builds where exceptions are compiled out, and the caller cannot forget it. Prefer chaining for rare, unrecoverable conditions that should end up in a log, and nested `Result` errors for expected failures the caller acts on. Both versions below report the same exhausted frame pool.
+@@@CODE
+@mode(host.scripted)
+
+class OutOfFrames : Exception {}
+class MapFailed : Exception {}
+
+func allocFrameOrThrow(free: int): int {
+    if (free == 0) {
+        throw OutOfFrames("physical frame pool exhausted");
+    }
+    return 4096;
+}
+
+func mapPageOrThrow(vaddr: int, free: int): int {
+    try {
+        return allocFrameOrThrow(free);
+    } catch (OutOfFrames as e) {
+        throw MapFailed(i"cannot map page at {$ vaddr $}") from e;
+    }
+}
+
+struct FrameError {
+    reason: string;
+}
+
+struct MapError {
+    vaddr: int;
+    inner: FrameError;
+}
+
+func allocFrame(free: int): Result[int, FrameError] {
+    if (free == 0) {
+        return Err(FrameError(reason = "physical frame pool exhausted"));
+    }
+    return Ok(4096);
+}
+
+func mapPage(vaddr: int, free: int): Result[int, MapError] {
+    return allocFrame(free).map_err(func(fe: FrameError): MapError { return MapError(vaddr = vaddr, inner = fe); });
+}
+
+try {
+    mapPageOrThrow(8192, 0);
+} catch (MapFailed as e) {
+    match e.cause {
+        Some(c) => println(i"chained: {$ e.message $} <- {$ (c as Exception).message $}"),
+        None => println(i"chained: {$ e.message $}"),
+    }
+}
+match mapPage(8192, 0) {
+    Ok(f) => println(f),
+    Err(me) => println(i"nested:  cannot map page at {$ me.vaddr $} <- {$ me.inner.reason $}"),
+}
+@@@END
+@@@ROW 7a838698-fc2b-5cb2-9157-6089a9c1e2c2
+@@@LOUP_TOPIC exception hierarchies vs closed error enums
+@@@CHECK run
+@@@INSTRUCTION
+Background jobs in our render farm run on separate threads and can fail in ways we keep discovering. Should their failures be an open class hierarchy under one base exception, or a closed enum? Compare extensibility and handling for both in a runnable example.
+@@@EXPLANATION
+An exception hierarchy is open: a new failure is a new subclass, and existing `catch (JobError as e)` handlers keep working unchanged because a catch clause matches subclasses (§1-18.5). The price is that the compiler cannot tell you which specific kinds a handler forgot. A closed enum is the reverse: adding a variant breaks every non-exhaustive `match` until it is handled, which is safer but means touching every handler. For threads, both reach the joining thread: `join()` rethrows a thread's exception, and an enum error returns normally as a `Sendable` value. The program runs the same failing job on a thread both ways.
+@@@CODE
+@mode(host.scripted)
+
+# Open: subclasses can be added without touching handlers.
+class JobError : Exception {}
+class TextureMissing : JobError {}
+class ShaderCrash : JobError {}
+
+func renderOrThrow(frame: int): int {
+    if (frame == 3) {
+        throw TextureMissing(i"frame {$ frame $}: texture 'sky.png' missing");
+    }
+    return frame * 10;
+}
+
+# Closed: every match must cover every variant.
+enum JobFault {
+    Texture(name: string),
+    Shader(code: int),
+}
+
+func renderOrErr(frame: int): Result[int, JobFault] {
+    if (frame == 3) {
+        return Err(JobFault.Texture(name = "sky.png"));
+    }
+    return Ok(frame * 10);
+}
+
+let t1 = Thread.spawnWith(func() => renderOrThrow(3));
+try {
+    println(t1.join());
+} catch (JobError as e) {
+    println(i"hierarchy: {$ e.message $}");
+}
+
+let t2 = Thread.spawnWith(func() => renderOrErr(3));
+match t2.join() {
+    Ok(ms) => println(ms),
+    Err(Texture(n)) => println(i"enum: texture {$ n $} missing"),
+    Err(Shader(c)) => println(i"enum: shader crashed with {$ c $}"),
+}
+@@@END
+@@@ROW 8a8b212c-f08d-54f0-a181-56aec6813763
+@@@LOUP_TOPIC exception stackTrace vs plain error values
+@@@CHECK run
+@@@INSTRUCTION
+When a payment-capture failure shows up in production logs, which kind of Loup error gives me more to debug with: an exception subclass or an error value returned in a Result? Walk me through what each one records about where it came from.
+@@@EXPLANATION
+An exception records its origin automatically: `stackTrace` is captured when the exception object is constructed, innermost frame first, each with file, line and function (§1-18.1), and an uncaught one prints that trace. An error value in a `Result` is just data; it records nothing it was not given, so if you want the origin you must put it in a field yourself (here the gateway name and the request id). The value approach is cheaper and explicit; the exception approach answers "where" for free. The program fails the same capture both ways and prints what each provides to a log.
+@@@CODE
+@mode(host.scripted)
+
+class CaptureDeclined : Exception {
+    pub let requestId: string;
+
+    new(requestId: string, msg: string) {
+        super(msg);
+        this.requestId = requestId;
+    }
+}
+
+func captureOrThrow(requestId: string, cents: int): int {
+    if (cents > 50000) {
+        throw CaptureDeclined(requestId, "amount exceeds card limit");
+    }
+    return cents;
+}
+
+struct CaptureError {
+    requestId: string;
+    gateway: string;
+    reason: string;
+}
+
+func capture(requestId: string, cents: int): Result[int, CaptureError] {
+    if (cents > 50000) {
+        return Err(CaptureError(requestId = requestId, gateway = "acme-pay", reason = "amount exceeds card limit"));
+    }
+    return Ok(cents);
+}
+
+try {
+    captureOrThrow("req-881", 72000);
+} catch (CaptureDeclined as e) {
+    println(i"exception {$ e.requestId $}: {$ e.message $}");
+    for (frame in e.stackTrace) {
+        println(i"  at {$ frame.function $} line {$ frame.line $}");
+    }
+}
+
+match capture("req-882", 72000) {
+    Ok(c) => println(c),
+    Err(e) => println(i"value {$ e.requestId $} via {$ e.gateway $}: {$ e.reason $} (no trace unless you add one)"),
+}
+@@@END
+@@@ROW c1e0168c-9a57-5914-ac43-3d7025334957
+@@@LOUP_TOPIC match vs ? vs attempt over custom error enums
+@@@CHECK run
+@@@INSTRUCTION
+Show the same three-step order-fulfilment pipeline (reserve stock, charge card, book courier) written three ways: with a match after every step, with `?`, and with `attempt` inside a try that has a `catch Err` arm. All three should stop at the first failing step and use the same custom error enum, so I can compare readability and where the error ends up.
+@@@EXPLANATION
+`match` after each step is explicit but nests quickly. `?` (§1-5.7) returns the `Err` from the enclosing function, so the pipeline reads straight down and the caller handles the error. `attempt` (§1-5.10) is for handling the error locally: each `attempt` unwraps an `Ok` and on `Err` jumps to the `try`'s `catch Err(e)` arm, so one handler covers every step without leaving the function. All three are ordinary control flow over values, with no stack unwinding and no allocation for the error itself. The program runs an order that fails at the charging step through each version.
+@@@CODE
+@mode(host.scripted)
+
+enum OrderError {
+    OutOfStock(sku: string),
+    CardDeclined,
+    NoCourier,
+}
+
+func reserve(sku: string): Result[int, OrderError] {
+    if (sku == "lamp") {
+        return Ok(1);
+    }
+    return Err(OrderError.OutOfStock(sku = sku));
+}
+
+func charge(cents: int): Result[string, OrderError] {
+    if (cents > 10000) {
+        return Err(OrderError.CardDeclined);
+    }
+    return Ok("txn-1");
+}
+
+func book(zone: int): Result[string, OrderError] {
+    if (zone > 5) {
+        return Err(OrderError.NoCourier);
+    }
+    return Ok("courier-7");
+}
+
+func withMatch(sku: string, cents: int): string {
+    match reserve(sku) {
+        Err(e) => return i"failed: {$ e $}",
+        Ok(_) => {},
+    }
+    match charge(cents) {
+        Err(e) => return i"failed: {$ e $}",
+        Ok(_) => {},
+    }
+    return match book(2) {
+        Err(e) => i"failed: {$ e $}",
+        Ok(c) => c,
+    };
+}
+
+func withQuestion(sku: string, cents: int): Result[string, OrderError] {
+    reserve(sku)?;
+    charge(cents)?;
+    let courier = book(2)?;
+    return Ok(courier);
+}
+
+func withAttempt(sku: string, cents: int): string {
+    try {
+        attempt reserve(sku);
+        attempt charge(cents);
+        return attempt book(2);
+    } catch Err(e) {
+        return i"failed: {$ e $}";
+    }
+}
+
+println(withMatch("lamp", 25000));
+println(repr(withQuestion("lamp", 25000)));
+println(withAttempt("lamp", 25000));
+@@@END
+@@@ROW d8b97616-3503-5623-bebe-97369089e051
+@@@LOUP_TOPIC struct vs class error types across spawnBlocking
+@@@HOST_SIDE the verifier runs on a Linux gateway host that checks downloaded firmware images before flashing devices
+@@@CHECK run
+@@@INSTRUCTION
+Our Linux gateway box downloads firmware images and verifies their chunks with spawnBlocking before flashing the devices behind it; the box itself is short on memory. Compare using a struct as the error versus a class as the error when the error has to come back across that thread boundary, and tell me which one the compiler will even let me use.
+@@@EXPLANATION
+A struct is a value: it is copied, it is `Sendable` when its fields are, and it can be returned from a `spawnBlocking` closure inside a `Result` with no shared state. A class instance is a reference, and classes are never implicitly `Sendable` (§2-1.8.1); capturing one in the closure is rejected with `E_BLOCKING_CAPTURE`. An exception class is fine as something *thrown* from the closure, because `await spawnBlocking(...)` rethrows it on the awaiting side, but you cannot share a mutable error-collector object with the worker. The program verifies chunks both ways: struct errors returned as values, and an exception thrown and rethrown.
+@@@CODE
+@mode(host.scripted)
+
+struct ChunkError {
+    index: int;
+    expected: int;
+    actual: int;
+}
+
+class ChecksumMismatch : Exception {}
+
+func checksum(data: list[int]): int {
+    var sum = 0;
+    for (b in data) {
+        sum = (sum + b) % 251;
+    }
+    return sum;
+}
+
+func verifyValue(index: int, data: list[int], expected: int): Result[int, ChunkError] {
+    let actual = checksum(data);
+    if (actual != expected) {
+        return Err(ChunkError(index = index, expected = expected, actual = actual));
+    }
+    return Ok(index);
+}
+
+func verifyOrThrow(index: int, data: list[int], expected: int): int {
+    let actual = checksum(data);
+    if (actual != expected) {
+        throw ChecksumMismatch(i"chunk {$ index $}: expected {$ expected $}, got {$ actual $}");
+    }
+    return index;
+}
+
+let chunk = [10, 20, 30, 40];
+let asValue = await spawnBlocking(func() => verifyValue(2, chunk, 99));
+match asValue {
+    Ok(i) => println(i"chunk {$ i $} ok"),
+    Err(e) => println(i"struct error: chunk {$ e.index $} expected {$ e.expected $} got {$ e.actual $}"),
+}
+
+try {
+    await spawnBlocking(func() => verifyOrThrow(2, chunk, 99));
+} catch (ChecksumMismatch as e) {
+    println(i"exception rethrown on await: {$ e.message $}");
+}
+@@@END
+@@@ROW e0091c07-18eb-5756-be8a-f268c6764ef5
+@@@LOUP_TOPIC unit-variant error enums vs string errors
+@@@CHECK run
+@@@INSTRUCTION
+During review of a parallel thumbnail job I noticed every failure was a `Result[Image, string]` with a formatted message, even for the common "too small" case. Is a unit-variant enum really leaner than strings when thousands of tasks fail in parallel? Compare both representations in a short program.
+@@@EXPLANATION
+A string error is built by formatting text for every failure, even when nobody reads it, and the receiver can only compare text. A unit variant such as `ImageFault.TooSmall` carries no data at all, so producing it is just picking a tag; a payload variant carries only the numbers that matter. In a fan-out where most failures are the same boring kind, the enum keeps each task's result small and lets the collector count by kind with an exhaustive `match` instead of string comparisons. Both versions below run the same jobs on threads; only the error representation differs.
+@@@CODE
+@mode(host.scripted)
+
+enum ImageFault {
+    TooSmall;
+    Corrupt;
+}
+
+func checkAsString(w: int): Result[int, string] {
+    if (w < 64) {
+        return Err(i"image is {$ w $}px wide, minimum is 64px");
+    }
+    return Ok(w / 4);
+}
+
+func checkAsEnum(w: int): Result[int, ImageFault] {
+    if (w < 0) {
+        return Err(ImageFault.Corrupt);
+    }
+    if (w < 64) {
+        return Err(ImageFault.TooSmall);
+    }
+    return Ok(w / 4);
+}
+
+let widths = [800, 32, 16, -1, 1024];
+var stringJobs: list[ThreadHandle[Result[int, string]]] = [];
+for (w in widths) {
+    stringJobs.push(Thread.spawnWith(func() => checkAsString(w)));
+}
+
+var stringErrors: list[string] = [];
+for (h in stringJobs) {
+    match h.join() {
+        Ok(_) => {},
+        Err(msg) => stringErrors.push(msg),
+    }
+}
+
+println(i"string errors: {$ stringErrors $}");
+var enumJobs: list[ThreadHandle[Result[int, ImageFault]]] = [];
+for (w in widths) {
+    enumJobs.push(Thread.spawnWith(func() => checkAsEnum(w)));
+}
+
+var small = 0;
+var corrupt = 0;
+for (h in enumJobs) {
+    match h.join() {
+        Ok(_) => {},
+        Err(TooSmall) => {
+            small = small + 1;
+        },
+        Err(Corrupt) => {
+            corrupt = corrupt + 1;
+        },
+    }
+}
+
+println(i"enum errors: tooSmall={$ small $} corrupt={$ corrupt $}");
+@@@END
+@@@ROW f82a00c2-6308-5b54-97ad-51ed92e9158c
+@@@LOUP_TOPIC await group exceptions vs per-task Result errors
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+A search endpoint fans out to three index shards concurrently. Compare two designs: let any shard's exception abort the whole `await group`, or have each shard return a Result with a custom ShardError so partial results can still be served. Which suits a high-traffic server, and what does each look like?
+@@@EXPLANATION
+In an `await group`, an exception from any child ends the group and comes out of the `await group` statement (§2-1.3); that is the right behaviour when the answer is worthless without every part. When partial results are acceptable, return `Result[list[string], ShardError]` from each child: the group always completes, and the handler decides how to degrade, for instance by serving the hits it has and flagging the missing shard. The custom error type carries the shard id so the response can say which part is missing. The program runs both designs with shard 2 timing out.
+@@@CODE
+@mode(host.scripted)
+
+class ShardDown : Exception {}
+
+struct ShardError {
+    shard: int;
+    reason: string;
+}
+
+async func queryOrThrow(shard: int, term: string): Task[list[string]] {
+    if (shard == 2) {
+        throw ShardDown(i"shard {$ shard $} timed out");
+    }
+    return [i"{$ term $}-doc{$ shard $}"];
+}
+
+async func queryResult(shard: int, term: string): Task[Result[list[string], ShardError]] {
+    if (shard == 2) {
+        return Err(ShardError(shard = shard, reason = "timed out"));
+    }
+    return Ok([i"{$ term $}-doc{$ shard $}"]);
+}
+
+async func allOrNothing(term: string): Task[void] {
+    var a: list[string] = [];
+    var b: list[string] = [];
+    var c: list[string] = [];
+    try {
+        await group {
+            a = spawn queryOrThrow(1, term);
+            b = spawn queryOrThrow(2, term);
+            c = spawn queryOrThrow(3, term);
+        }
+        println(i"all: {$ a $} {$ b $} {$ c $}");
+    } catch (ShardDown as e) {
+        println(i"503 search unavailable: {$ e.message $}");
+    }
+}
+
+async func partial(term: string): Task[void] {
+    var hits: list[string] = [];
+    for (shard in [1, 2, 3]) {
+        match await queryResult(shard, term) {
+            Ok(docs) => {
+                for (d in docs) {
+                    hits.push(d);
+                }
+            },
+            Err(e) => println(i"degraded: shard {$ e.shard $} {$ e.reason $}"),
+        }
+    }
+    println(i"200 partial results {$ hits $}");
+}
+
+await allOrNothing("loup");
+await partial("loup");
+@@@END
+@@@ROW f849f374-9794-58a8-88a7-30e0e436d7e4
+@@@LOUP_TOPIC encoding error enums for transport
+@@@CHECK run
+@@@INSTRUCTION
+Our job queue serializes worker failures into a text log line that another process parses back. Compare sending the exception's message text versus encoding a custom error enum as a stable code plus fields, and show a round trip for the enum approach.
+@@@EXPLANATION
+An exception's `message` is for humans: if the wording changes, the parser on the other side breaks, and a different machine has no way to rebuild the original class. A small enum with an explicit encoding (`"E_QUOTA:12"`) gives the receiver a stable code to branch on, and a decode function can rebuild the exact variant, returning its own `Result` because the input may be garbage. Values cross threads and processes safely because they hold no references. The program encodes three failures, decodes them back and checks that the round trip is exact, then shows what the message-only alternative gives the receiver.
+@@@CODE
+@mode(host.scripted)
+
+from system.text import (parseInt);
+
+enum WorkerError {
+    QuotaExceeded(used: int),
+    Cancelled,
+}
+
+func encode(e: WorkerError): string {
+    return match e {
+        QuotaExceeded(n) => i"E_QUOTA:{$ n $}",
+        Cancelled => "E_CANCELLED",
+    };
+}
+
+func decode(line: string): Result[WorkerError, string] {
+    if (line == "E_CANCELLED") {
+        return Ok(WorkerError.Cancelled);
+    }
+    if (line.startsWith("E_QUOTA:")) {
+        let n = parseInt(line.substring(8, line.length()))?;
+        return Ok(WorkerError.QuotaExceeded(used = n));
+    }
+    return Err(i"unknown error code '{$ line $}'");
+}
+
+for (e in [WorkerError.QuotaExceeded(used = 12), WorkerError.Cancelled]) {
+    let wire = encode(e);
+    let back = decode(wire).unwrap();
+    println(i"{$ wire $} -> {$ back $} (same: {$ back == e $})");
+}
+println(repr(decode("E_QUOTA:lots")));
+
+let thrown = RuntimeError("worker 4 ran out of quota after 12 jobs");
+println(i"message-only log line: '{$ thrown.message $}' (receiver must parse prose)");
+@@@END
+@@@ROW ff766117-fbfa-50d7-9e8a-5f417103775d
+@@@LOUP_TOPIC catch clause granularity over custom exception families
+@@@CHECK run
+@@@INSTRUCTION
+When debugging a multithreaded ETL loader, I need to decide how specific my catch clauses should be. Compare catching the base class of my custom error family, catching two specific types with `catch (A | B as e)`, and a bare `catch`, using failures that come out of joined threads.
+@@@EXPLANATION
+Catch clauses are tried top to bottom and each matches its type and its subclasses (§1-18.5). Catching the family's base class (`EtlError`) handles every custom failure, but treats a malformed row and a lost connection the same. A multi-type clause, `catch (RowRejected | SchemaDrift as e)`, handles exactly the kinds you can recover from and lets the others propagate. A bare `catch` is equivalent to `catch (Exception as e)`: it also swallows genuine bugs like `IndexError`, which makes debugging harder, so put it last if at all. Each thread's exception is rethrown by `join()`, so the same clauses apply on the joining thread.
+@@@CODE
+@mode(host.scripted)
+
+class EtlError : Exception {}
+class RowRejected : EtlError {}
+class SchemaDrift : EtlError {}
+class SinkLost : EtlError {}
+
+func load(batch: int): int {
+    if (batch == 1) {
+        throw RowRejected("batch 1: row 17 has 9 columns");
+    }
+    if (batch == 2) {
+        throw SchemaDrift("batch 2: column 'zip' is now int");
+    }
+    if (batch == 3) {
+        throw SinkLost("batch 3: warehouse connection reset");
+    }
+    let empty: list[int] = [];
+    return empty[batch];
+}
+
+for (batch in [1, 2, 3, 4]) {
+    let handle = Thread.spawnWith(func() => load(batch));
+    try {
+        handle.join();
+    } catch (RowRejected | SchemaDrift as e) {
+        println(i"recoverable, skipping: {$ e.message $}");
+    } catch (EtlError as e) {
+        println(i"family base, retry later: {$ e.message $}");
+    } catch {
+        println(i"bare catch swallowed a bug in batch {$ batch $}");
+    }
+}
+@@@END
+@@@ROW 02022e2e-23b2-5eda-b874-50584685db8c
+@@@LOUP_TOPIC unit-only error enums
+@@@CHECK run
+@@@INSTRUCTION
+I'm new to Loup. Teach me what a custom error type is, using a parking-garage gate controller with a tiny memory budget as the example. Keep the error representation as lean as possible.
+@@@EXPLANATION
+A custom error type is a type you declare to say exactly how an operation can fail. Loup gives you two kinds: exception classes that extend `Exception` and are thrown, and ordinary values (usually an enum) returned as the `E` in `Result[T, E]`. For a memory-tight controller the value kind is leaner: a unit-only enum like `GateError` is just a tag, nothing is formatted, and no stack trace is captured. The caller learns the failure through the return type and must handle it, typically with `match`. In the program the gate refuses entry for a full garage or an unpaid ticket, and the display text is chosen only where it is printed.
+@@@CODE
+@mode(host.scripted)
+
+enum GateError {
+    GarageFull;
+    TicketUnpaid;
+    TicketUnknown;
+}
+
+let paidTickets = {"T-100": true, "T-101": false};
+
+func openGate(ticket: string, freeSpaces: int): Result[string, GateError] {
+    if (freeSpaces == 0) {
+        return Err(GateError.GarageFull);
+    }
+    match paidTickets.get(ticket) {
+        None => return Err(GateError.TicketUnknown),
+        Some(paid) => {
+            if (not paid) {
+                return Err(GateError.TicketUnpaid);
+            }
+        },
+    }
+    return Ok(i"gate open for {$ ticket $}");
+}
+
+func display(e: GateError): string {
+    return match e {
+        GarageFull => "FULL",
+        TicketUnpaid => "PAY AT MACHINE",
+        TicketUnknown => "SEE ATTENDANT",
+    };
+}
+
+for (visit in [("T-100", 3), ("T-101", 3), ("T-999", 3), ("T-100", 0)]) {
+    let (ticket, spaces) = visit;
+    match openGate(ticket, spaces) {
+        Ok(msg) => println(msg),
+        Err(e) => println(i"{$ ticket $}: {$ display(e) $}"),
+    }
+}
+@@@END
+@@@ROW 114fd017-9d78-573e-84cf-05c874ef1d2c
+@@@LOUP_TOPIC custom exception classes with extra fields
+@@@CHECK run
+@@@INSTRUCTION
+Briefly explain custom error types in Loup, then give me a compact example: a `todo` command-line app that, when an operation fails, prints the failure as a single machine-readable key=value line on stdout so scripts can parse it.
+@@@EXPLANATION
+A custom error type names the ways your code can fail. Here an exception class, `TodoError`, adds a `code` field to the inherited `message`, and a small `serialize` function turns any `TodoError` into one `key=value` line. Using a dedicated class lets the top level catch exactly the failures it knows how to report (`catch (TodoError as e)`), while a genuine bug still escapes with its trace. Keeping serialization in one function means every command reports errors in the same format.
+@@@CODE
+@mode(host.scripted)
+
+class TodoError : Exception {
+    pub let code: string;
+
+    new(code: string, msg: string) {
+        super(msg);
+        this.code = code;
+    }
+}
+
+func serialize(e: TodoError): string {
+    return i"error=1 code={$ e.code $} message='{$ e.message $}'";
+}
+
+var items = ["buy milk", "file taxes"];
+
+func done(index: int): string {
+    if (index < 1 or index > items.length()) {
+        throw TodoError("NO_SUCH_ITEM", i"there is no item {$ index $}");
+    }
+    return items[index - 1];
+}
+
+for (n in [2, 7]) {
+    try {
+        println(i"ok=1 done='{$ done(n) $}'");
+    } catch (TodoError as e) {
+        println(serialize(e));
+    }
+}
+@@@END
+@@@ROW 13e88b70-c33f-576b-b0ef-06a2adc5ff8e
+@@@LOUP_TOPIC payload error enums as a package's public API
+@@@CHECK run
+@@@INSTRUCTION
+What makes a good error type for a reusable Loup package? Use a unit-conversion library (meters, feet, miles) to show the design in as few lines as possible.
+@@@EXPLANATION
+A package's error type is part of its public API, so it should be stable and precise. A payload enum returned in `Result[float, ConvertError]` lists every way the package can fail; callers `match` on it and the compiler tells them when a future version adds a variant. Include the data a caller needs to react (`UnknownUnit(name)`), and avoid baking human wording into the type itself. Exceptions are better reserved for caller misuse, such as passing an invalid argument the docs forbid.
+@@@CODE
+@mode(host.scripted)
+
+enum ConvertError {
+    UnknownUnit(name: string),
+    NegativeLength(value: float),
+}
+
+let metersPer = {"m": 1.0, "ft": 0.3048, "mi": 1609.344};
+
+func convert(value: float, fromUnit: string, toUnit: string): Result[float, ConvertError] {
+    if (value < 0.0) {
+        return Err(ConvertError.NegativeLength(value = value));
+    }
+    let a = match metersPer.get(fromUnit) {
+        Some(f) => f,
+        None => { return Err(ConvertError.UnknownUnit(name = fromUnit)); },
+    };
+    let b = match metersPer.get(toUnit) {
+        Some(f) => f,
+        None => { return Err(ConvertError.UnknownUnit(name = toUnit)); },
+    };
+    return Ok(value * a / b);
+}
+
+println(repr(convert(1.0, "mi", "m")));
+println(repr(convert(3.0, "yd", "m")));
+println(repr(convert(-2.0, "m", "ft")));
+@@@END
+@@@ROW 189fa1f0-6917-5a7d-9685-42a34a55db59
+@@@LOUP_TOPIC custom exception class hierarchies
+@@@CHECK run
+@@@INSTRUCTION
+A reviewer left the comment "please introduce a proper error hierarchy" on my inventory-sync PR. Explain what they mean in Loup terms and implement a hierarchy for sync failures that can grow as more warehouses are integrated.
+@@@EXPLANATION
+An error hierarchy is a set of exception classes with a common base: `SyncError` for anything that can go wrong in the sync, and subclasses for specific families like `RemoteError`, which in turn has `RemoteTimeout`. Handlers choose their granularity: one place may catch `RemoteTimeout` to retry, another catches `SyncError` to mark the run failed. Because `catch` matches subclasses (§1-18.5), adding a new subclass for a new warehouse integration does not break existing handlers. Fields go on the class that owns them, such as `warehouse` on `RemoteError`.
+@@@CODE
+@mode(host.scripted)
+
+class SyncError : Exception {}
+
+class LocalDataError : SyncError {}
+
+class RemoteError : SyncError {
+    pub let warehouse: string;
+
+    new(warehouse: string, msg: string) {
+        super(i"[{$ warehouse $}] {$ msg $}");
+        this.warehouse = warehouse;
+    }
+}
+
+class RemoteTimeout : RemoteError {
+    new(warehouse: string, msg: string) {
+        super(warehouse, msg);
+    }
+}
+
+func pushStock(warehouse: string, sku: string, qty: int): void {
+    if (qty < 0) {
+        throw LocalDataError(i"negative quantity for {$ sku $}");
+    }
+    if (warehouse == "rotterdam") {
+        throw RemoteTimeout(warehouse, "no response in 30s");
+    }
+    if (warehouse == "osaka") {
+        throw RemoteError(warehouse, "rejected sku format");
+    }
+    println(i"synced {$ sku $}={$ qty $} to {$ warehouse $}");
+}
+
+for (job in [("leeds", "A1", 5), ("rotterdam", "A1", 5), ("osaka", "B-2", 1), ("leeds", "C3", -4)]) {
+    let (wh, sku, qty) = job;
+    try {
+        pushStock(wh, sku, qty);
+    } catch (RemoteTimeout as e) {
+        println(i"will retry: {$ e.message $}");
+    } catch (RemoteError as e) {
+        println(i"needs mapping fix for {$ e.warehouse $}: {$ e.message $}");
+    } catch (SyncError as e) {
+        println(i"sync failed: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 1ca91222-6a84-5ff3-811e-ce2e79820ad4
+@@@LOUP_TOPIC payload error enums with exhaustive match in a portable controller
+@@@LIB_NAME pumpfaults
+@@@CHECK run
+@@@INSTRUCTION
+Explain, for someone coming from embedded C, how a Loup error enum can describe a watchdog-supervised pump controller's faults declaratively, as a table of fault kinds rather than scattered if/else codes.
+@@@EXPLANATION
+An enum declaration is a table of every fault the controller can report: each variant is a row, and its payload columns hold the data for that fault. Code then reacts to faults with `match`, which is checked for exhaustiveness (§1-9.4), so the table and the handling cannot drift apart the way `#define` codes and `switch` statements do. Policy is expressed declaratively too, as a function from fault to action, with a guard for the short dry-run case. The fault table, the checker and the policy form a `@mode(portable)` library (§1-2.4.7), so the same source runs on the controller and in this host harness, which replays a few sensor ticks and prints the chosen action for each fault.
+@@@LIB
+@mode(portable)
+
+pub enum PumpFault {
+    DryRun(seconds: int),
+    OverCurrent(milliamps: int),
+    WatchdogMissed(ticks: int),
+}
+
+pub enum Action {
+    Warn;
+    StopPump;
+    Reboot;
+}
+
+pub func policy(f: PumpFault): Action {
+    return match f {
+        DryRun(s) if (s < 5) => Action.Warn,
+        DryRun(_) => Action.StopPump,
+        OverCurrent(_) => Action.StopPump,
+        WatchdogMissed(_) => Action.Reboot,
+    };
+}
+
+pub func check(flowLpm: int, dryFor: int, currentMa: int, missed: int): Result[int, PumpFault] {
+    if (missed > 0) {
+        return Err(PumpFault.WatchdogMissed(ticks = missed));
+    }
+    if (currentMa > 4000) {
+        return Err(PumpFault.OverCurrent(milliamps = currentMa));
+    }
+    if (flowLpm == 0) {
+        return Err(PumpFault.DryRun(seconds = dryFor));
+    }
+    return Ok(flowLpm);
+}
+@@@CODE
+@mode(host.scripted)
+
+from pumpfaults import (PumpFault, Action, policy, check);
+
+let ticks = [(12, 0, 2100, 0), (0, 3, 1900, 0), (0, 9, 1900, 0), (14, 0, 5200, 0), (12, 0, 2000, 2)];
+for (t in ticks) {
+    let (flow, dry, ma, missed) = t;
+    match check(flow, dry, ma, missed) {
+        Ok(f) => println(i"flow {$ f $} L/min"),
+        Err(fault) => println(i"{$ fault $} -> {$ policy(fault) $}"),
+    }
+}
+@@@END
+@@@ROW 2069554b-ce56-5db4-8123-fa91f149e1dd
+@@@LOUP_TOPIC error values vs exceptions on hot paths
+@@@CHECK run
+@@@INSTRUCTION
+Explain how custom error types affect performance in a production rate-quoting service, where roughly 30% of quote requests are rejected for ordinary business reasons. Show an example that keeps the rejection path cheap.
+@@@EXPLANATION
+When failure is routine, it should be a value. Throwing an exception constructs an object and captures a stack trace (§1-18.1) and then unwinds to a handler, which is reasonable for rare faults but wasteful on a path taken by a third of requests. A `Result[int, QuoteRejection]` whose error is a small enum is returned like any value. Keep exceptions for the genuinely exceptional (a missing rate table), where the stack trace earns its cost. The program quotes a batch, counts rejections by reason without throwing, and still uses an exception for a misconfigured region.
+@@@CODE
+@mode(host.scripted)
+
+enum QuoteRejection {
+    OutsideCoverage,
+    RiskTooHigh(score: int),
+}
+
+class RateTableMissing : Exception {}
+
+let tables = {"eu": 110, "us": 125};
+
+func quote(region: string, risk: int, covered: bool): Result[int, QuoteRejection] {
+    if (not covered) {
+        return Err(QuoteRejection.OutsideCoverage);
+    }
+    if (risk > 80) {
+        return Err(QuoteRejection.RiskTooHigh(score = risk));
+    }
+    let base = match tables.get(region) {
+        Some(b) => b,
+        None => throw RateTableMissing(i"no rate table for region '{$ region $}'"),
+    };
+    return Ok(base + risk);
+}
+
+let requests = [("eu", 20, true), ("eu", 95, true), ("us", 10, false), ("us", 40, true), ("apac", 10, true)];
+var quoted = 0;
+var rejected = 0;
+for (r in requests) {
+    let (region, risk, covered) = r;
+    try {
+        match quote(region, risk, covered) {
+            Ok(_) => { quoted = quoted + 1; },
+            Err(_) => { rejected = rejected + 1; },
+        }
+    } catch (RateTableMissing as e) {
+        println(i"config fault: {$ e.message $}");
+    }
+}
+println(i"quoted={$ quoted $} rejected={$ rejected $}");
+@@@END
+@@@ROW 2450938e-733b-5964-87a1-de51f17ebd88
+@@@LOUP_TOPIC encoding error enums for transport
+@@@CHECK run
+@@@INSTRUCTION
+Teach me how a custom error enum can be packed into a single integer status word for a low-level telemetry frame (high byte = error kind, low byte = detail), and decoded back without losing information.
+@@@EXPLANATION
+An error enum is a value with a fixed set of variants, so it can be mapped to and from a compact numeric encoding explicitly. `pack` turns each variant into a status word using multiplication by 256 for the high byte, and `unpack` returns `Result[LinkError, int]`, because a received word may not correspond to any variant. Writing both directions as total functions over the enum means the compiler's exhaustiveness check covers the encoder: a new variant without an encoding does not compile. The program round-trips every variant and rejects an unknown word.
+@@@CODE
+@mode(host.scripted)
+
+enum LinkError {
+    CrcMismatch(frame: int),
+    BufferOverrun(dropped: int),
+    NoCarrier,
+}
+
+func pack(e: LinkError): int {
+    return match e {
+        CrcMismatch(f) => 1 * 256 + f,
+        BufferOverrun(d) => 2 * 256 + d,
+        NoCarrier => 3 * 256,
+    };
+}
+
+func unpack(word: int): Result[LinkError, int] {
+    let kind = word / 256;
+    let detail = word % 256;
+    if (kind == 1) {
+        return Ok(LinkError.CrcMismatch(frame = detail));
+    }
+    if (kind == 2) {
+        return Ok(LinkError.BufferOverrun(dropped = detail));
+    }
+    if (kind == 3 and detail == 0) {
+        return Ok(LinkError.NoCarrier);
+    }
+    return Err(word);
+}
+
+for (e in [LinkError.CrcMismatch(frame = 17), LinkError.BufferOverrun(dropped = 200), LinkError.NoCarrier]) {
+    let word = pack(e);
+    println(i"{$ e $} -> {$ word $} -> {$ unpack(word).unwrap() $}");
+}
+
+match unpack(9 * 256) {
+    Ok(e) => println(e),
+    Err(w) => println(i"status word {$ w $} is not a known error"),
+}
+@@@END
+@@@ROW 296da5c4-fab7-5310-b2c9-ecb8bdc02008
+@@@LOUP_TOPIC exception base class with a diagnostic interface
+@@@CHECK run
+@@@INSTRUCTION
+I want an error type for a tiny key-value cache running on a memory-capped container that is easy to extend with new failure kinds later and still pleasant to debug. Explain the concept and show one way to do it with an exception base class plus a describe interface.
+@@@EXPLANATION
+Extensibility comes from subclassing: new failures are new classes under `CacheError`, and existing handlers that catch the base keep working. Debuggability comes from giving every error a uniform way to describe itself; an interface such as `Diagnosable` with a `diagnose()` method lets the logger print rich, class-specific detail without a growing `if is ...` chain. Each subclass stores only small fields (sizes, the key), so a burst of failures does not hold large data alive.
+@@@CODE
+@mode(host.scripted)
+
+interface Diagnosable {
+    func diagnose(): string;
+}
+
+class CacheError : Exception implements Diagnosable {
+    pub func diagnose(): string {
+        return i"cache error: {$ this.message $}";
+    }
+}
+
+class EntryTooLarge : CacheError {
+    pub let size: int;
+    pub let limit: int;
+
+    new(size: int, limit: int) {
+        super("entry too large");
+        this.size = size;
+        this.limit = limit;
+    }
+
+    pub override func diagnose(): string {
+        return i"entry of {$ this.size $} bytes exceeds the {$ this.limit $}-byte slot";
+    }
+}
+
+class KeyEvicted : CacheError {
+    pub let key: string;
+
+    new(key: string) {
+        super("key evicted");
+        this.key = key;
+    }
+
+    pub override func diagnose(): string {
+        return i"'{$ this.key $}' was evicted under memory pressure";
+    }
+}
+
+func put(key: string, size: int): void {
+    if (size > 1024) {
+        throw EntryTooLarge(size, 1024);
+    }
+    println(i"stored {$ key $}");
+}
+
+func get(key: string): string {
+    throw KeyEvicted(key);
+}
+
+for (step in [0, 1, 2]) {
+    try {
+        if (step == 0) {
+            put("session:1", 200);
+        }
+        if (step == 1) {
+            put("blob:9", 5000);
+        }
+        if (step == 2) {
+            get("session:1");
+        }
+    } catch (CacheError as e) {
+        println(e.diagnose());
+    }
+}
+@@@END

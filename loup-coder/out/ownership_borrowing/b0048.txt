@@ -1,0 +1,1308 @@
+@@@ROW 317aeba2-f097-513e-8ff9-2e12bf4f0de4
+@@@LOUP_TOPIC row-band slices for multi-threaded matrix work
+@@@CHECK run
+@@@INSTRUCTION
+I'm a physics student writing a heat-diffusion step in Loup. Explain how slicing works with respect to memory safety, and show an imperative design where a 6×6 grid (a `list[list[int]]`) is split into row bands and each band's row sums are computed by its own thread.
+@@@EXPLANATION
+`grid[a:b]` returns a new outer list containing rows a..b-1, with clamped bounds (§1-5.3), and every element access such as `band[r][c]` is bounds-checked, so no thread can read outside its band or past a row. Each band captured by a `Thread.spawnWith` closure is a Sendable value, and the thread only reads it and returns a fresh `list[int]` through `join()`. The threads treat their bands as read-only input and build new lists for their results, so no thread ever writes data another thread reads. The program computes per-row sums in three bands and reassembles them in order.
+@@@CODE
+@mode(host.scripted)
+
+func rowSums(band: list[list[int]]): list[int] {
+    var sums: list[int] = [];
+    for (row in band) {
+        var s = 0;
+        for (c in 0..row.length()) {
+            s = s + row[c];
+        }
+        sums.push(s);
+    }
+    return sums;
+}
+
+var grid: list[list[int]] = [];
+for (r in 0..6) {
+    var row: list[int] = [];
+    for (c in 0..6) {
+        row.push(if (r == 2 and c == 3) { 100 } else { r + c });
+    }
+    grid.push(row);
+}
+
+let bandHeight = 2;
+var handles: list[ThreadHandle[list[int]]] = [];
+for (b in 0..3) {
+    let band = grid[b * bandHeight:(b + 1) * bandHeight];
+    handles.push(Thread.spawnWith(func() => rowSums(band)));
+}
+
+var all: list[int] = [];
+for (h in handles) {
+    all = all + h.join();
+}
+println(i"row sums: {$ all $}");
+@@@END
+@@@ROW 34ead7bf-df1b-5198-be30-960253e56d88
+@@@LOUP_TOPIC slices as snapshots that later mutations cannot race
+@@@CHECK run
+@@@INSTRUCTION
+Teach me, with a production-flavoured example, why handing a slice of a list to a worker thread is thread-safe in Loup even if the main thread keeps editing the list afterwards. Our billing service keeps per-tenant usage counters in a list and ships a snapshot to a reporting thread every minute.
+@@@EXPLANATION
+A slice is a fresh list, and lists are values in Loup (§1-5.3, §1-10.3), so the snapshot taken with `usage[0:4]` shares no storage with `usage`. The main thread can then keep incrementing its counters without the reporting thread ever seeing a half-updated value, and without a lock. Capturing the snapshot in a `Thread.spawnWith` closure satisfies the Sendable rule, while capturing a class holding the counters would be rejected (`E_NON_SENDABLE_CAPTURE`). The program takes a snapshot, starts the reporter, mutates the live counters, and prints both.
+@@@CODE
+@mode(host.scripted)
+
+func report(snapshot: list[int]): string {
+    var total = 0;
+    for (u in snapshot) {
+        total = total + u;
+    }
+    return i"reported {$ snapshot.length() $} tenants, {$ total $} units";
+}
+
+var usage = [120, 45, 300, 8];
+let snapshot = usage[0:usage.length()];
+let reporter = Thread.spawnWith(func() => report(snapshot));
+
+# The live counters keep moving after the snapshot was taken.
+for (i in 0..usage.length()) {
+    usage[i] = usage[i] + 1000;
+}
+
+println(reporter.join());
+println(i"snapshot: {$ snapshot $}");
+println(i"live:     {$ usage $}");
+@@@END
+@@@ROW 3578a701-d7db-5a3d-9034-2ee77130ce81
+@@@LOUP_TOPIC handling short records with clamped slices and checked indexes
+@@@CHECK run
+@@@INSTRUCTION
+In plain words, what happens in Loup when a CSV row has fewer columns than my importer expects? I'm importing shipment records (id, origin, destination, weight) in production and want to handle broken rows gracefully rather than crash the whole import.
+@@@EXPLANATION
+Reading a missing column by index, as in `cols[3]`, throws `IndexError` because every index is checked; nothing undefined is ever read. Slicing, as in `cols[1:3]`, clamps instead and returns whatever columns exist (§1-5.3). A high-level importer uses both deliberately: it checks the column count up front, records a reason for each rejected line, and only then indexes, so one bad line never aborts the run. The program imports four lines, two of them broken, and prints the accepted shipments and the rejection report.
+@@@CODE
+@mode(host.scripted)
+
+struct Shipment {
+    id: string;
+    origin: string;
+    destination: string;
+    kg: int;
+}
+
+let lines = ["S1,HAM,ROT,1200", "S2,HAM", "S3,LIS,BCN,800", "S4,OSL,,15"];
+var accepted: list[Shipment] = [];
+var rejected: list[string] = [];
+
+for (line in lines) {
+    let cols = line.split(",");
+    if (cols.length() < 4) {
+        rejected.push(i"{$ cols[0] $}: only {$ cols.length() $} columns ({$ cols[1:4] $})");
+        continue;
+    }
+    if (cols[2].length() == 0) {
+        rejected.push(i"{$ cols[0] $}: empty destination");
+        continue;
+    }
+    accepted.push(Shipment(id = cols[0], origin = cols[1], destination = cols[2], kg = cols[3].toInt()));
+}
+
+for (s in accepted) {
+    println(i"{$ s.id $}: {$ s.origin $} -> {$ s.destination $}, {$ s.kg $} kg");
+}
+for (r in rejected) {
+    println(i"rejected {$ r $}");
+}
+@@@END
+@@@ROW 4585145d-47f1-5af7-8716-57c4eda7a234
+@@@LOUP_TOPIC a sliding-window API that returns owned slices
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing a time-series helper library for other teams. Explain how slices make an API like `windows(series, size, stride)` memory-safe in Loup, and when returning copies is the right scalable choice versus returning index ranges.
+@@@EXPLANATION
+Each window produced by `series[i:i + size]` is an independent list (§1-5.3), so callers can keep, sort or modify windows without affecting the series or each other, and the library never exposes its internal storage. That makes the API safe to use from any caller, including threads. The cost is one allocation per window, which is fine for moderate counts; for very large series the library should also offer an index-range variant so callers can borrow the series instead. Bounds clamping means the last partial window is easy to drop or keep explicitly. The program offers both and shows a caller sorting a window without disturbing the series.
+@@@CODE
+@mode(host.scripted)
+
+pub func windows(series: list[int], size: int, stride: int): list[list[int]] {
+    var out: list[list[int]] = [];
+    var i = 0;
+    while (i + size <= series.length()) {
+        out.push(series[i:i + size]);
+        i = i + stride;
+    }
+    return out;
+}
+
+## Index-range variant for very large series: no element copies.
+pub func windowStarts(seriesLength: int, size: int, stride: int): list[int] {
+    var starts: list[int] = [];
+    var i = 0;
+    while (i + size <= seriesLength) {
+        starts.push(i);
+        i = i + stride;
+    }
+    return starts;
+}
+
+let cpu = [31, 35, 80, 77, 40, 38, 90, 33];
+var ws = windows(cpu, 4, 2);
+ws[0].sort(func(a: int, b: int) => b - a);
+println(i"windows: {$ ws $}");
+println(i"series untouched: {$ cpu $}");
+println(i"range starts: {$ windowStarts(cpu.length(), 4, 2) $}");
+@@@END
+@@@ROW 689c8006-dbcd-5e0c-b147-64d29c9eaa70
+@@@LOUP_TOPIC two-byte slices when serializing 16-bit values
+@@@CHECK run
+@@@INSTRUCTION
+Concise explanation wanted: how do I safely pack a list of 16-bit register values into a byte list and unpack it again in Loup, using slices for the decode side?
+@@@EXPLANATION
+Packing writes two ints per value (high byte, low byte). Unpacking reads the byte list two at a time with `data[i:i + 2]`; because slices clamp (§1-5.3), an odd trailing byte would yield a one-element pair, so the decoder checks `pair.length()` and throws a `ValueError` instead of silently decoding garbage. Indexing the pair is then guaranteed in range. The program round-trips four register values and rejects a truncated buffer.
+@@@CODE
+@mode(host.scripted)
+
+func pack(values: list[int]): list[int] {
+    var out: list[int] = [];
+    for (v in values) {
+        out.push(v >> 8);
+        out.push(v & 0xFF);
+    }
+    return out;
+}
+
+func unpack(data: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < data.length()) {
+        let pair = data[i:i + 2];
+        if (pair.length() != 2) {
+            throw ValueError(i"odd byte at offset {$ i $}");
+        }
+        out.push((pair[0] << 8) | pair[1]);
+        i = i + 2;
+    }
+    return out;
+}
+
+let regs = [0x1F40, 513, 65535, 7];
+let wire = pack(regs);
+println(i"wire: {$ wire $}");
+println(i"back: {$ unpack(wire) $}");
+try {
+    unpack(wire[0:7]);
+} catch (ValueError as e) {
+    println(i"truncated: {$ e.message $}");
+}
+@@@END
+@@@ROW 6ab47088-2286-5359-b6c0-ba3dea2313f0
+@@@LOUP_TOPIC returning (start, end) offsets instead of substrings
+@@@CHECK run
+@@@INSTRUCTION
+Explain how to make a word-splitting function in my text-search library zero-cost: today `words(line)` returns `list[string]`, allocating every word. I'd like it to return positions and let callers materialize only the words they need. Show the refactor in Loup.
+@@@EXPLANATION
+A string in Loup is immutable and every `substring` or slice returns a new string, so returning words means allocating each one. Returning `(start, end)` tuples instead costs two ints per word and keeps the line as the single source of text; callers slice only the words they actually use, and an out-of-range slice simply clamps rather than reading foreign memory (§1-5.3). The function takes the line with `borrow`, so it reads the caller's string without any copy (§3-2.4.1). The program finds word positions and materializes just the words longer than four characters.
+@@@CODE
+@mode(host.scripted)
+
+func wordSpans(borrow line: string): list[(int, int)] {
+    var spans: list[(int, int)] = [];
+    var i = 0;
+    while (i < line.length()) {
+        while (i < line.length() and line[i] == " ") {
+            i = i + 1;
+        }
+        let start = i;
+        while (i < line.length() and line[i] != " ") {
+            i = i + 1;
+        }
+        if (i > start) {
+            spans.push((start, i));
+        }
+    }
+    return spans;
+}
+
+let line = "the  quick brown fox jumped over lazy dogs";
+let spans = wordSpans(borrow line);
+println(i"{$ spans.length() $} words located, no text copied yet");
+for ((start, end) in spans) {
+    if (end - start > 4) {
+        println(i"{$ start $}..{$ end $}: {$ line[start:end] $}");
+    }
+}
+@@@END
+@@@ROW 71b53f83-b78a-5047-8254-85c358d58f9a
+@@@LOUP_TOPIC keeping a bounded history with negative slices
+@@@LIB_NAME beehive
+@@@CHECK run
+@@@INSTRUCTION
+On a beehive monitor I keep a history of weight readings and only ever need the latest 16. Explain the high-level idiom for keeping such a history bounded in Loup firmware and what it costs, and show it managing the history as readings stream in.
+@@@EXPLANATION
+On the device, keep the history in a ring: a `unique class` with a fixed `buffer[int, 16]` and a head index, where each new reading overwrites the oldest. It is bounded by construction, costs nothing per reading beyond one store, and never allocates. The host idiom, `history = history[-16:]`, also keeps the latest 16, because negative slice bounds count from the end and slices clamp (§1-5.3), but each trim copies the kept tail into a new list, which a beehive monitor's RAM budget does not need. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness pushes forty readings and also shows the host-side slice for comparison.
+@@@LIB
+@mode(portable)
+
+pub const KEEP: int = 16;
+
+## The latest 16 readings in a ring: bounded by construction.
+pub unique class History {
+    pub var count: int = 0;
+    var head: int = 0;
+    var grams: buffer[int, 16];
+
+    pub modifier func push(g: int): void {
+        this.grams[this.head] = g;
+        this.head = (this.head + 1) % KEEP;
+        if (this.count < KEEP) {
+            this.count = this.count + 1;
+        }
+    }
+
+    ## k = 0 is the oldest kept reading.
+    pub func at(k: int): int {
+        return this.grams[(this.head - this.count + k + KEEP) % KEEP];
+    }
+}
+@@@CODE
+@mode(host.scripted)
+
+from beehive import (History, KEEP);
+
+unique let history = History();
+for (t in 0..40) {
+    history.push(42000 + (t * 37) % 250);
+}
+println(i"stored {$ history.count $}, never more than {$ KEEP $}");
+println(i"latest {$ history.count $}: first {$ history.at(0) $}, last {$ history.at(history.count - 1) $}");
+
+# On the host, the same bound is often written with a slice, which copies the kept tail:
+var readings: list[int] = [];
+for (t in 0..40) {
+    readings.push(42000 + (t * 37) % 250);
+}
+println(i"host slice of the last three: {$ readings[-3:] $}");
+@@@END
+@@@ROW 84c3e66f-11da-5d0a-9096-ead63609a16f
+@@@LOUP_TOPIC per-station slices processed by threads, joined in order
+@@@CHECK run
+@@@INSTRUCTION
+What makes slicing thread-safe in Loup? Use a weather network as the example: a flat list of hourly temperatures for 4 stations (24 readings each), with one thread per station reporting min and max.
+@@@EXPLANATION
+Each station's readings are cut out with `temps[s * 24:(s + 1) * 24]`, a new list that belongs to that thread alone (§1-5.3). Threads therefore never read memory another thread is writing, and the `Thread.spawnWith` closure captures only a Sendable value (the slice), as §2-1.8.1 requires. Each thread returns a tuple through `join()`, and results are joined in the order the handles were created, so output is deterministic. The program reports min/max per station.
+@@@CODE
+@mode(host.scripted)
+
+func minMax(readings: list[int]): (int, int) {
+    var lo = readings[0];
+    var hi = readings[0];
+    for (r in readings) {
+        if (r < lo) {
+            lo = r;
+        }
+        if (r > hi) {
+            hi = r;
+        }
+    }
+    return (lo, hi);
+}
+
+let stations = ["Oslo", "Bergen", "Tromso", "Bodo"];
+var temps: list[int] = [];
+for (s in 0..4) {
+    for (h in 0..24) {
+        temps.push(((h * 5 + s * 11) % 23) - s * 4);
+    }
+}
+
+var handles: list[ThreadHandle[(int, int)]] = [];
+for (s in 0..4) {
+    let mine = temps[s * 24:(s + 1) * 24];
+    handles.push(Thread.spawnWith(func() => minMax(mine)));
+}
+
+for (s in 0..4) {
+    let (lo, hi) = handles[s].join();
+    println(i"{$ stations[s] $}: min {$ lo $}, max {$ hi $}");
+}
+@@@END
+@@@ROW 882fd321-77e5-5673-ad3c-519b432c3d99
+@@@LOUP_TOPIC parsing headers with a single substring per field
+@@@CHECK run
+@@@INSTRUCTION
+Our web server's header parser does `line.split(": ")` for every header of every request, creating a list plus two strings each time. Explain how to refactor it in Loup so each header line is scanned once through a borrowed parameter and only the key and value are produced.
+@@@EXPLANATION
+`split` allocates a list and one string per piece. Locating the separator with `indexOf` and taking two slices creates exactly the strings you need and no intermediate list. Passing the line as `borrow` lets the parser read the caller's string without a copy or a retain (§3-2.4.1). Every slice is clamped and every index checked, so a header without a colon cannot cause an out-of-range read; the parser returns `None` for it instead. The program parses a small header block.
+@@@CODE
+@mode(host.scripted)
+
+func parseHeader(borrow line: string): Option[(string, string)] {
+    let colon = line.indexOf(":");
+    if (colon <= 0) {
+        return None;
+    }
+    let key = line[0:colon].trim().toLowerCase();
+    let value = line[colon + 1:].trim();
+    return Some((key, value));
+}
+
+let raw = ["Host: api.example.com", "Content-Length: 348", "X-Trace-Id:  7f3a9", "garbage line", "Accept: */*"];
+var headers: dict[string, string] = {};
+for (line in raw) {
+    match parseHeader(borrow line) {
+        Some(kv) => {
+            let (k, v) = kv;
+            headers[k] = v;
+        },
+        None => println(i"skipping malformed header '{$ line $}'"),
+    }
+}
+println(i"host={$ headers["host"] $} length={$ headers["content-length"] $} trace={$ headers["x-trace-id"] $}");
+@@@END
+@@@ROW b2bf7098-8924-5424-9561-7a853ece968c
+@@@LOUP_TOPIC hexdump formatting with 16-byte bytes slices
+@@@CHECK run
+@@@INSTRUCTION
+Briefly: how would a hexdump function in a Loup utility library serialize a `bytes` value 16 bytes per line, and why can't the last, shorter line ever overrun the buffer?
+@@@EXPLANATION
+Slicing `data[off:off + 16]` returns a new `bytes` value whose end is clamped to the data's length (§1-5.3), so the final line simply holds fewer bytes; there is no way to read past the end. `toHex()` renders each slice. The offset column is formatted from the loop variable, not from the slice. The program dumps a 37-byte buffer.
+@@@CODE
+@mode(host.scripted)
+
+func hexdump(data: bytes): list[string] {
+    var lines: list[string] = [];
+    var off = 0;
+    while (off < data.length()) {
+        let row = data[off:off + 16];
+        lines.push(i"{$ off $}: {$ row.toHex() $} ({$ row.length() $})");
+        off = off + 16;
+    }
+    return lines;
+}
+
+let payload = b"GET /status HTTP/1.1\r\nHost: probe\r\n\r\n";
+for (l in hexdump(payload)) {
+    println(l);
+}
+@@@END
+@@@ROW b59e7a5d-7198-5ba0-a531-49778f21a304
+@@@LOUP_TOPIC locating a request body inside a raw buffer by checked offsets
+@@@CHECK run
+@@@INSTRUCTION
+Low-level question: my HTTP server receives the raw request as one string. I find the blank line that ends the headers and then take `Content-Length` characters as the body. How does Loup keep this from reading past the received data if a client lies about the length, and how should I design the parser so the lie is detected?
+@@@EXPLANATION
+Taking the body with `raw[bodyStart:bodyStart + declared]` cannot read beyond the received data, because slices clamp (§1-5.3); a lying length yields a short body rather than foreign memory. Safety is therefore guaranteed, but correctness needs one explicit check: compare the slice's length with the declared length and reject the request (or wait for more data) when they differ. Searching for the header terminator with `indexOf` returns -1 when absent, which the parser treats as an incomplete request instead of using it as an index. The program parses a complete request and one whose `Content-Length` is too large.
+@@@CODE
+@mode(host.scripted)
+
+func parseBody(raw: string): string {
+    let end = raw.indexOf("\r\n\r\n");
+    if (end < 0) {
+        return "incomplete headers";
+    }
+    var declared = 0;
+    for (line in raw[0:end].split("\r\n")) {
+        if (line.toLowerCase().startsWith("content-length:")) {
+            declared = line[15:].trim().toInt();
+        }
+    }
+    let bodyStart = end + 4;
+    let body = raw[bodyStart:bodyStart + declared];
+    if (body.length() != declared) {
+        return i"short body: declared {$ declared $}, received {$ body.length() $}";
+    }
+    return i"body ok: '{$ body $}'";
+}
+
+println(parseBody("POST /items HTTP/1.1\r\nContent-Length: 11\r\n\r\n{\"qty\": 3}!"));
+println(parseBody("POST /items HTTP/1.1\r\nContent-Length: 500\r\n\r\n{\"qty\": 3}"));
+println(parseBody("POST /items HTTP/1.1\r\nContent-Len"));
+@@@END
+@@@ROW c91762df-103a-5d94-babf-dc8109bb4c18
+@@@LOUP_TOPIC splitting a capture into halves for two worker threads
+@@@LIB_NAME rmsacc
+@@@CHECK run
+@@@INSTRUCTION
+Explain the memory trade-off of parallelizing with slices: our small device streams a 2,000-sample vibration capture to an analysis program, which wants two threads to compute the RMS of each half. What extra memory does Loup use and how do I keep it bounded?
+@@@EXPLANATION
+Each half, `capture[0:1000]` and `capture[1000:]`, is a copy (§1-5.3), so splitting into two threads temporarily needs room for one extra capture's worth of samples. That is the price of thread safety: each thread owns its half, captures only a Sendable list, and returns a number through `join()` (§2-1.8.1). To keep the extra memory bounded, slice into the number of threads you actually have, drop the halves once joined, and keep the per-sample work in a constant-size accumulator. That accumulator is the part the device itself runs, so it is a `@mode(portable)` library (§1-2.4.7); the slicing and the threads belong to the host analysis program.
+@@@LIB
+@mode(portable)
+
+## The device's running accumulator: constant memory, any number of samples.
+pub struct SquareSum {
+    pub var sum: int;
+    pub var count: int;
+}
+
+pub func add(edits s: SquareSum, x: int): void {
+    s.sum = s.sum + x * x;
+    s.count = s.count + 1;
+}
+@@@CODE
+@mode(host.scripted)
+
+from rmsacc import (SquareSum, add);
+
+func sumSquares(samples: list[int]): int {
+    var s = SquareSum(sum = 0, count = 0);
+    for (x in samples) {
+        add(edits: s, x);
+    }
+    return s.sum;
+}
+
+var capture: list[int] = [];
+for (i in 0..2000) {
+    capture.push((i * 13) % 41 - 20);
+}
+
+let mid = capture.length() / 2;
+let first = capture[0:mid];
+let second = capture[mid:];
+let a = Thread.spawnWith(func() => sumSquares(first));
+let b = Thread.spawnWith(func() => sumSquares(second));
+let sa = a.join();
+let sb = b.join();
+println(i"halves: {$ first.length() $} + {$ second.length() $} samples");
+println(i"sum of squares: {$ sa $} + {$ sb $}");
+println(i"mean square (integer): {$ (sa + sb) / capture.length() $}");
+@@@END
+@@@ROW d2400a83-f6d4-5639-9949-01a9c3da355c
+@@@LOUP_TOPIC an async generator that yields bounded slices
+@@@CHECK run
+@@@INSTRUCTION
+Explain how I can design a memory-efficient async consumer in Loup that processes a big list of database row ids in chunks of 3, where only one chunk is materialized at a time.
+@@@EXPLANATION
+An `async gen func` produces values lazily: each `yield data[i:i + size]` creates the next chunk only when the `for await` loop asks for it, so at most one chunk copy exists alongside the source (§2-1.4). The slice clamps, so the last chunk is shorter without special code, and the generator reads its input through the default `reads` verb, so it cannot change it. The consumer can do async work per chunk before the next one is made. The program archives each chunk as it arrives and prints the total.
+@@@CODE
+@mode(host.scripted)
+
+async gen func chunks(ids: list[int], size: int): AsyncIterable[list[int]] {
+    var i = 0;
+    while (i < ids.length()) {
+        yield ids[i:i + size];
+        i = i + size;
+    }
+}
+
+async func archive(chunk: list[int]): Task[int] {
+    return chunk.length();
+}
+
+## `for await` runs inside an async function.
+async func archiveAll(ids: list[int]): Task[int] {
+    var total = 0;
+    for await (c in chunks(ids, 3)) {
+        let n = await archive(c);
+        println(i"archived {$ c $}");
+        total = total + n;
+    }
+    return total;
+}
+let total = await archiveAll([101, 102, 103, 104, 105, 106, 107, 108]);
+println(i"archived {$ total $} rows");
+@@@END
+@@@ROW d404a3ff-1f3c-59e1-8873-4f8952d37ca7
+@@@LOUP_TOPIC index-based binary search versus recursive slicing
+@@@LIB_NAME buildsearch
+@@@CHECK run
+@@@INSTRUCTION
+Under strict memory limits, is recursive binary search that passes `xs[0:mid]` or `xs[mid:]` a good design in Loup? Explain what each slice costs and show the performant alternative for looking up firmware build numbers in the device's table.
+@@@EXPLANATION
+Each recursive slice copies half of the remaining list (§1-5.3), so a slicing binary search copies about n elements in total and allocates a list per level, which defeats the purpose of an O(log n) search. The performant design keeps two indices into the one table and borrows it, so the search reads in place and allocates nothing (§3-2.4.1). The table and the index search are a `@mode(portable)` library for the device (§1-2.4.7); the slicing version exists only in the host harness, to count what it copies.
+@@@LIB
+@mode(portable)
+
+pub const N: int = 1024;
+
+pub unique class Builds {
+    var v: buffer[int, 1024];
+
+    pub func at(i: int): int {
+        return this.v[i];
+    }
+
+    pub modifier func set(i: int, x: int): void {
+        this.v[i] = x;
+    }
+}
+
+## Index-range binary search over the borrowed table: no copies at any level.
+pub func search(borrow xs: Builds, target: int): Option[int] {
+    var lo = 0;
+    var hi = N;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (xs.at(mid) == target) {
+            return Some(mid);
+        }
+        if (xs.at(mid) < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return None;
+}
+@@@CODE
+@mode(host.scripted)
+
+from buildsearch import (Builds, N, search);
+
+var copied = 0;
+
+## The slicing design, for comparison: each level copies half of what is left.
+func searchSlicing(xs: list[int], target: int, offset: int): Option[int] {
+    if (xs.length() == 0) {
+        return None;
+    }
+    let mid = xs.length() / 2;
+    if (xs[mid] == target) {
+        return Some(offset + mid);
+    }
+    if (xs[mid] < target) {
+        let right = xs[mid + 1:];
+        copied = copied + right.length();
+        return searchSlicing(right, target, offset + mid + 1);
+    }
+    let left = xs[0:mid];
+    copied = copied + left.length();
+    return searchSlicing(left, target, offset);
+}
+
+unique let table = Builds();
+var builds: list[int] = [];
+for (i in 0..N) {
+    table.set(i, 5000 + i * 3);
+    builds.push(5000 + i * 3);
+}
+let target = 5000 + 777 * 3;
+println(i"index search: {$ search(borrow table, target).expect("target is in the table") $}");
+let bySlicing = searchSlicing(builds, target, 0).expect("target is in the table");
+println(i"slicing search: {$ bySlicing $} after copying {$ copied $} elements");
+@@@END
+@@@ROW d7db133d-977b-5ad4-8fd5-1c2312353be3
+@@@LOUP_TOPIC declarative field checks with string slices in async validators
+@@@CHECK run
+@@@INSTRUCTION
+I'm validating IBAN-like account codes in an async signup handler. Explain how string slicing in Loup lets me write the checks declaratively (country = first two chars, check digits = next two, rest = account) without worrying about short inputs.
+@@@EXPLANATION
+String slices clamp their bounds (§1-5.3), so `code[0:2]`, `code[2:4]` and `code[4:]` are always valid expressions even for a three-character input; they just come back shorter. That lets the rules read as a declarative list of predicates over named parts, with a single length rule catching truncated codes. Indexing a single character, by contrast, would throw `IndexError` on short input. The validator is an `async func` so it can sit inside the async handler, and it returns every failed rule rather than stopping at the first. The program validates three codes.
+@@@CODE
+@mode(host.scripted)
+
+func isDigits(s: string): bool {
+    if (s.length() == 0) {
+        return false;
+    }
+    for (ch in s.chars()) {
+        if (not "0123456789".contains(ch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+async func validateCode(code: string): Task[list[string]] {
+    let country = code[0:2];
+    let check = code[2:4];
+    let account = code[4:];
+    var errors: list[string] = [];
+    if (code.length() < 12) {
+        errors.push(i"too short ({$ code.length() $})");
+    }
+    if (country != country.toUpperCase() or country.length() != 2) {
+        errors.push(i"country '{$ country $}'");
+    }
+    if (not isDigits(check)) {
+        errors.push(i"check digits '{$ check $}'");
+    }
+    if (not isDigits(account)) {
+        errors.push(i"account '{$ account $}'");
+    }
+    return errors;
+}
+
+for (code in ["DE44500105175407", "de4x5001", "FR7"]) {
+    let errors = await validateCode(code);
+    if (errors.length() == 0) {
+        println(i"{$ code $}: valid");
+    } else {
+        println(i"{$ code $}: {$ errors.join("; ") $}");
+    }
+}
+@@@END
+@@@ROW d971979b-b206-55e6-81cc-25c66c172a25
+@@@LOUP_TOPIC slices as inputs to child tasks in an await group
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+Can you explain how structured concurrency and slicing fit together in Loup? I'd like an async job that splits a list of order amounts into halves and totals them in two child tasks under `await group`, scaling to more halves later.
+@@@EXPLANATION
+Each child task receives its own slice, `amounts[0:mid]` or `amounts[mid:]`, which is a separate list (§1-5.3), so the children cannot interfere with each other or with the parent's list. `await group` starts the children with `spawn` and does not finish until both have, assigning each result to a `var` declared before the group (§2-1.2); if one child throws, the exception comes out of the group. Adding more parts is a matter of more slices and more spawned children. The program totals the halves and checks the sum.
+@@@CODE
+@mode(host.scripted)
+
+async func total(part: list[int]): Task[int] {
+    var s = 0;
+    for (a in part) {
+        s = s + a;
+    }
+    return s;
+}
+
+async func grandTotal(amounts: list[int]): Task[int] {
+    let mid = amounts.length() / 2;
+    var left = 0;
+    var right = 0;
+    await group {
+        left = spawn total(amounts[0:mid]);
+        right = spawn total(amounts[mid:]);
+    }
+    println(i"left half {$ left $}, right half {$ right $}");
+    return left + right;
+}
+
+let amounts = [1999, 450, 12000, 75, 300, 8800, 640];
+println(i"grand total: {$ await grandTotal(amounts) $}");
+@@@END
+@@@ROW db79be9c-cb6e-5db0-9d05-86dac0b883b8
+@@@LOUP_TOPIC spawnBlocking over slices under a memory cap
+@@@CHECK run
+@@@INSTRUCTION
+What is the idiomatic way in Loup to offload CPU-heavy work on parts of a list without blowing a strict memory budget? Explain using a password-strength audit over 9 candidate passwords split into 3 groups and run through `spawnBlocking`.
+@@@EXPLANATION
+`spawnBlocking` runs a synchronous closure on a worker pool and returns a `Task`, and everything the closure captures must be Sendable (§2-1.9.3); a slice of strings qualifies, and it is a copy, so the worker cannot affect the caller's list (§1-5.3). To keep memory bounded, cut one group at a time and await it before cutting the next, so at most one extra group exists at any moment. The sequencing stays correct whether or not the pool runs the closures in parallel. The program scores each group.
+@@@CODE
+@mode(host.scripted)
+
+func strength(pw: string): int {
+    var score = pw.length();
+    if (pw != pw.toLowerCase()) {
+        score = score + 3;
+    }
+    for (ch in pw.chars()) {
+        if ("0123456789".contains(ch)) {
+            score = score + 2;
+            break;
+        }
+    }
+    return score;
+}
+
+func audit(group: list[string]): int {
+    var weak = 0;
+    for (pw in group) {
+        if (strength(pw) < 10) {
+            weak = weak + 1;
+        }
+    }
+    return weak;
+}
+
+let candidates = [
+    "hunter2",
+    "Tr0ub4dor&3",
+    "password",
+    "letmein",
+    "C0rrectHorse",
+    "qwerty",
+    "Summer2024",
+    "x",
+    "N0tGu3ssable!",
+];
+var weakTotal = 0;
+var g = 0;
+while (g * 3 < candidates.length()) {
+    let group = candidates[g * 3:g * 3 + 3];
+    let weak = await spawnBlocking(func() => audit(group));
+    println(i"group {$ g $}: {$ weak $} weak");
+    weakTotal = weakTotal + weak;
+    g = g + 1;
+}
+println(i"weak passwords: {$ weakTotal $}/{$ candidates.length() $}");
+@@@END
+@@@ROW 052251c5-63c6-55dc-9ed3-55de9025414e
+@@@LOUP_TOPIC verifying that disjoint slices cover the whole input
+@@@HOST_SIDE the parallel checksum runs in the workstation flashing tool, not on the device
+@@@CHECK run
+@@@INSTRUCTION
+How do Loup's slices help me validate a parallel checksum job? In our workstation flashing tool I split a firmware image into shards for threads, and I want to prove the shards cover every byte exactly once and that the combined result equals a single-threaded run.
+@@@EXPLANATION
+Shards cut with `image[k * size:(k + 1) * size]` are disjoint, contiguous copies, and the last one is clamped (§1-5.3), so their lengths always add up to the image length; the program checks that explicitly. Because each thread owns its shard, there is no shared state to corrupt, and the thread results come back through `join()` in order. Using an order-independent checksum (a sum mod 65521) lets the combined result be compared directly against a single-threaded pass, which is the validation the safety story makes possible. The program runs both and asserts they match.
+@@@CODE
+@mode(host.scripted)
+
+func checksum(data: list[int]): int {
+    var s = 0;
+    for (b in data) {
+        s = (s + b) % 65521;
+    }
+    return s;
+}
+
+var image: list[int] = [];
+for (i in 0..1000) {
+    image.push((i * 151) % 256);
+}
+
+let size = 300;
+var handles: list[ThreadHandle[int]] = [];
+var covered = 0;
+var k = 0;
+while (k * size < image.length()) {
+    let shard = image[k * size:(k + 1) * size];
+    covered = covered + shard.length();
+    handles.push(Thread.spawnWith(func() => checksum(shard)));
+    k = k + 1;
+}
+
+var combined = 0;
+for (h in handles) {
+    combined = (combined + h.join()) % 65521;
+}
+println(i"{$ k $} shards cover {$ covered $} of {$ image.length() $} bytes");
+println(i"parallel {$ combined $}, single-threaded {$ checksum(image) $}");
+if (covered != image.length() or combined != checksum(image)) {
+    throw RuntimeError("validation failed");
+}
+println("validated");
+@@@END
+@@@ROW 0db04100-3d8c-52e4-b727-58459965499c
+@@@LOUP_TOPIC finding repeated slice copies in a request handler
+@@@CHECK run
+@@@INSTRUCTION
+Our API server's memory climbs under load. Profiling points at a handler that repeatedly does `body = body[1:]` to consume a JSON array's elements one at a time. Explain how Loup's slicing semantics cause this and how to debug and fix it while keeping memory safety.
+@@@EXPLANATION
+In Loup `body[1:]` is a new list each time (§1-5.3), so consuming n elements this way copies n + (n-1) + … elements, quadratic work and a steady stream of garbage under load. Nothing unsafe happens; it is just expensive. The fix is to keep the list and advance an index, which reads in place and remains bounds-checked. To debug, count the elements copied, as the program does for both versions, which makes the difference obvious long before a profiler is attached. The program consumes 200 items both ways.
+@@@CODE
+@mode(host.scripted)
+
+func consumeBySlicing(items: list[int]): (int, int) {
+    var rest = items;
+    var total = 0;
+    var copied = 0;
+    while (rest.length() > 0) {
+        total = total + rest[0];
+        rest = rest[1:];
+        copied = copied + rest.length();
+    }
+    return (total, copied);
+}
+
+func consumeByIndex(items: list[int]): (int, int) {
+    var total = 0;
+    var i = 0;
+    while (i < items.length()) {
+        total = total + items[i];
+        i = i + 1;
+    }
+    return (total, 0);
+}
+
+var body: list[int] = [];
+for (n in 0..200) {
+    body.push(n);
+}
+let (t1, c1) = consumeBySlicing(body);
+let (t2, c2) = consumeByIndex(body);
+println(i"slicing: total {$ t1 $}, elements copied {$ c1 $}");
+println(i"index:   total {$ t2 $}, elements copied {$ c2 $}");
+@@@END
+@@@ROW 11832ebc-681a-5f38-b46c-7d16bef8fbfb
+@@@LOUP_TOPIC varint decoding with checked byte offsets
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a protobuf-style varint codec for a serialization library. Explain how Loup's bounds checks serve memory safety at this low level, especially when decoding a truncated varint, and show the encoder and decoder.
+@@@EXPLANATION
+A varint stores 7 bits per byte with the high bit meaning "more follows". A C decoder that trusts the continuation bit can run off the end of the buffer; in Loup, `data[i]` is checked and throws `IndexError`, so the worst case is an exception, never a stray read. A library should still convert that into a domain error, so the decoder checks `i < data.length()` and throws `ValueError` naming the offset. The encoder returns a fresh list per value. The program round-trips several values and rejects a truncated encoding.
+@@@CODE
+@mode(host.scripted)
+
+func encode(value: int): list[int] {
+    var out: list[int] = [];
+    var v = value;
+    while (v >= 0x80) {
+        out.push((v & 0x7F) | 0x80);
+        v = v >> 7;
+    }
+    out.push(v);
+    return out;
+}
+
+## Decodes one varint at `start`; returns (value, next offset).
+func decode(data: list[int], start: int): (int, int) {
+    var result = 0;
+    var shift = 0;
+    var i = start;
+    while (i < data.length()) {
+        let b = data[i];
+        result = result | ((b & 0x7F) << shift);
+        i = i + 1;
+        if ((b & 0x80) == 0) {
+            return (result, i);
+        }
+        shift = shift + 7;
+    }
+    throw ValueError(i"truncated varint starting at offset {$ start $}");
+}
+
+var stream: list[int] = [];
+for (v in [1, 300, 16384, 2097151]) {
+    stream = stream + encode(v);
+}
+println(i"encoded: {$ stream $}");
+var off = 0;
+while (off < stream.length()) {
+    let (v, next) = decode(stream, off);
+    println(i"value {$ v $} ({$ next - off $} bytes)");
+    off = next;
+}
+try {
+    decode([0xAC, 0x82], 0);
+} catch (ValueError as e) {
+    println(e.message);
+}
+@@@END
+@@@ROW 1a3f67c9-719e-5394-8893-d7a34f81e944
+@@@LOUP_TOPIC composing skip/take helpers from slices
+@@@CHECK run
+@@@INSTRUCTION
+Explain how slices help keep a data-pipeline library concise and memory-safe: I want `skip`, `take` and `every` helpers that callers chain to orchestrate small transformations over a list of sensor ids.
+@@@EXPLANATION
+Each helper is one slice expression: `skip` is `xs[n:]`, `take` is `xs[:n]`, `every` is `xs[::k]` (§1-5.3). Because slices clamp, chaining them never fails on short input, so the library needs no bounds logic and callers can't trigger an out-of-range read. Each step returns a new list, leaving the caller's list untouched, which is what makes chaining safe to reason about. The program chains the helpers in a few combinations.
+@@@CODE
+@mode(host.scripted)
+
+pub func skip(xs: list[string], n: int): list[string] {
+    return xs[n:];
+}
+
+pub func take(xs: list[string], n: int): list[string] {
+    return xs[:n];
+}
+
+pub func every(xs: list[string], k: int): list[string] {
+    return xs[::k];
+}
+
+let ids = ["s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09"];
+println(take(skip(ids, 2), 3));
+println(every(skip(ids, 1), 3));
+println(take(every(ids, 2), 100));
+println(skip(ids, 50));
+println(i"source unchanged: {$ ids.length() $} ids");
+@@@END
+@@@ROW 352e6917-e53d-5c2f-85fc-6177e95e4097
+@@@LOUP_TOPIC batched inserts orchestrated with slice copies
+@@@CHECK run
+@@@INSTRUCTION
+How do slices support scalable orchestration of a nightly job that inserts 2,345 audit records into a database in batches of 500? Explain the safety guarantees and show the batching driver with a simulated insert.
+@@@EXPLANATION
+The driver cuts batches with `records[i:i + 500]`; each batch is an independent list (§1-5.3), so the insert step can retry, log or keep a batch without any risk of seeing records from the next one, and the final short batch needs no special case because the bound clamps. The insert function takes its batch with `takes`, signalling that ownership passes to the database layer and that the driver must not reuse it (`E_USE_AFTER_TAKE`). Progress is reported per batch, and the totals are cross-checked at the end. The program runs the driver over 2,345 records.
+@@@CODE
+@mode(host.scripted)
+
+const BATCH = 500;
+
+func insertBatch(takes batch: list[string]): int {
+    return batch.length();
+}
+
+var records: list[string] = [];
+for (i in 0..2345) {
+    records.push(i"audit-{$ i $}");
+}
+
+var inserted = 0;
+var batches = 0;
+var i = 0;
+while (i < records.length()) {
+    var batch = records[i:i + BATCH];
+    let first = batch[0];
+    let n = insertBatch(takes: batch);
+    println(i"batch {$ batches $}: {$ n $} rows from {$ first $}");
+    inserted = inserted + n;
+    batches = batches + 1;
+    i = i + BATCH;
+}
+println(i"{$ inserted $} rows in {$ batches $} batches, source has {$ records.length() $}");
+@@@END
+@@@ROW 3bbcd227-ae16-532a-9cb9-afa318290a5a
+@@@LOUP_TOPIC step slices for downsampling before parallel work
+@@@LIB_NAME downsample
+@@@CHECK run
+@@@INSTRUCTION
+An environmental sensor node uploads 1,200-sample captures; the analysis program downsamples each by 4 and then analyses it with two threads. Explain how a step slice like `xs[::4]` serves memory efficiency here and what it does not save.
+@@@EXPLANATION
+`xs[::4]` returns a new list holding every fourth element (§1-5.3), a quarter of the original size. It is a copy, so it does not save the memory of the capture itself, but once the downsampled list exists the full capture can be dropped, and the two threads then work on halves a quarter as large. What it does not save is the peak: capture and reduced copy coexist for a moment. On the node itself, a streaming decimator keeps only a running sum of every fourth sample, so it needs no capture buffer at all; that is the `@mode(portable)` library here (§1-2.4.7), and the harness runs it over the same capture to show it agrees.
+@@@LIB
+@mode(portable)
+
+## The node's own downsampler: keeps a running sum of every 4th sample, no storage needed.
+pub struct Decimator {
+    pub var index: int;
+    pub var sum: int;
+    pub var kept: int;
+}
+
+pub func feed(edits d: Decimator, x: int): void {
+    if (d.index % 4 == 0) {
+        d.sum = d.sum + x;
+        d.kept = d.kept + 1;
+    }
+    d.index = d.index + 1;
+}
+
+pub func average(d: Decimator): int {
+    return d.sum / d.kept;
+}
+@@@CODE
+@mode(host.scripted)
+
+from downsample import (Decimator, feed, average);
+
+func averageOf(xs: list[int]): int {
+    var s = 0;
+    for (x in xs) {
+        s = s + x;
+    }
+    return s / xs.length();
+}
+
+var capture: list[int] = [];
+for (i in 0..1200) {
+    capture.push(400 + (i * 17) % 60);
+}
+
+let reduced = capture[::4];
+let half = reduced.length() / 2;
+let early = reduced[:half];
+let late = reduced[half:];
+let a = Thread.spawnWith(func() => averageOf(early));
+let b = Thread.spawnWith(func() => averageOf(late));
+println(i"capture {$ capture.length() $} -> reduced {$ reduced.length() $} " +
+    i"-> halves {$ early.length() $}/{$ late.length() $}");
+println(i"early average {$ a.join() $}, late average {$ b.join() $}");
+
+var d = Decimator(index = 0, sum = 0, kept = 0);
+for (x in capture) {
+    feed(edits: d, x);
+}
+println(i"node-side decimator: {$ d.kept $} kept, average {$ average(d) $}");
+@@@END
+@@@ROW 3ce83316-99f0-5198-82b2-81722e600b8b
+@@@LOUP_TOPIC concurrent read-only access to a captured list
+@@@CHECK run
+@@@INSTRUCTION
+In a systems tool I have several threads that each need to check a different index range of the same lookup table (a 64-entry CRC-like table). Explain why that is thread-safe in Loup without slicing, and validate the result against a sequential pass.
+@@@EXPLANATION
+A list captured by a `Thread.spawnWith` closure is a Sendable value, and the worker function takes it with the default `reads` verb, so no thread can modify it (`E_READS_MUTATION` would reject a write). Reading different index ranges of an unchanging value cannot race, and every `table[i]` is still bounds-checked. The design never writes to the captured table: each thread returns a count through `join()`. Avoiding slices here saves the per-thread copies. The program validates the parallel total against a sequential one.
+@@@CODE
+@mode(host.scripted)
+
+func countOdd(table: list[int], start: int, end: int): int {
+    var n = 0;
+    for (i in start..end) {
+        if (table[i] % 2 == 1) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+var table: list[int] = [];
+for (i in 0..64) {
+    table.push((i * 0x1D + 7) % 251);
+}
+
+var handles: list[ThreadHandle[int]] = [];
+for (t in 0..4) {
+    let start = t * 16;
+    handles.push(Thread.spawnWith(func() => countOdd(table, start, start + 16)));
+}
+var parallel = 0;
+for (h in handles) {
+    parallel = parallel + h.join();
+}
+let sequential = countOdd(table, 0, table.length());
+println(i"parallel {$ parallel $}, sequential {$ sequential $}, match {$ parallel == sequential $}");
+@@@END
+@@@ROW 4ffe8613-34ef-5eb3-960c-af94c050213a
+@@@LOUP_TOPIC parallel sort of slices with a validated merge
+@@@CHECK run
+@@@INSTRUCTION
+Show me, at a high level, how Loup's slice semantics let me sort a list of 12 delivery ETAs in parallel (sort each third in its own thread, merge on the main thread) and then validate that the merged result is really sorted.
+@@@EXPLANATION
+Each third is cut with a slice, which is a new list (§1-5.3), so a thread can sort its third in place with `sort` without touching the caller's data or another thread's part. Threads return their sorted parts through `join()`, and the main thread merges them with index-based cursors whose every access is bounds-checked. Validation is then a straightforward pass checking each element against the next, plus a length check. The program sorts, merges, validates, and prints the result.
+@@@CODE
+@mode(host.scripted)
+
+func sorted(part: list[int]): list[int] {
+    var p = part;
+    p.sort(func(a: int, b: int) => a - b);
+    return p;
+}
+
+func merge(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    while (i < a.length() or j < b.length()) {
+        if (j >= b.length() or (i < a.length() and a[i] <= b[j])) {
+            out.push(a[i]);
+            i = i + 1;
+        } else {
+            out.push(b[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+let etas = [42, 7, 19, 88, 3, 56, 21, 14, 70, 9, 33, 61];
+var handles: list[ThreadHandle[list[int]]] = [];
+for (t in 0..3) {
+    let third = etas[t * 4:(t + 1) * 4];
+    handles.push(Thread.spawnWith(func() => sorted(third)));
+}
+var merged: list[int] = [];
+for (h in handles) {
+    merged = merge(merged, h.join());
+}
+var ok = merged.length() == etas.length();
+for (i in 1..merged.length()) {
+    if (merged[i - 1] > merged[i]) {
+        ok = false;
+    }
+}
+println(merged);
+println(i"validated: {$ ok $}; input order kept: {$ etas[0:3] $}");
+@@@END
+@@@ROW 51e6cb0d-54ef-5247-9c7c-bcbfa91cedeb
+@@@LOUP_TOPIC wrapping IndexError into a library's own error
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a low-level record-store library over a flat `list[int]` (fixed 4-int records). How does Loup's checked indexing contribute to safety here, and how should my library handle an out-of-range record number so callers get a meaningful error instead of a raw `IndexError`?
+@@@EXPLANATION
+Loup checks every index, so a bad record number can only ever produce `IndexError`; it cannot read a neighbouring record's memory the way unchecked pointer arithmetic could. For a library, the raw message ("list index 12 out of range") talks about the storage, not the caller's mistake, so the accessor catches it and rethrows a `KeyError` that names the record number and how many records exist, which is catch-and-reclassify to add context. Reading a record returns a slice copy, so callers cannot mutate the store through it. The program reads a valid record and then an invalid one.
+@@@CODE
+@mode(host.scripted)
+
+const FIELDS = 4;
+
+class RecordStore {
+    var cells: list[int] = [];
+
+    pub modifier func append(a: int, b: int, c: int, d: int): int {
+        this.cells = this.cells + [a, b, c, d];
+        return this.cells.length() / FIELDS - 1;
+    }
+
+    pub func read(record: int): list[int] {
+        try {
+            let first = this.cells[record * FIELDS];
+            return [first] + this.cells[record * FIELDS + 1:(record + 1) * FIELDS];
+        } catch (IndexError as e) {
+            throw KeyError(i"record {$ record $} does not exist (store has " +
+                i"{$ this.cells.length() / FIELDS $} records)");
+        }
+    }
+}
+
+let store = RecordStore();
+safe {
+    store.append(1, 10, 100, 1000);
+    store.append(2, 20, 200, 2000);
+}
+var r = store.read(1);
+r[0] = 999;
+println(i"record 1: {$ store.read(1) $} (caller's copy {$ r $})");
+try {
+    store.read(3);
+} catch (KeyError as e) {
+    println(i"caller sees: {$ e.message $}");
+}
+@@@END
+@@@ROW 5459d768-b32a-53f6-bb63-6204fe7854c2
+@@@LOUP_TOPIC robust handling of short reads with clamped slices
+@@@CHECK run
+@@@INSTRUCTION
+In an async file-transfer client, reads may return fewer bytes than requested. Explain how Loup's clamped slicing makes a robust design for reassembling a 10-byte message from short reads, and show it.
+@@@EXPLANATION
+A simulated `readSome` returns `source[pos:pos + want]`, which is clamped (§1-5.3), so asking for more than remains yields only what is left and asking past the end yields an empty list, the natural "end of stream" signal. The robust loop keeps asking until it has the full message or gets an empty read, and then checks the assembled length explicitly, raising an error for a truncated transfer instead of returning partial data. Nothing in the loop can index past the source. The program reassembles one complete message and detects a truncated one.
+@@@CODE
+@mode(host.scripted)
+
+async func readSome(source: list[int], pos: int, want: int): Task[list[int]] {
+    let limit = if (want > 3) { 3 } else { want };
+    return source[pos:pos + limit];
+}
+
+async func readExactly(source: list[int], n: int): Task[list[int]] {
+    var got: list[int] = [];
+    while (got.length() < n) {
+        let chunk = await readSome(source, got.length(), n - got.length());
+        if (chunk.length() == 0) {
+            throw RuntimeError(i"stream ended after {$ got.length() $} of {$ n $} bytes");
+        }
+        got = got + chunk;
+    }
+    return got;
+}
+
+let full = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+println(await readExactly(full, 10));
+try {
+    await readExactly(full[0:7], 10);
+} catch (RuntimeError as e) {
+    println(i"truncated: {$ e.message $}");
+}
+@@@END
+@@@ROW 6891e335-dfe1-576f-9f98-1c1d0507d91c
+@@@LOUP_TOPIC encapsulating a buffer behind methods that return slice copies
+@@@CHECK run
+@@@INSTRUCTION
+How does wrapping a list inside a class whose getters return slices contribute to maintainability and safety? I'm building an async message inbox for a chat app; callers fetch pages of messages and sometimes modify what they get back.
+@@@EXPLANATION
+A getter that returns `this.messages[start:end]` hands back a copy (§1-5.3), and Loup copies collections returned from a function anyway (§1-10.3), so callers can edit their page freely without corrupting the inbox. Only `modifier` methods can change the inbox, and calls to them need a `safe { }` context (§3-2.4.11–12), so every mutation is visible in the code. Clamped slicing makes the page method robust for pages past the end. The program fetches a page asynchronously, edits it, and shows the inbox unchanged.
+@@@CODE
+@mode(host.scripted)
+
+class Inbox {
+    var messages: list[string] = [];
+
+    pub modifier func receive(text: string): void {
+        this.messages.push(text);
+    }
+
+    pub func page(n: int, size: int): list[string] {
+        return this.messages[n * size:(n + 1) * size];
+    }
+}
+
+async func fetchPage(box: Inbox, n: int): Task[list[string]] {
+    return box.page(n, 2);
+}
+
+let inbox = Inbox();
+safe {
+    for (m in ["hi", "lunch?", "sure", "12:30", "ok"]) {
+        inbox.receive(m);
+    }
+}
+var p = await fetchPage(inbox, 1);
+p[0] = "EDITED";
+println(i"caller's page: {$ p $}");
+println(i"inbox page 1:  {$ await fetchPage(inbox, 1) $}");
+println(i"page 7:        {$ await fetchPage(inbox, 7) $}");
+@@@END
+@@@ROW 703874ef-85e5-5a3a-900c-ff6794e4b3e9
+@@@LOUP_TOPIC lifetime-bound views over a modem response buffer
+@@@LIB_NAME atfields
+@@@CHECK run
+@@@INSTRUCTION
+In our cellular modem driver firmware I parse AT-command responses like `+CSQ: 23,0` and `+CREG: 0,5` out of one receive string. How can lifetime-parameterized view structs give zero-cost access to the fields while the compiler guarantees I never use a view after the buffer is replaced?
+@@@EXPLANATION
+A struct with a lifetime parameter, `Field[lifetime ~rx]` holding a `borrow[~rx] buf: string` plus start and end offsets, refers into the receive string instead of copying it (§1-10.11). A function declared `[lifetime ~r]` that takes the buffer as `borrow[~r]` returns `Field[~r]`, so the compiler ties every field to the string it came from and rejects any use after the buffer is gone (§3-2.4.2). The digits are parsed straight from the borrowed bytes, so no substring is ever created; the labels are erased after checking, which is what makes the access zero-cost. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns.
+@@@LIB
+@mode(portable)
+
+pub const COLON: int = 58;
+pub const COMMA: int = 44;
+
+## A view into the receive string: offsets only, tied to the string's region.
+pub struct Field[lifetime ~rx] {
+    pub borrow[~rx] buf: string;
+    pub start: int;
+    pub end: int;
+}
+
+## The n-th comma-separated value after ": ".
+pub func value[lifetime ~r](borrow[~r] buf: string, n: int): Field[~r] {
+    var start = 0;
+    while (start < buf.byteLength() and buf.byteAt(start) != COLON) {
+        start = start + 1;
+    }
+    start = start + 2;
+    var index = 0;
+    for (i in start..buf.byteLength()) {
+        if (buf.byteAt(i) == COMMA) {
+            if (index == n) {
+                return Field(buf = buf, start = start, end = i);
+            }
+            index = index + 1;
+            start = i + 1;
+        }
+    }
+    return Field(buf = buf, start = start, end = buf.byteLength());
+}
+
+## Parses the field's digits in place.
+pub func number[lifetime ~r](f: Field[~r]): int {
+    var v = 0;
+    for (i in f.start..f.end) {
+        v = v * 10 + (f.buf.byteAt(i) - 48);
+    }
+    return v;
+}
+@@@CODE
+@mode(host.scripted)
+
+from atfields import (value, number);
+
+let csq = "+CSQ: 23,0";
+let creg = "+CREG: 0,5";
+let rssi = value(csq, 0);
+let status = value(creg, 1);
+println(i"rssi field {$ rssi.start $}..{$ rssi.end $} = {$ number(rssi) $}");
+println(i"registration status = {$ number(status) $}");
+@@@END
+@@@ROW 70ed2d07-7290-5bf0-a2ae-241e4eec4d5c
+@@@LOUP_TOPIC in-place rotation versus slice concatenation
+@@@CHECK run
+@@@INSTRUCTION
+For a scheduler's round-robin queue of 20k process ids, I need to rotate by k positions every tick. Explain how slicing in Loup affects performance here and design a rotation that doesn't allocate, comparing it with `xs[k:] + xs[:k]`.
+@@@EXPLANATION
+`xs[k:] + xs[:k]` is correct and safe, but it allocates two slices and a concatenation: three new lists per tick (§1-5.3). The allocation-free design rotates the caller's list in place through an `edits` parameter using the three-reversal trick (reverse the head, reverse the tail, reverse the whole), which only swaps elements and keeps every access bounds-checked. The two must agree, which the program checks on a small queue before rotating a larger one. For huge queues an even cheaper design is to keep a head offset and never move elements at all.
+@@@CODE
+@mode(host.scripted)
+
+func reverseRange(edits xs: list[int], start: int, end: int): void {
+    var i = start;
+    var j = end - 1;
+    while (i < j) {
+        let tmp = xs[i];
+        xs[i] = xs[j];
+        xs[j] = tmp;
+        i = i + 1;
+        j = j - 1;
+    }
+}
+
+func rotateLeft(edits xs: list[int], k: int): void {
+    let n = xs.length();
+    if (n == 0) {
+        return;
+    }
+    let s = k % n;
+    reverseRange(edits: xs, 0, s);
+    reverseRange(edits: xs, s, n);
+    reverseRange(edits: xs, 0, n);
+}
+
+var small = [1, 2, 3, 4, 5, 6, 7];
+let bySlices = small[3:] + small[:3];
+rotateLeft(edits: small, 3);
+println(i"in place: {$ small $}");
+println(i"slices:   {$ bySlices $}");
+
+var queue: list[int] = [];
+for (pid in 0..20000) {
+    queue.push(pid);
+}
+for (tick in 0..5) {
+    rotateLeft(edits: queue, 7);
+}
+println(i"after 5 ticks the head is pid {$ queue[0] $}, length {$ queue.length() $}");
+@@@END

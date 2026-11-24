@@ -1,0 +1,1405 @@
+@@@ROW 21452333-19fc-5a02-98e4-82a195d62589
+@@@LOUP_TOPIC compile-time mutation rules leaving no borrow flag in shared objects
+@@@CHECK run
+@@@INSTRUCTION
+Reviewing a TCP connection wrapper, a colleague asked where the "is it currently borrowed?" flag lives in our Loup `Connection` class. What should I answer, and how does that relate to low-level performance?
+@@@EXPLANATION
+There is no such flag. Runtime-checked interior mutability stores a borrow counter in each object and checks it on every access; Loup instead proves mutation discipline at compile time: only `modifier` methods may write fields (`E_MODIFIER_REQUIRED`), and calls on shared instances must be in `safe { }` or a `safe func` (`E_SAFE_CONTEXT_REQUIRED`, §3-2.4.11–12). So each object holds only its data, and each access is a plain field read or write. The cost of the safety checking is paid by the compiler, not by every packet. The program wraps a connection and sends a few segments.
+@@@CODE
+@mode(host.scripted)
+
+class Connection {
+    pub let peer: string;
+    var seq: int = 1000;
+    var inFlight: int = 0;
+
+    new(peer: string) {
+        this.peer = peer;
+    }
+
+    pub modifier func sendSegment(bytes: int): int {
+        let s = this.seq;
+        this.seq = this.seq + bytes;
+        this.inFlight = this.inFlight + bytes;
+        return s;
+    }
+
+    pub modifier func ack(upTo: int): void {
+        this.inFlight = this.seq - upTo;
+    }
+
+    pub func window(): string {
+        return i"{$ this.peer $}: next seq {$ this.seq $}, {$ this.inFlight $} bytes in flight";
+    }
+}
+
+let conn = Connection("10.1.2.3:443");
+safe {
+    for (n in [512, 512, 256]) {
+        println(i"sent seq {$ conn.sendSegment(n) $}");
+    }
+    conn.ack(2024);
+}
+println(conn.window());
+@@@END
+@@@ROW 220d445b-c0ac-5c34-a1dd-f731a34e6c1f
+@@@LOUP_TOPIC borrowing a shared object for serialization in host.native
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-tight native data logger, one shared `DeviceConfig` object is referenced by the sampler, the uplink, and the display. When I serialize it for backup, does passing it around add reference-counting work, and how do I avoid that?
+@@@EXPLANATION
+Each component that stores the config holds a counted reference; that is the cost of sharing and it is paid once when the reference is stored. The serializer, however, only needs the object for the duration of the call, so it takes it `borrow`: the native compiler passes the pointer without retain or release, and the serializer cannot modify the config (§3-2.4.1). Serialization therefore adds no count traffic and no copies. The program serializes the shared config.
+@@@CODE
+@mode(host.native)
+
+class DeviceConfig {
+    pub let deviceId: string;
+    pub let sampleHz: int;
+    pub let uplinkUrl: string;
+    new(deviceId: string, sampleHz: int, uplinkUrl: string) {
+        this.deviceId = deviceId;
+        this.sampleHz = sampleHz;
+        this.uplinkUrl = uplinkUrl;
+    }
+}
+
+class Sampler {
+    pub let cfg: DeviceConfig;
+    new(cfg: DeviceConfig) {
+        this.cfg = cfg;
+    }
+}
+
+func serialize(borrow c: DeviceConfig): string {
+    return i"id={$ c.deviceId $};hz={$ c.sampleHz $};url={$ c.uplinkUrl $}";
+}
+
+func main(): void {
+    let cfg = DeviceConfig("logger-07", 50, "https://ingest.example/v1");
+    let sampler = Sampler(cfg);
+    println(serialize(borrow cfg));
+    println(i"sampler shares the same config: {$ sampler.cfg == cfg $}");
+}
+@@@END
+@@@ROW 355d8632-b3f7-5c34-863c-e8cf106a2a12
+@@@LOUP_TOPIC releasing a shared hardware handle with del in portable firmware code
+@@@LIB_NAME dmachan
+@@@CHECK run
+@@@INSTRUCTION
+A DMA channel object on our board is shared between the audio driver and a diagnostics tool. How should ownership handle releasing the channel back to the hardware, and what is the idiomatic way to make the release happen at a known point?
+@@@EXPLANATION
+Give the channel one owner, a `unique class`, and let the audio driver and the diagnostics tool use it by being lent it: the driver through `edits`, the diagnostics read-only (§1-8.11, §3-2.4.9). Release is then a function that takes the channel, so it happens at a precise, visible point and any later use is `E_USE_AFTER_TAKE` at compile time. With shared reference-counted objects, a release in `finalize()` would run only when the last holder lets go, which is exactly the uncertainty hardware release cannot afford. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness claims the channel, streams, reads diagnostics and releases it.
+@@@LIB
+@mode(portable)
+
+pub unique class DmaChannel {
+    pub let number: int;
+    pub var transfers: int = 0;
+
+    new(number: int) {
+        this.number = number;
+    }
+
+    pub modifier func stream(blocks: int): void {
+        this.transfers = this.transfers + blocks;
+    }
+}
+
+## The audio driver uses the channel through an exclusive lend.
+pub func playAudio(edits ch: DmaChannel, blocks: int): void {
+    ch.stream(blocks);
+}
+
+## Diagnostics only read.
+pub func diagnostics(ch: DmaChannel): int {
+    return ch.transfers;
+}
+
+## Releasing consumes the channel: a precise, visible point, after which nothing can use it.
+pub func release(takes ch: DmaChannel): int {
+    return ch.number;
+}
+@@@CODE
+@mode(host.scripted)
+
+from dmachan import (DmaChannel, playAudio, diagnostics, release);
+
+unique let ch = DmaChannel(3);
+println(i"claim DMA{$ ch.number $}");
+playAudio(edits: ch, 8);
+println(i"audio streamed on DMA{$ ch.number $}; diagnostics read {$ diagnostics(ch) $} transfers");
+println(i"release DMA{$ release(takes: ch) $}");
+# playAudio(edits: ch, 1);   // E_USE_AFTER_TAKE: the channel went back to the hardware
+println("channel free for the next user");
+@@@END
+@@@ROW 3a62fd4b-acda-584b-8885-ff2bc2787dd5
+@@@LOUP_TOPIC compile-time checked shared state on a request hot path
+@@@CHECK run
+@@@INSTRUCTION
+For a high-traffic API gateway with a shared per-tenant quota object, what makes Loup's way of mutating shared objects "zero-cost" on the request path, and where would cost appear if we later went multi-threaded?
+@@@EXPLANATION
+In single-threaded code, the quota object's state changes only through `modifier` methods called inside `safe`, and both rules are checked at compile time (§3-2.4.11–12); the generated request path is plain field reads and writes, with no lock or borrow check. Cost appears only when the object is shared across threads, where Loup requires an explicit choice: `Atomic` fields, a `Mutex`, or a `synchronized class`, each with a visible runtime price (§2-1.8.2). The program enforces quotas for two tenants.
+@@@CODE
+@mode(host.scripted)
+
+class Quotas {
+    var used: dict[string, int] = {};
+    pub let perMinute: int;
+
+    new(perMinute: int) {
+        this.perMinute = perMinute;
+    }
+
+    pub modifier func admit(tenant: string): bool {
+        let n = this.used.get(tenant) ?? 0;
+        if (n >= this.perMinute) {
+            return false;
+        }
+        this.used[tenant] = n + 1;
+        return true;
+    }
+}
+
+let quotas = Quotas(3);
+var log: list[string] = [];
+safe {
+    for (t in ["acme", "acme", "zen", "acme", "acme", "zen"]) {
+        log.push(i"{$ t $}:{$ if (quotas.admit(t)) { "ok" } else { "429" } $}");
+    }
+}
+println(log.join(" "));
+@@@END
+@@@ROW 40785654-7650-5c6c-89b1-8d2b987bece1
+@@@LOUP_TOPIC staging changes to a shared object across awaits
+@@@CHECK run
+@@@INSTRUCTION
+In an async checkout flow, a shared `Basket` object is visible to the UI while payment is awaited. In what way do Loup's ownership rules help keep that safe when payment fails, and what pattern should the flow use?
+@@@EXPLANATION
+Because the basket is a shared class instance, any change made before the `await` would be visible to the UI and would persist if payment then threw. The safe pattern is to compute the outcome without mutating, await the payment, and only then call the basket's `modifier` to commit; `checkout` takes the basket `edits`, so it is an implicit `safe func` and makes that call directly (§3-2.4.12). Mutation is confined to marked code, so it is easy to verify that nothing is written before the failure point. The program runs one successful and one declined checkout.
+@@@CODE
+@mode(host.scripted)
+
+class Basket {
+    var items: list[string] = [];
+    var status: string = "open";
+
+    new(items: list[string]) {
+        this.items = items;
+    }
+
+    pub modifier func markPaid(): void {
+        this.status = "paid";
+    }
+
+    pub func describe(): string {
+        return i"{$ this.items.length() $} items, {$ this.status $}";
+    }
+}
+
+async func charge(card: string, cents: int): Task[string] {
+    if (card.endsWith("0002")) {
+        throw RuntimeError("card declined");
+    }
+    return i"txn-{$ cents $}";
+}
+
+async func checkout(edits b: Basket, card: string): Task[string] {
+    let txn = await charge(card, 4200);
+    b.markPaid();
+    return txn;
+}
+
+for (card in ["4242-0001", "4242-0002"]) {
+    let basket = Basket(["socks", "scarf"]);
+    try {
+        var paying: Task[string];
+        safe {
+            paying = checkout(edits: basket, card);
+        }
+        let txn = await paying;
+        println(i"{$ card $}: {$ txn $}, basket {$ basket.describe() $}");
+    } catch (RuntimeError as e) {
+        println(i"{$ card $}: {$ e.message $}, basket {$ basket.describe() $}");
+    }
+}
+@@@END
+@@@ROW 41efe23a-5a34-58ee-9629-67df08dabb10
+@@@LOUP_TOPIC sharing one immutable object instead of copying a struct per user
+@@@CHECK run
+@@@INSTRUCTION
+Text layout in our e-reader copies a `FontMetrics` struct into every text run, and memory is tight. How does switching to a shared class instance help, and how should the refactor look?
+@@@EXPLANATION
+A struct is copied wherever it is stored (§1-10.3), so 10,000 text runs carry 10,000 copies of the same metrics. A class instance is a single reference-counted object, so every run can point at the one `FontMetrics`; with `let` fields it is immutable and needs no `safe` coordination. The refactor changes the type from `struct` to `class` and builds one instance per font. The program lays out runs with a shared metrics object and confirms they reference the same instance.
+@@@CODE
+@mode(host.scripted)
+
+# Before: struct FontMetrics { ascent: int; descent: int; avgWidth: int; }  copied into every run.
+
+class FontMetrics {
+    pub let family: string;
+    pub let ascent: int;
+    pub let descent: int;
+    pub let avgWidth: int;
+    new(family: string, ascent: int, descent: int, avgWidth: int) {
+        this.family = family;
+        this.ascent = ascent;
+        this.descent = descent;
+        this.avgWidth = avgWidth;
+    }
+}
+
+class TextRun {
+    pub let text: string;
+    pub let metrics: FontMetrics;
+    new(text: string, metrics: FontMetrics) {
+        this.text = text;
+        this.metrics = metrics;
+    }
+    pub func width(): int {
+        return this.text.length() * this.metrics.avgWidth;
+    }
+}
+
+let serif = FontMetrics("Literata", 12, 4, 7);
+var runs: list[TextRun] = [];
+for (w in ["It", "was", "a", "dark", "and", "stormy", "night"]) {
+    runs.push(TextRun(w, serif));
+}
+var total = 0;
+var sharedOne = true;
+for (r in runs) {
+    total = total + r.width();
+    if (r.metrics != serif) {
+        sharedOne = false;
+    }
+}
+println(i"{$ runs.length() $} runs, line width {$ total $}px, one shared metrics object: {$ sharedOne $}");
+@@@END
+@@@ROW 4719bb49-b75a-59d9-858b-c9a66118071f
+@@@LOUP_TOPIC compile-time diagnostics pinpointing shared mutation
+@@@CHECK run
+@@@INSTRUCTION
+When I debug a CLI task runner where several tasks share one `Env` object, how does Loup's compile-time approach to shared mutation (instead of runtime "already borrowed" panics) make debugging cheaper? Show the corrected code with the original diagnostic quoted.
+@@@EXPLANATION
+With runtime-checked cells, a conflicting borrow is discovered only when that path executes, often in production. Loup reports mutation of a shared object outside a safe context when compiling, naming the method and receiver (`E_SAFE_CONTEXT_REQUIRED`), so the bug is found before running and the fix is local. There is also no runtime check to pay for on every access, which is the zero-cost part. The corrected program wraps the calls in `safe`, and the comment shows the diagnostic it replaced.
+@@@CODE
+@mode(host.scripted)
+
+class Env {
+    var vars: dict[string, string] = {"PATH": "/usr/bin"};
+    pub modifier func set(k: string, v: string): void {
+        this.vars[k] = v;
+    }
+    pub func get(k: string): string {
+        return this.vars.get(k) ?? "";
+    }
+}
+
+# Original line inside runTask:  env.set("STAGE", name);
+#   error[E_SAFE_CONTEXT_REQUIRED]: `modifier` method 'set' called on ARC receiver of type 'Env'
+#   outside `safe {}` or `safe func` context
+
+safe func runTask(edits env: Env, name: string): string {
+    env.set("STAGE", name);
+    return i"[{$ env.get("STAGE") $}] running with PATH={$ env.get("PATH") $}";
+}
+
+let env = Env();
+safe {
+    for (t in ["lint", "test", "package"]) {
+        println(runTask(edits: env, t));
+    }
+}
+@@@END
+@@@ROW 4bc728ad-b867-5777-bc33-b5398fb98c48
+@@@LOUP_TOPIC weak back-links avoiding ownership cycles in a linked list
+@@@CHECK run
+@@@INSTRUCTION
+How do weak back-pointers contribute to memory safety in a doubly linked list of LRU cache nodes in Loup, and what must the code that walks backwards handle?
+@@@EXPLANATION
+With strong `next` and strong `prev` links, every adjacent pair of nodes references each other, so reference counting can never free the list; making `prev` a `weak` field breaks those cycles because a weak reference does not keep its target alive (§1-8.6). Weak fields are typed as `Option` and assigned with `Some(...)`, which also forces the code to handle a missing predecessor. The program builds a three-node list and walks it both ways.
+@@@CODE
+@mode(host.scripted)
+
+class LruNode {
+    pub let key: string;
+    pub var next: Option[LruNode] = None;
+    pub weak var prev: LruNode?;
+    new(key: string) {
+        this.key = key;
+    }
+}
+
+safe func link(edits a: LruNode, edits b: LruNode): void {
+    a.next = Some(b);
+    b.prev = Some(a);
+}
+
+let head = LruNode("k1");
+let mid = LruNode("k2");
+let tail = LruNode("k3");
+safe {
+    link(edits: head, edits: mid);
+    link(edits: mid, edits: tail);
+}
+
+## Follows `next` (forward) or the weak `prev` (backward) until a link is None.
+func walk(start: LruNode, forward: bool): list[string] {
+    var keys: list[string] = [];
+    var cur: Option[LruNode] = Some(start);
+    var walking = true;
+    while (walking) {
+        match cur {
+            Some(n) => {
+                keys.push(n.key);
+                cur = if (forward) { n.next } else { n.prev };
+            },
+            None => {
+                walking = false;
+            },
+        }
+    }
+    return keys;
+}
+println(i"forward {$ walk(head, true) $} backward {$ walk(tail, false) $}");
+@@@END
+@@@ROW 553fc46c-8cd8-5d97-ad5a-819bcf4a75b5
+@@@LOUP_TOPIC shares markers for tracking down retained objects
+@@@CHECK run
+@@@INSTRUCTION
+We're chasing a listener leak during review: closed dialogs stay in memory. How does Loup's `shares` verb make that kind of retention bug easier to debug, and what does a maintainable unsubscribe look like?
+@@@EXPLANATION
+Any function that keeps a reference to its argument must declare `shares`, and callers must write `shares:` (§3-2.4.9), so every place that can retain a dialog is a searchable call site. The leak is then a `shares:` call with no matching removal. The maintainable fix pairs each `subscribe(shares: d)` with an `unsubscribe(d)` on close, implemented as a `modifier` that removes by identity. The program opens and closes dialogs and reports how many listeners remain.
+@@@CODE
+@mode(host.scripted)
+
+class Dialog {
+    pub let title: string;
+    new(title: string) {
+        this.title = title;
+    }
+}
+
+class ThemeBus {
+    var listeners: list[Dialog] = [];
+
+    pub modifier func subscribe(shares d: Dialog): void {
+        this.listeners.push(d);
+    }
+
+    pub modifier func unsubscribe(d: Dialog): void {
+        var kept: list[Dialog] = [];
+        for (l in this.listeners) {
+            if (l != d) {
+                kept.push(l);
+            }
+        }
+        this.listeners = kept;
+    }
+
+    pub func count(): int {
+        return this.listeners.length();
+    }
+}
+
+let bus = ThemeBus();
+for (title in ["Preferences", "About", "Export"]) {
+    let d = Dialog(title);
+    safe {
+        bus.subscribe(shares: d);
+    }
+    println(i"open {$ d.title $}: {$ bus.count() $} listeners");
+    safe {
+        bus.unsubscribe(d);
+    }
+}
+println(i"after closing all: {$ bus.count() $} listeners");
+@@@END
+@@@ROW 5eec42f8-c1a7-5530-9024-451c28d53adc
+@@@LOUP_TOPIC returning per-thread results instead of sharing a mutable aggregator
+@@@CHECK run
+@@@INSTRUCTION
+During review of a price-aggregation job, someone proposed sharing one `Aggregator` object across threads "like a reference-counted cell". Why does Loup refuse that, and how does the robust alternative look?
+@@@EXPLANATION
+An ordinary class instance cannot be captured by a thread closure (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1), because two threads mutating a plain shared object would race; Loup has no runtime-checked cell that would make that safe. The robust alternative keeps the aggregator on the main thread: workers compute partial results from immutable inputs and return them through `join()`, and the main thread folds them into the aggregator with its `modifier`. If live sharing were truly required, the class would become `synchronized` or use `Atomic`/`Mutex` fields in `host.native`. The program aggregates prices from three exchanges.
+@@@CODE
+@mode(host.scripted)
+
+class Aggregator {
+    var sum: int = 0;
+    var count: int = 0;
+    pub modifier func add(total: int, n: int): void {
+        this.sum = this.sum + total;
+        this.count = this.count + n;
+    }
+    pub func mean(): int {
+        return this.sum / this.count;
+    }
+}
+
+func partial(prices: list[int]): int {
+    var s = 0;
+    for (p in prices) {
+        s = s + p;
+    }
+    return s;
+}
+
+let feeds = [[10010, 10020], [10005, 10015, 10025], [9990]];
+var handles: list[ThreadHandle[int]] = [];
+for (f in feeds) {
+    handles.push(Thread.spawnWith(func() => partial(f)));
+}
+let agg = Aggregator();
+for (i in 0..feeds.length()) {
+    let s = handles[i].join();
+    safe {
+        agg.add(s, feeds[i].length());
+    }
+}
+println(i"mean price {$ agg.mean() $}");
+@@@END
+@@@ROW 61ff34c7-f7c8-5e6d-9558-bf9810d2a4e0
+@@@LOUP_TOPIC a synchronized phase coordinator shared by native threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+In a native simulation, worker threads finish phases at different times and a coordinator object records which phases are complete. How do Loup's shared-ownership and synchronization rules let me orchestrate that robustly?
+@@@EXPLANATION
+The coordinator is a `synchronized class ... implements Sendable`, so every thread can capture the same instance and each `modifier` call runs under the instance's lock (§3-2.4.13, §2-1.8.1). Recording completion and checking whether a phase is fully done are both modifiers, so no thread can observe a half-updated count. Because the lock is not reentrant (`E_SYNCHRONIZED_REENTRANT`), modifiers do not call other modifiers on `this`. The program has three workers finish two phases each.
+@@@CODE
+@mode(host.native)
+
+synchronized class PhaseBoard implements Sendable {
+    let workers: int;
+    var finished: dict[int, int] = {};
+
+    new(workers: int) {
+        this.workers = workers;
+    }
+
+    pub modifier func done(phase: int): void {
+        this.finished[phase] = (this.finished.get(phase) ?? 0) + 1;
+    }
+
+    pub modifier func complete(phase: int): bool {
+        return (this.finished.get(phase) ?? 0) == this.workers;
+    }
+}
+
+func main(): void {
+    let board = PhaseBoard(3);
+    var ts: list[Thread] = [];
+    for (w in 0..3) {
+        ts.push(Thread.spawn(func(): void {
+            board.done(1);
+            board.done(2);
+        }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+    println(i"phase 1 complete: {$ board.complete(1) $}, phase 2 complete: " +
+        i"{$ board.complete(2) $}, phase 3: {$ board.complete(3) $}");
+}
+@@@END
+@@@ROW 698ed577-3e4a-5bae-89e6-3f54febd51f7
+@@@LOUP_TOPIC one shared site object passed through CLI build stages
+@@@CHECK run
+@@@INSTRUCTION
+My static-site generator CLI passes a big `Site` value (pages, tags, config) through six build stages and each stage returns a modified copy. How would making `Site` a shared class with `modifier` methods speed this up, and what does the imperative version look like?
+@@@EXPLANATION
+If `Site` were a struct, every stage that returns a modified site would produce a new value, copying page and tag collections each time (§1-10.3). As a class, one instance flows through all stages by reference; stages that change it are `safe func`s taking it `edits` and calling `modifier` methods, so there is no copying and mutation stays marked (§3-2.4.9, §3-2.4.12). Read-only stages, such as the report, take it with no verb. The program runs two stages and a report.
+@@@CODE
+@mode(host.scripted)
+
+class Site {
+    pub let title: string;
+    var pages: dict[string, string] = {};
+    var tags: dict[string, list[string]] = {};
+
+    new(title: string) {
+        this.title = title;
+    }
+
+    pub modifier func addPage(path: string, body: string): void {
+        this.pages[path] = body;
+    }
+
+    pub modifier func tag(path: string, t: string): void {
+        if (not this.tags.contains(t)) {
+            this.tags[t] = [];
+        }
+        this.tags[t].push(path);
+    }
+
+    pub func pageCount(): int {
+        return this.pages.length();
+    }
+
+    pub func tagged(t: string): list[string] {
+        return this.tags.get(t) ?? [];
+    }
+}
+
+safe func loadPages(edits s: Site): void {
+    s.addPage("/index.html", "Welcome");
+    s.addPage("/posts/loup.html", "Ownership in Loup");
+    s.addPage("/posts/arc.html", "ARC explained");
+}
+
+safe func autoTag(edits s: Site): void {
+    for (p in ["/posts/loup.html", "/posts/arc.html"]) {
+        s.tag(p, "memory");
+    }
+}
+
+func report(s: Site): void {
+    println(i"{$ s.title $}: {$ s.pageCount() $} pages, memory -> {$ s.tagged("memory") $}");
+}
+
+let site = Site("notes.example");
+safe {
+    loadPages(edits: site);
+    autoTag(edits: site);
+}
+report(site);
+@@@END
+@@@ROW 69de613e-0531-549b-9e87-7386e627b835
+@@@LOUP_TOPIC immutable shared objects needing no safe context
+@@@CHECK run
+@@@INSTRUCTION
+In review, a teammate wrapped every access to a shared `FxRates` object in `safe { }` blocks. How does a declarative design with immutable shared objects avoid that ceremony while keeping Loup's safety guarantees?
+@@@EXPLANATION
+`safe` is required for calling `modifier` methods or writing `pub var` fields of a shared object (§3-2.4.11–12); reading `let` fields and calling non-modifier methods never needs it. If the rates object is immutable (all `let` fields, no modifiers), every holder can read it freely. Updates are expressed declaratively by building a new `FxRates` and swapping which instance is current, so readers holding the old one keep a consistent snapshot. The program converts amounts before and after swapping in new rates, with no `safe` blocks around reads.
+@@@CODE
+@mode(host.scripted)
+
+class FxRates {
+    pub let asOf: string;
+    pub let toEurPermille: dict[string, int];
+    new(asOf: string, toEurPermille: dict[string, int]) {
+        this.asOf = asOf;
+        this.toEurPermille = toEurPermille;
+    }
+    pub func toEur(currency: string, cents: int): int {
+        return cents * (this.toEurPermille.get(currency) ?? 0) / 1000;
+    }
+}
+
+var current = FxRates("2024-06-01", {"USD": 921, "GBP": 1172});
+let report = current;
+println(i"{$ current.asOf $}: 100.00 USD = {$ current.toEur("USD", 10000) $} EUR cents");
+current = FxRates("2024-06-02", {"USD": 925, "GBP": 1169});
+println(i"{$ current.asOf $}: 100.00 USD = {$ current.toEur("USD", 10000) $} EUR cents");
+println(i"report still uses {$ report.asOf $}: {$ report.toEur("GBP", 10000) $}");
+@@@END
+@@@ROW 6a9a0de2-2f63-509e-9ce7-5ad44108cc0e
+@@@LOUP_TOPIC an interning pool handing out shared symbol objects
+@@@CHECK run
+@@@INSTRUCTION
+How does shared ownership help optimize a compiler's symbol handling? I'm thinking of an interning pool that returns the same `Symbol` object for equal names so later passes compare symbols cheaply.
+@@@EXPLANATION
+An interning pool keeps one class instance per distinct name and returns that same instance on every request; since class `==` compares identity by default, later passes compare symbols with a pointer check instead of a string comparison. The pool's map is private and grows only through its `modifier` `intern` method, called in `safe` (§3-2.4.11). Memory also drops because each name is stored once however many times it occurs. The program interns identifiers from a token stream.
+@@@CODE
+@mode(host.scripted)
+
+class Symbol {
+    pub let name: string;
+    pub let id: int;
+    new(name: string, id: int) {
+        this.name = name;
+        this.id = id;
+    }
+}
+
+class Interner {
+    var table: dict[string, Symbol] = {};
+
+    pub modifier func intern(name: string): Symbol {
+        if (not this.table.contains(name)) {
+            this.table[name] = Symbol(name, this.table.length());
+        }
+        return this.table[name];
+    }
+
+    pub func size(): int {
+        return this.table.length();
+    }
+}
+
+let pool = Interner();
+var syms: list[Symbol] = [];
+safe {
+    for (tok in ["count", "i", "count", "limit", "i", "count"]) {
+        syms.push(pool.intern(tok));
+    }
+}
+println(i"{$ syms.length() $} occurrences, {$ pool.size() $} distinct symbols");
+println(i"syms[0] is syms[2]: {$ syms[0] == syms[2] $}; syms[0] is syms[3]: {$ syms[0] == syms[3] $}");
+@@@END
+@@@ROW 79a7d00d-74a6-59a8-bf72-a5f9e06dfb46
+@@@LOUP_TOPIC pure functions over values as the parallel alternative to shared cells
+@@@CHECK run
+@@@INSTRUCTION
+For a review of an essay-grading service: the author parallelized scoring by sharing one mutable `Gradebook` object across threads. Explain why a declarative approach with pure functions fits Loup better, and show it.
+@@@EXPLANATION
+Sharing a plain mutable object across threads is rejected (`E_NON_SENDABLE_CAPTURE`, §2-1.8.1), and Loup offers no runtime-checked cell to sidestep it. The declarative design maps a pure scoring function over immutable essays on threads, each returning a score, and then builds the gradebook once from the results on the main thread. That needs no locks and makes each score reproducible. The program scores three essays.
+@@@CODE
+@mode(host.scripted)
+
+struct Essay {
+    student: string;
+    text: string;
+}
+
+func score(e: Essay): int {
+    var points = 0;
+    let words = e.text.split(" ");
+    points = points + words.length();
+    for (w in ["because", "therefore", "however"]) {
+        if (e.text.contains(w)) {
+            points = points + 5;
+        }
+    }
+    return points;
+}
+
+let essays = [
+    Essay(student = "ana", text = "rivers flood because rain falls"),
+    Essay(student = "ben", text = "however we can build dams therefore flooding drops"),
+    Essay(student = "cy", text = "water is wet"),
+];
+var handles: list[ThreadHandle[int]] = [];
+for (e in essays) {
+    handles.push(Thread.spawnWith(func() => score(e)));
+}
+var gradebook: dict[string, int] = {};
+for (i in 0..essays.length()) {
+    gradebook[essays[i].student] = handles[i].join();
+}
+println(gradebook);
+@@@END
+@@@ROW 81f68031-6aa2-57e8-82c5-4534f82fcfbd
+@@@LOUP_TOPIC a shared service registry with explicit retention and release
+@@@CHECK run
+@@@INSTRUCTION
+Designing service discovery for production: instances register a shared `Endpoint` object, health checks update it, and deregistration must actually release it. How do Loup's ownership tools support a design that scales to thousands of endpoints?
+@@@EXPLANATION
+Registration stores the endpoint, so `register` takes it `shares`; the registry and the instance hold one object, and health updates by either side are visible to both with no copies (§3-2.4.9). Deregistration removes the registry's reference; once no references remain the object is unreachable, and if it owns a resource, `del` on a `Finalizable` endpoint runs its `finalize()` at a known point (§1-6.11). Mutation goes through `modifier` methods in `safe`. The program registers, updates and deregisters endpoints.
+@@@CODE
+@mode(host.scripted)
+
+class Endpoint {
+    pub let addr: string;
+    var healthy: bool = true;
+    new(addr: string) {
+        this.addr = addr;
+    }
+    pub modifier func setHealth(ok: bool): void {
+        this.healthy = ok;
+    }
+    pub func isHealthy(): bool {
+        return this.healthy;
+    }
+}
+
+class Registry {
+    var byService: dict[string, list[Endpoint]] = {};
+
+    pub modifier func register(service: string, shares e: Endpoint): void {
+        if (not this.byService.contains(service)) {
+            this.byService[service] = [];
+        }
+        this.byService[service].push(e);
+    }
+
+    pub modifier func deregister(service: string, e: Endpoint): void {
+        var kept: list[Endpoint] = [];
+        for (x in this.byService[service]) {
+            if (x != e) {
+                kept.push(x);
+            }
+        }
+        this.byService[service] = kept;
+    }
+
+    pub func healthy(service: string): list[string] {
+        var out: list[string] = [];
+        for (e in this.byService.get(service) ?? []) {
+            if (e.isHealthy()) {
+                out.push(e.addr);
+            }
+        }
+        return out;
+    }
+}
+
+let reg = Registry();
+let a = Endpoint("10.0.1.4:8080");
+let b = Endpoint("10.0.1.5:8080");
+safe {
+    reg.register("orders", shares: a);
+    reg.register("orders", shares: b);
+    b.setHealth(false);
+}
+println(i"healthy: {$ reg.healthy("orders") $}");
+safe {
+    reg.deregister("orders", a);
+}
+println(i"after deregistering a: {$ reg.healthy("orders") $}");
+@@@END
+@@@ROW 8fd0cf01-af8a-5daa-b140-ff754d6bd1ab
+@@@LOUP_TOPIC unowned lifetime-checked parent links without reference counts
+@@@LIB_NAME lcdmenu
+@@@CHECK run
+@@@INSTRUCTION
+For an LCD menu tree on a microcontroller, each menu item needs to navigate back to its parent menu. How can I handle that at a low level without reference counting the back-links?
+@@@EXPLANATION
+Keep the whole tree in one owner and make the back-links indices into it: the `MenuTree` is a `unique class` with a fixed parent buffer, so a link is a plain integer, never counted, and walking back to the root is a loop over the table. Because the tree owns every item, no item can outlive the table its parent link points into. In host code with class objects, `unowned[~owner]` fields give the same non-counted guarantee with compile-time lifetime checks (§3-2.4.3); for a small fixed menu on an MCU, an index table is the simplest form. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness builds a four-level menu and prints the breadcrumb for the deepest item.
+@@@LIB
+@mode(portable)
+
+pub const MAX_ITEMS: int = 8;
+pub const NONE: int = -1;
+
+## The whole menu tree in one owner: parent links are indices, so they are never counted.
+pub unique class MenuTree {
+    pub var count: int = 0;
+    var parent: buffer[int, 8];
+
+    pub modifier func add(parentIndex: int): int {
+        let i = this.count;
+        this.parent[i] = parentIndex;
+        this.count = this.count + 1;
+        return i;
+    }
+
+    pub func parentOf(i: int): int {
+        return this.parent[i];
+    }
+}
+
+## Walks up to the root, calling `visit` with each ancestor, root last.
+pub func ancestors(t: MenuTree, item: int, visit: noescape fn(int): void): int {
+    var depth = 0;
+    var cur = t.parentOf(item);
+    while (cur != NONE) {
+        visit(cur);
+        cur = t.parentOf(cur);
+        depth = depth + 1;
+    }
+    return depth;
+}
+@@@CODE
+@mode(host.scripted)
+
+from lcdmenu import (MenuTree, NONE, ancestors);
+
+let labels = ["Main", "Settings", "Display", "Brightness"];
+unique let tree = MenuTree();
+let main = tree.add(NONE);
+let settings = tree.add(main);
+let display = tree.add(settings);
+let brightness = tree.add(display);
+
+var crumbs = labels[brightness];
+let depth = ancestors(tree, brightness, func(i: int): void {
+    global crumbs;
+    crumbs = i"{$ labels[i] $} > {$ crumbs $}";
+});
+println(i"{$ crumbs $} (depth {$ depth $})");
+@@@END
+@@@ROW 923ce6af-4edc-5341-b62e-794e92bb4443
+@@@LOUP_TOPIC wrapping a Mutex counter in a Sendable class
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+What's the idiomatic Loup wrapper for a byte counter shared by several native download threads, and why does the wrapper make the shared state safe without callers thinking about locks?
+@@@EXPLANATION
+Put the counter in a `Mutex[int]` field of a class that `implements Sendable`, and expose intent-level methods (`add`, `total`) that do the `withLock` internally (§2-1.8.2). Callers get a shared object they can capture in thread closures and use like any other, while every access to the value happens under the lock. A plain `var int` field would be rejected on a Sendable class (`E_SENDABLE_UNPROTECTED_VAR`). The program runs four downloads.
+@@@CODE
+@mode(host.native)
+
+class ByteCounter implements Sendable {
+    let bytes: Mutex[int] = Mutex.new(0);
+
+    pub func add(n: int): void {
+        this.bytes.withLock(func(g: MutexGuard[int]): void {
+            g.set(g.get() + n);
+        });
+    }
+
+    pub func total(): int {
+        return this.bytes.withLock(func(g: MutexGuard[int]) => g.get());
+    }
+}
+
+func main(): void {
+    let counter = ByteCounter();
+    var ts: list[Thread] = [];
+    for (chunks in [[1024, 2048], [512], [4096, 4096], [100]]) {
+        ts.push(Thread.spawn(func(): void {
+            for (c in chunks) {
+                counter.add(c);
+            }
+        }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+    println(i"downloaded {$ counter.total() $} bytes");
+}
+@@@END
+@@@ROW 94861f3b-6dda-556e-ab93-fe573dbb243f
+@@@LOUP_TOPIC sharing immutable catalog entries between indexes
+@@@CHECK run
+@@@INSTRUCTION
+In production our search index and our cart both keep product records, and today each copies the record struct. How would refactoring products to shared, immutable class instances improve performance, and what changes for price updates?
+@@@EXPLANATION
+As structs, product records are copied into both the index and every cart line (§1-10.3). As a class with `let` fields, one instance per product is referenced from everywhere, so the index and carts share it with no copies. Immutability means no `safe` blocks around reads. A price change is then a new product instance swapped into the catalog; carts holding the old instance keep the price they were quoted, which is usually what a checkout wants. The program shows sharing and a price update.
+@@@CODE
+@mode(host.scripted)
+
+class Product {
+    pub let sku: string;
+    pub let title: string;
+    pub let priceCents: int;
+    new(sku: string, title: string, priceCents: int) {
+        this.sku = sku;
+        this.title = title;
+        this.priceCents = priceCents;
+    }
+}
+
+var catalog: dict[string, Product] = {"P-1": Product("P-1", "Trail shoe", 8900)};
+var searchIndex: dict[string, Product] = {"trail": catalog["P-1"]};
+let cart: list[Product] = [catalog["P-1"]];
+println(i"index and cart share the record: {$ searchIndex["trail"] == cart[0] $}");
+
+catalog["P-1"] = Product("P-1", "Trail shoe", 7900);
+searchIndex["trail"] = catalog["P-1"];
+println(i"search shows {$ searchIndex["trail"].priceCents $}, cart keeps quoted {$ cart[0].priceCents $}");
+@@@END
+@@@ROW a74d20fb-a2bd-58cc-b3bb-2446db06fb78
+@@@LOUP_TOPIC weak parent links in a library tree with path serialization
+@@@CHECK run
+@@@INSTRUCTION
+For a configuration-tree library, how do weak parent links support a maintainable API that serializes any node's JSON-pointer path, and what should the library document about the parent accessor?
+@@@EXPLANATION
+Children are owned by their parent's `children` list; the back-link is `weak`, so it does not keep the parent alive and the tree has no ownership cycles (§1-8.6). Serializing a path walks the weak links upward, handling `None` at the root. The library should document that a node's parent is an `Option`: a detached subtree or the root has none, so callers must handle `None` rather than assume a parent exists. The program builds a small config tree and prints node paths.
+@@@CODE
+@mode(host.scripted)
+
+class ConfNode {
+    pub let key: string;
+    pub var children: list[ConfNode] = [];
+    pub weak var parent: ConfNode?;
+    new(key: string) {
+        this.key = key;
+    }
+    pub func pointer(): string {
+        return match this.parent {
+            Some(p) => i"{$ p.pointer() $}/{$ this.key $}",
+            None => "",
+        };
+    }
+}
+
+safe func adopt(edits parent: ConfNode, edits child: ConfNode): void {
+    child.parent = Some(parent);
+    parent.children.push(child);
+}
+
+let root = ConfNode("");
+let server = ConfNode("server");
+let tls = ConfNode("tls");
+let cert = ConfNode("certFile");
+safe {
+    adopt(edits: root, edits: server);
+    adopt(edits: server, edits: tls);
+    adopt(edits: tls, edits: cert);
+}
+for (n in [server, tls, cert]) {
+    println(n.pointer());
+}
+@@@END
+@@@ROW ad58d96f-3f4a-5d26-a2f4-e965f967ef26
+@@@LOUP_TOPIC a pool of single-owner objects handed out with takes
+@@@CHECK run
+@@@INSTRUCTION
+On a memory-constrained parser service we reuse a few heavy `Parser` objects. How do Loup's ownership verbs let a pool hand parsers out and get them back so that two requests can never use the same parser at once?
+@@@EXPLANATION
+Checking out moves the parser out of the pool's list (`remove`), and returning it uses a `takes` parameter: the caller writes `pool.giveBack(takes: p)` and can no longer use `p` afterwards (`E_USE_AFTER_TAKE`). So the only reference to a checked-out parser is held by the request using it, and once returned it is gone from the request. The fixed pool size bounds memory. The program serves three requests with a pool of two parsers.
+@@@CODE
+@mode(host.scripted)
+
+class Parser {
+    pub let id: int;
+    pub var parsed: int = 0;
+    new(id: int) {
+        this.id = id;
+    }
+    pub modifier func parse(text: string): int {
+        this.parsed = this.parsed + 1;
+        return text.split(",").length();
+    }
+}
+
+class ParserPool {
+    var free: list[Parser] = [Parser(1), Parser(2)];
+
+    pub modifier func checkout(): Parser {
+        if (this.free.length() == 0) {
+            throw RuntimeError("pool exhausted");
+        }
+        return this.free.remove(0);
+    }
+
+    pub modifier func giveBack(takes p: Parser): void {
+        this.free.push(p);
+    }
+
+    pub func available(): int {
+        return this.free.length();
+    }
+}
+
+let pool = ParserPool();
+safe {
+    for (doc in ["a,b,c", "x,y", "1,2,3,4"]) {
+        let p = pool.checkout();
+        println(i"parser {$ p.id $}: {$ p.parse(doc) $} fields (pool has {$ pool.available() $} free)");
+        pool.giveBack(takes: p);
+    }
+}
+println(i"all returned: {$ pool.available() $} free");
+@@@END
+@@@ROW c42a7af2-1ad5-5213-91f7-0206cec07319
+@@@LOUP_TOPIC shared driver objects behind interfaces in portable firmware code
+@@@LIB_NAME ledhal
+@@@CHECK run
+@@@INSTRUCTION
+An embedded HAL in Loup exposes LEDs through a common driver type, and several features (status, error, heartbeat) share the same physical LED objects. How does sharing driver instances keep the design extensible and cheap?
+@@@EXPLANATION
+Each physical LED is one `unique class` object, and every feature that drives it, heartbeat, error indication, status, is a function lent the LED with `edits`, so all features act on the same driver state, here the toggle count (§1-8.11, §3-2.4.9). Driver variants are an enum matched in one place, so adding a new kind of LED is one variant and one arm, and adding a feature is one more function with the same signature. In host code the variants would often sit behind an interface; on the device, enum dispatch keeps the code free of interface values. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness runs a heartbeat and an error indication on one LED.
+@@@LIB
+@mode(portable)
+
+## Kinds of LED the HAL supports: dispatch by enum + match.
+pub enum Kind { Gpio(int), Pwm(int) }
+
+pub unique class Led {
+    pub let kind: Kind;
+    pub var toggles: int = 0;
+    var state: bool = false;
+
+    new(kind: Kind) {
+        this.kind = kind;
+    }
+
+    pub modifier func set(on: bool): void {
+        if (on != this.state) {
+            this.toggles = this.toggles + 1;
+        }
+        this.state = on;
+    }
+}
+
+## Features are lent the same physical LED; each one is a plain function.
+pub func heartbeat(edits led: Led, beats: int): void {
+    for (i in 0..beats) {
+        led.set(true);
+        led.set(false);
+    }
+}
+
+pub func showError(edits led: Led): void {
+    led.set(true);
+}
+
+pub func pinOf(led: Led): int {
+    return match led.kind {
+        Kind.Gpio(pin) => pin,
+        Kind.Pwm(channel) => 100 + channel,
+    };
+}
+@@@CODE
+@mode(host.scripted)
+
+from ledhal import (Kind, Led, heartbeat, showError, pinOf);
+
+unique let status = Led(Kind.Gpio(13));
+heartbeat(edits: status, 3);
+showError(edits: status);
+println(i"pin {$ pinOf(status) $} toggled {$ status.toggles $} times");
+@@@END
+@@@ROW ca38c683-4b3c-5ed1-93f4-3fe7d327bd37
+@@@LOUP_TOPIC a takes receiver ending a shared transaction object's life
+@@@CHECK run
+@@@INSTRUCTION
+In a database client library, a `Transaction` object must not be used after `commit()` or `rollback()`. How do Loup's ownership rules contribute to making that misuse impossible, and how do I implement it?
+@@@EXPLANATION
+A method declared `takes func commit()` consumes its receiver: after `tx.commit()`, any further use of `tx` is a compile-time error, `E_USE_AFTER_TAKE`. So "statement after commit" bugs never reach run time. The ordinary methods that add statements are `modifier`s called in `safe`. The program runs one committed and one rolled-back transaction; a commented line shows the rejected use.
+@@@CODE
+@mode(host.scripted)
+
+class Transaction {
+    pub let id: int;
+    var statements: list[string] = [];
+    new(id: int) {
+        this.id = id;
+    }
+    pub modifier func exec(sql: string): void {
+        this.statements.push(sql);
+    }
+    pub takes func commit(): string {
+        return i"tx {$ this.id $} committed {$ this.statements.length() $} statements";
+    }
+    pub takes func rollback(): string {
+        return i"tx {$ this.id $} rolled back";
+    }
+}
+
+let tx = Transaction(1);
+safe {
+    tx.exec("INSERT INTO orders VALUES (1)");
+    tx.exec("UPDATE stock SET qty = qty - 1");
+}
+println(tx.commit());
+# safe { tx.exec("DELETE FROM orders"); }   // E_USE_AFTER_TAKE: tx was consumed by commit()
+
+let tx2 = Transaction(2);
+safe {
+    tx2.exec("DELETE FROM carts");
+}
+println(tx2.rollback());
+@@@END
+@@@ROW d0e8f3a4-67ab-592f-89d3-1192338e5d25
+@@@LOUP_TOPIC a Sendable validator stats object shared by native threads
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+How can several native threads validate log lines with a set of pluggable rules and report into one shared stats object, while keeping the rule set extensible and the counters correct?
+@@@EXPLANATION
+Rules are plain functions in a list, a Sendable value that each thread can capture. The stats object is a class that `implements Sendable` with `Atomic[int]` fields, so all threads share one instance and update counters without locks (§2-1.8.2). Adding a rule means appending a function; no synchronization code changes. The program validates lines on three threads.
+@@@CODE
+@mode(host.native)
+
+class LintStats implements Sendable {
+    pub let checked: Atomic[int] = Atomic.new(0);
+    pub let failed: Atomic[int] = Atomic.new(0);
+}
+
+func hasLevel(line: string): bool {
+    return line.startsWith("INFO") or line.startsWith("WARN") or line.startsWith("ERROR");
+}
+
+func notTooLong(line: string): bool {
+    return line.length() <= 40;
+}
+
+func main(): void {
+    let rules = [hasLevel, notTooLong];
+    let stats = LintStats();
+    let batches = [
+        ["INFO boot ok", "boot without level"],
+        ["WARN disk at 91 percent and climbing fast now"],
+        ["ERROR db down", "INFO retry"],
+    ];
+    var ts: list[Thread] = [];
+    for (b in batches) {
+        ts.push(Thread.spawn(func(): void {
+            for (line in b) {
+                stats.checked.fetchAdd(1);
+                var ok = true;
+                for (r in rules) {
+                    if (not r(line)) {
+                        ok = false;
+                    }
+                }
+                if (not ok) {
+                    stats.failed.fetchAdd(1);
+                }
+            }
+        }));
+    }
+    for (t in ts) {
+        t.join();
+    }
+    println(i"checked {$ stats.checked.load() $}, failed {$ stats.failed.load() $}");
+}
+@@@END
+@@@ROW d24e6ea8-6504-5bc3-b16a-8cf55479463f
+@@@LOUP_TOPIC copy-on-write snapshots swapped inside a holder
+@@@CHECK run
+@@@INSTRUCTION
+How does a declarative "replace the whole snapshot" refactor help a production routing table that many request paths read while a control loop updates routes? Today every handler mutates one shared `RouteTable` in place.
+@@@EXPLANATION
+In-place mutation of a shared object means every reader sees each intermediate state. Declaratively, the routes are an immutable struct value; the control loop builds a new value (lists and structs are values, so this never disturbs the old one, §1-10.3) and installs it with a single `modifier` call on a small holder class. Readers take the current snapshot once per request and work with a consistent table. The program updates routes while an earlier snapshot keeps serving.
+@@@CODE
+@mode(host.scripted)
+
+struct Routes {
+    version: int;
+    table: dict[string, string];
+}
+
+class RouteHolder {
+    var current: Routes;
+    new(initial: Routes) {
+        this.current = initial;
+    }
+    pub func snapshot(): Routes {
+        return this.current;
+    }
+    pub modifier func install(next: Routes): void {
+        this.current = next;
+    }
+}
+
+func withRoute(r: Routes, prefix: string, backend: string): Routes {
+    var t = r.table;
+    t[prefix] = backend;
+    return r with (version = r.version + 1, table = t);
+}
+
+let holder = RouteHolder(Routes(version = 1, table = {"/api": "api-v1"}));
+let inFlight = holder.snapshot();
+safe {
+    holder.install(withRoute(holder.snapshot(), "/api", "api-v2"));
+    holder.install(withRoute(holder.snapshot(), "/img", "cdn"));
+}
+println(i"in-flight request uses v{$ inFlight.version $}: /api -> {$ inFlight.table["/api"] $}");
+let now = holder.snapshot();
+println(i"new requests use v{$ now.version $}: /api -> {$ now.table["/api"] $}, /img -> {$ now.table["/img"] $}");
+@@@END
+@@@ROW d2acc50b-fda3-50fe-aca8-64b05b9b7adb
+@@@LOUP_TOPIC spawnBlocking with Sendable captures from async code
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's rule that only Sendable values may cross into worker threads help a package manager parallelize checksum verification at a high level, without me reasoning about shared mutable objects?
+@@@EXPLANATION
+`spawnBlocking` runs a synchronous closure on a worker pool, and everything it captures must be Sendable; capturing an ordinary class such as the package database is `E_BLOCKING_CAPTURE` (§2-1.9.3). So the async driver copies out the plain values each check needs (bytes and expected sum), awaits the results, and updates its own database afterwards. The rule turns "is this data shared mutably?" into a compile-time question. The program verifies three packages.
+@@@CODE
+@mode(host.scripted)
+
+class PkgDb {
+    var verified: list[string] = [];
+    pub modifier func markVerified(name: string): void {
+        this.verified.push(name);
+    }
+    pub func list(): list[string] {
+        return this.verified;
+    }
+}
+
+func checksum(bytes: list[int]): int {
+    var s = 0;
+    for (b in bytes) {
+        s = (s * 31 + b) % 65521;
+    }
+    return s;
+}
+
+let packages = [("zlib", [1, 2, 3], 1026), ("openssl", [9, 9], 288), ("curl", [7, 7, 7], 1)];
+let db = PkgDb();
+for ((name, bytes, expected) in packages) {
+    let sum = await spawnBlocking(func() => checksum(bytes));
+    if (sum == expected) {
+        safe {
+            db.markVerified(name);
+        }
+    } else {
+        println(i"{$ name $}: checksum {$ sum $} != {$ expected $}");
+    }
+}
+println(i"verified: {$ db.list() $}");
+@@@END
+@@@ROW d6b42c0b-cba5-5180-bb4f-9a7eebf3f6dc
+@@@LOUP_TOPIC borrow parameters on shared class arguments in host.native
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+In one paragraph plus code: how does `borrow` on a shared `Polygon` class argument help a native geometry library optimize its area calculations?
+@@@EXPLANATION
+A `Polygon` is a shared ARC object; a `borrow` parameter tells the compiler the caller's reference outlives the call, so the native build skips the retain on entry and release on exit, and the function cannot mutate the polygon (§3-2.4.1). The borrow is checked at compile time, so there is no runtime cost for the guarantee. Library math functions called in tight loops benefit most, because they would otherwise pay two count updates per call. The program computes the areas of a square and a triangle.
+@@@CODE
+@mode(host.native)
+
+class Polygon {
+    pub let xs: list[int];
+    pub let ys: list[int];
+    new(xs: list[int], ys: list[int]) {
+        this.xs = xs;
+        this.ys = ys;
+    }
+}
+
+func twiceArea(borrow p: Polygon): int {
+    var s = 0;
+    let n = p.xs.length();
+    for (i in 0..n) {
+        let j = (i + 1) % n;
+        s = s + p.xs[i] * p.ys[j] - p.xs[j] * p.ys[i];
+    }
+    return if (s < 0) { -s } else { s };
+}
+
+func main(): void {
+    let square = Polygon([0, 4, 4, 0], [0, 0, 4, 4]);
+    let tri = Polygon([0, 6, 0], [0, 0, 3]);
+    println(i"square area {$ twiceArea(borrow square) / 2 $}, triangle area {$ twiceArea(borrow tri) / 2 $}");
+}
+@@@END
+@@@ROW 0454f592-8c8e-5527-9c88-fe140e829986
+@@@LOUP_TOPIC refactoring copied records into a shared mutable object
+@@@CHECK run
+@@@INSTRUCTION
+How do you refactor an inventory service where item records are structs copied into the warehouse view and the storefront view, so that a price change is seen by both views immediately?
+@@@EXPLANATION
+Change the record from a struct (copied on every store, §1-10.3) to a class, so both views hold references to one object. Give it a `modifier` method for price changes and call it inside `safe`; every holder then sees the new price, because there is only one record. Keep fields that never change as `let`. The program shows both views before and after a price change.
+@@@CODE
+@mode(host.scripted)
+
+# Before: struct Item { sku: string; var priceCents: int; }  -> each view had its own copy.
+
+class Item {
+    pub let sku: string;
+    var priceCents: int;
+    new(sku: string, priceCents: int) {
+        this.sku = sku;
+        this.priceCents = priceCents;
+    }
+    pub modifier func reprice(cents: int): void {
+        this.priceCents = cents;
+    }
+    pub func price(): int {
+        return this.priceCents;
+    }
+}
+
+let kettle = Item("KET-2", 3999);
+let warehouseView: dict[string, Item] = {"KET-2": kettle};
+let storefront: list[Item] = [kettle];
+safe {
+    warehouseView["KET-2"].reprice(3499);
+}
+println(i"warehouse {$ warehouseView["KET-2"].price() $}, storefront {$ storefront[0].price() $}");
+@@@END
+@@@ROW 31d07bc3-d800-5f6d-96c2-c70478313df3
+@@@LOUP_TOPIC a single-writer shared counter with free readers
+@@@CHECK run
+@@@INSTRUCTION
+How do you wrap an API quota counter, shared by several components on a memory-tight gateway, so exactly one method can change it and any component can read it without ceremony?
+@@@EXPLANATION
+Make the counter a private `var` field of a class with one `modifier` method (`spend`) and plain read methods (`remaining`). Components share the instance by reference; reads need no `safe` block, and the only mutation path is the modifier, which callers invoke inside `safe` (§3-2.4.11–12). The object holds two integers, so sharing it costs almost nothing. The program consumes quota from two components.
+@@@CODE
+@mode(host.scripted)
+
+class ApiQuota {
+    pub let limit: int;
+    var usedCalls: int = 0;
+    new(limit: int) {
+        this.limit = limit;
+    }
+    pub modifier func spend(n: int): bool {
+        if (this.usedCalls + n > this.limit) {
+            return false;
+        }
+        this.usedCalls = this.usedCalls + n;
+        return true;
+    }
+    pub func remaining(): int {
+        return this.limit - this.usedCalls;
+    }
+}
+
+let quota = ApiQuota(10);
+let geocoder = quota;
+let router = quota;
+safe {
+    println(i"geocoder batch of 6: {$ geocoder.spend(6) $}");
+    println(i"router batch of 5: {$ router.spend(5) $}");
+    println(i"router batch of 4: {$ router.spend(4) $}");
+}
+println(i"remaining: {$ quota.remaining() $}");
+@@@END
+@@@ROW 4afba900-fb97-5a1e-8ac1-638b11f9a7d7
+@@@LOUP_TOPIC a middleware stack of shared objects registered with shares
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage an extensible middleware stack in a Loup web server where each middleware is an object with its own counters, the server keeps them, and the admin page reads their stats?
+@@@EXPLANATION
+Define a `Middleware` interface; each middleware is a class implementing it. The server's `use` method keeps each one, so it declares `shares` and callers write `use(shares: m)` (§3-2.4.9). Because instances are shared, the admin page can hold the same objects and read their counters directly. Middleware that update their own state do so in their interface methods. The program runs two requests through a two-layer stack.
+@@@CODE
+@mode(host.scripted)
+
+interface Middleware {
+    func handle(path: string): bool;
+    func name(): string;
+    func seen(): int;
+}
+
+class Logging implements Middleware {
+    var count: int = 0;
+    pub modifier func handle(path: string): bool {
+        this.count = this.count + 1;
+        return true;
+    }
+    pub func name(): string {
+        return "logging";
+    }
+    pub func seen(): int {
+        return this.count;
+    }
+}
+
+class BlockAdmin implements Middleware {
+    var blocked: int = 0;
+    pub modifier func handle(path: string): bool {
+        if (path.startsWith("/admin")) {
+            this.blocked = this.blocked + 1;
+            return false;
+        }
+        return true;
+    }
+    pub func name(): string {
+        return "block-admin";
+    }
+    pub func seen(): int {
+        return this.blocked;
+    }
+}
+
+class Server {
+    var stack: list[Middleware] = [];
+    pub modifier func use(shares m: Middleware): void {
+        this.stack.push(m);
+    }
+    pub func serve(path: string): string {
+        for (m in this.stack) {
+            var passed = true;
+            safe {
+                passed = m.handle(path);
+            }
+            if (not passed) {
+                return i"403 {$ path $} (stopped by {$ m.name() $})";
+            }
+        }
+        return i"200 {$ path $}";
+    }
+}
+
+let logging = Logging();
+let guard = BlockAdmin();
+let server = Server();
+safe {
+    server.use(shares: logging);
+    server.use(shares: guard);
+}
+println(server.serve("/home"));
+println(server.serve("/admin/users"));
+println(i"admin page: {$ logging.name() $} saw {$ logging.seen() $}, {$ guard.name() $} blocked {$ guard.seen() $}");
+@@@END

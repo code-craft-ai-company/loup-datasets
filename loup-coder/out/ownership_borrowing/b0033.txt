@@ -1,0 +1,1336 @@
+@@@ROW f81e06a1-62b8-593e-bf95-4c6682d62a93
+@@@LOUP_TOPIC orchestrating async stages that pass owned results forward
+@@@CHECK run
+@@@INSTRUCTION
+How do you orchestrate a news crawler's async pipeline (fetch → parse → index) so that each stage's output is moved into the next stage and the pipeline scales to many articles without piling up intermediate copies?
+@@@EXPLANATION
+Make every stage an `async func` that `takes` its input and returns its output: the HTML moves into `parse`, the parsed article moves into `index`, and each intermediate binding is consumed as soon as it is handed on (§3-2.4.9). Async functions hold owned values across awaits, which is what they require (labelled borrows are rejected with `E_BORROW_ASYNC`). Per article, at most one intermediate representation is live at a time, so memory stays bounded as the number of articles grows. The program crawls three articles.
+@@@CODE
+@mode(host.scripted)
+
+struct Article {
+    url: string;
+    title: string;
+    words: list[string];
+}
+
+async func fetch(url: string): Task[string] {
+    return i"<title>{$ url.substring(url.lastIndexOf("/") + 1, url.length()) $}</title> moves beat copies every time";
+}
+
+async func parse(url: string, takes html: string): Task[Article] {
+    let end = html.indexOf("</title>");
+    let title = html.substring(7, end);
+    let body = html.substring(end + 8, html.length()).trim();
+    return Article(url = url, title = title, words = body.split(" "));
+}
+
+async func index(takes a: Article): Task[string] {
+    return i"indexed '{$ a.title $}' ({$ a.words.length() $} words)";
+}
+
+for (url in ["https://news.example/ownership", "https://news.example/borrowing", "https://news.example/lifetimes"]) {
+    var html = await fetch(url);
+    var article = await parse(url, takes: html);
+    println(await index(takes: article));
+}
+@@@END
+@@@ROW fec90d4b-6176-58b1-adde-df40ab4087ba
+@@@LOUP_TOPIC hot-swapping a routing table by moving the new one in and the old one out
+@@@CHECK run
+@@@INSTRUCTION
+How do you manage a zero-downtime routing-table update in a production gateway: build a new table off to the side, swap it into the router in one step, and get the old table back for logging and disposal, without copying either table?
+@@@EXPLANATION
+Give the router a `swap(takes next): RouteTable` method that stores the new table and returns the old one. The caller's `next` binding is consumed by the call, and the returned old table is moved out to the caller (§3-2.4.9, §1-10.3). Neither table is ever copied, and code that built the new table cannot keep editing it once it is live. The program swaps the table once and routes requests before and after.
+@@@CODE
+@mode(host.scripted)
+
+struct RouteTable {
+    version: int;
+    routes: dict[string, string];
+}
+
+class Router {
+    var table: RouteTable;
+
+    new(takes initial: RouteTable) {
+        this.table = initial;
+    }
+
+    pub modifier func swap(takes next: RouteTable): RouteTable {
+        let old = this.table;
+        this.table = next;
+        return old;
+    }
+
+    pub func route(path: string): string {
+        return i"v{$ this.table.version $}: {$ path $} -> {$ this.table.routes.get(path) ?? "404" $}";
+    }
+}
+
+var v1 = RouteTable(version = 1, routes = {"/api": "api-blue:8080"});
+let router = Router(takes: v1);
+println(router.route("/api"));
+var v2 = RouteTable(version = 2, routes = {"/api": "api-green:8080", "/admin": "admin:9000"});
+var retired: RouteTable;
+safe {
+    retired = router.swap(takes: v2);
+}
+
+println(router.route("/api"));
+println(router.route("/admin"));
+println(i"retired table v{$ retired.version $} with {$ retired.routes.length() $} route(s)");
+@@@END
+@@@ROW 14433f1b-a1be-5387-914f-ad9bc4c4393a
+@@@LOUP_TOPIC common move mistakes in systems code and their fixes
+@@@CHECK run
+@@@INSTRUCTION
+Concise list, please: the common pitfalls with Loup's move semantics in systems code (handing values off with `takes`, `unique let`), and how to avoid each, with one program that shows the fixed versions.
+@@@EXPLANATION
+1) Using a value after handing it off: `E_USE_AFTER_TAKE`; read what you need first. 2) Handing off inside a loop a value created outside it: rejected for the second iteration; create the value inside the loop. 3) Moving in only one branch of an `if` and using the value after the branch: also `E_USE_AFTER_TAKE`; finish all reads before branching. 4) Declaring `takes` on a function that only reads: callers lose their value for no reason; use the default verb. 5) Using the old name after `unique let b = a`: `E_USE_AFTER_MOVE`; use the new name (§3-2.4.7, §3-2.4.9).
+@@@CODE
+@mode(host.scripted)
+
+class Segment {
+    pub let id: int;
+    pub let bytes: int;
+
+    new(id: int, bytes: int) {
+        this.id = id;
+        this.bytes = bytes;
+    }
+}
+
+func size(s: Segment): int {
+    return s.bytes;
+} # 4) reads, not takes
+
+func commit(takes s: Segment): string {
+    return i"committed {$ s.id $}";
+}
+
+# 1) read first, then hand off
+let seg = Segment(1, 4096);
+let bytes = size(seg);
+println(commit(takes: seg));
+println(i"segment was {$ bytes $} bytes");
+# 2) one value per iteration
+for (i in 2..4) {
+    let s = Segment(i, i * 1024);
+    println(commit(takes: s));
+}
+
+# 3) decide, then move exactly once
+let big = Segment(9, 1 << 20);
+let label = if (size(big) > 65536) {
+    "large"
+} else {
+    "small"
+};
+println(i"{$ label $}: {$ commit(takes: big) $}");
+# 5) after a unique move, use the new name
+unique let a = Segment(10, 1);
+let b = a;
+println(i"moved segment {$ b.id $}");
+@@@END
+@@@ROW 6be62332-c1c8-5664-beac-6eca856bec79
+@@@LOUP_TOPIC pitfalls when moving data to threads
+@@@CHECK run
+@@@INSTRUCTION
+What are the common pitfalls when developers try to "move" data into threads in Loup for a parallel validation job, and how should each be avoided? Show the pitfalls in comments and the safe versions running.
+@@@EXPLANATION
+Pitfall one: expecting a thread to see later changes to a list it captured; captures are copies, so the thread validates the snapshot (§2-1.8.1). Pitfall two: capturing a class instance to share results, which is `E_NON_SENDABLE_CAPTURE`; return results through `join()` instead. Pitfall three: capturing a lifetime-labelled borrow, which is `E_BORROW_THREAD_CAPTURE`. Pitfall four: assuming `takes` on the spawner's side shares memory with the thread; it only makes the spawner give up its binding. The safe pattern: hand each thread an owned value and collect owned results. The program validates two batches that way.
+@@@CODE
+@mode(host.scripted)
+
+class Report {
+    pub var failures: int = 0;
+}
+
+func countInvalid(emails: list[string]): int {
+    var n = 0;
+    for (e in emails) {
+        if (not e.contains("@")) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+var batch = ["a@x.io", "bad", "c@x.io"];
+let snapshot = batch;
+let h1 = Thread.spawnWith(func() => countInvalid(snapshot));
+batch.push("also-bad");     # pitfall 1: the thread does not see this
+# let report = Report();
+# Thread.spawn(func(): void { safe { report.failures = 1; } });   // pitfall 2: E_NON_SENDABLE_CAPTURE
+
+let second = ["d@x.io", "nope", "zip"];
+let h2 = Thread.spawnWith(func() => countInvalid(second));
+
+let report = Report();
+safe {
+    report.failures = h1.join() + h2.join();
+}
+println(i"invalid addresses: {$ report.failures $} (the late 'also-bad' was not in the snapshot)");
+@@@END
+@@@ROW 91e4962a-714f-5c00-bb82-4e7a3817b187
+@@@LOUP_TOPIC unique-ownership pitfalls in a firmware refactor (portable firmware code)
+@@@LIB_NAME gantry
+@@@CHECK run
+@@@INSTRUCTION
+We're refactoring motor-controller firmware to `unique class` handles. Which mistakes do people usually make with unique values during such a refactor, and what does the corrected code look like?
+@@@EXPLANATION
+First, putting a `unique var` field in an ordinary class: `E_UNIQUE_FIELD_IN_COPYABLE`, because an aliased owner would alias the unique value; make the holder a `unique class` or a struct. Second, moving a handle into a function that only needs to look at it, after which the caller cannot use it; lend it with the default verb, and reserve `takes` for real hand-offs. Third, using a handle after a consuming call, which is `E_USE_AFTER_TAKE`; read what you need before the hand-off. Fourth, reaching for `with` copies on a struct that holds a unique field, which is `E_WITH_COPY_MOVE_ONLY`; build a new value field by field instead (§1-8.11, §1-10.3.2). The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness shows each corrected pattern.
+@@@LIB
+@mode(portable)
+
+pub unique class Motor {
+    pub let axis: int;
+    var rpm: int = 0;
+
+    new(axis: int) {
+        this.axis = axis;
+    }
+
+    pub modifier func spin(r: int): void {
+        this.rpm = r;
+    }
+
+    pub func speed(): int {
+        return this.rpm;
+    }
+}
+
+## Fix 1: the holder of a unique field is itself unique (an ordinary class is E_UNIQUE_FIELD_IN_COPYABLE).
+pub unique class Gantry {
+    unique var x: Motor;
+
+    new(takes x: Motor) {
+        this.x = x;
+    }
+
+    pub modifier func run(r: int): void {
+        this.x.spin(r);
+    }
+
+    pub func xSpeed(): int {
+        return this.x.speed();
+    }
+}
+
+## Fix 2: lend a motor for a call instead of moving it when the caller still needs it.
+pub func check(m: Motor): bool {
+    return m.speed() <= 3000;
+}
+
+## Fix 3: consuming calls are explicit; the caller writes takes: and stops using the motor.
+pub func park(takes m: Motor): int {
+    return m.axis;
+}
+
+pub struct Move {
+    pub distance: int;
+}
+@@@CODE
+@mode(host.scripted)
+
+from gantry import (Motor, Gantry, Move, check, park);
+
+unique let y = Motor(1);
+y.spin(1200);
+println(i"axis {$ y.axis $} at {$ y.speed() $} rpm, within limit: {$ check(y) $}");
+println(i"parked axis {$ park(takes: y) $}");
+# y.spin(10);   // E_USE_AFTER_TAKE: the motor was parked
+
+unique let g = Gantry(takes: Motor(0));
+g.run(800);
+println(i"gantry x at {$ g.xSpeed() $} rpm");
+
+let m1 = Move(distance = 40);          # fix 4: `with` is fine on plain structs, not on move-only ones
+let m2 = m1 with (distance = 80);
+println(i"moves: {$ m1.distance $} then {$ m2.distance $}");
+@@@END
+@@@ROW c2713de5-9084-548a-88d9-65cefb580936
+@@@LOUP_TOPIC move-semantics pitfalls in async designs
+@@@CHECK run
+@@@INSTRUCTION
+What pitfalls should an async service design watch for with `takes` parameters? We've hit "consumed in a previous iteration" errors in retry loops and lost values after exceptions; show the idiomatic designs that avoid these.
+@@@EXPLANATION
+Pitfall one: handing the same value to an async `takes` function inside a retry loop; the second iteration reuses a consumed binding (`E_USE_AFTER_TAKE`). Rebuild the value per attempt or don't take ownership. Pitfall two: retrying in a `catch` with the value you already handed over; it is consumed even though the task threw. Pitfall three: using `takes` where the task only reads, which forces callers to rebuild values; a plain parameter is already a zero-copy borrow (§3-2.4.9). The idiomatic design reads in the task, and takes ownership only at the final consumer. The program shows a retry loop that reads and a final step that takes.
+@@@CODE
+@mode(host.scripted)
+
+struct Payment {
+    id: string;
+    cents: int;
+}
+
+var outages = 2;
+
+## Reads: safe to call repeatedly with the same value.
+async func authorize(p: Payment): Task[bool] {
+    if (outages > 0) {
+        outages = outages - 1;
+        return false;
+    }
+    return p.cents < 100000;
+}
+
+## Takes: the ledger is the final owner.
+async func record(takes p: Payment): Task[string] {
+    return i"ledger: {$ p.id $} {$ p.cents $}c";
+}
+
+var payment = Payment(id = "pay_77", cents = 2599);
+var authorized = false;
+for (n in 1..5) {
+    if (await authorize(payment)) {
+        authorized = true;
+        println(i"authorized on try {$ n $}");
+        break;
+    }
+    println(i"try {$ n $}: issuer unavailable");
+}
+if (authorized) {
+    println(await record(takes: payment));
+}
+@@@END
+@@@ROW 063d6279-7385-559b-af46-388f5fd08d0a
+@@@LOUP_TOPIC ownership as the basis of race-free parallel code
+@@@CHECK run
+@@@INSTRUCTION
+In two or three sentences for a code-review guide: how does ownership relate to move semantics and memory safety when code is parallelized across threads in Loup?
+@@@EXPLANATION
+Ownership says who may use a value; moves transfer that right so exactly one place holds it, and threads receive their own Sendable copies, never another thread's objects (§2-1.8.1, §3-2.4.9). Together they mean no two threads can mutate the same memory, so data races are ruled out at compile time. The program partitions work, moves each partition to a thread, and moves results back.
+@@@CODE
+@mode(host.scripted)
+
+func sumSquares(xs: list[int]): int {
+    var s = 0;
+    for (x in xs) {
+        s = s + x * x;
+    }
+    return s;
+}
+
+let data = [1, 2, 3, 4, 5, 6];
+let a = data[0:3];
+let b = data[3:];
+let ta = Thread.spawnWith(func() => sumSquares(a));
+let tb = Thread.spawnWith(func() => sumSquares(b));
+println(i"sum of squares: {$ ta.join() + tb.join() $}");
+@@@END
+@@@ROW 17a0f519-5cf8-5d96-8419-bb39289b4ae6
+@@@LOUP_TOPIC single ownership through a ticket workflow and its safety guarantees
+@@@CHECK run
+@@@INSTRUCTION
+Describe the relationship between Loup's ownership rules and move semantics for memory safety, using a support-ticket workflow we're reviewing: tickets move from an intake queue to an agent, then to an archive. What can't go wrong because of moves?
+@@@EXPLANATION
+Ownership defines who is responsible for a ticket; moves (`takes`) transfer that responsibility so each ticket has one owner at a time (§3-2.4.9). Memory-safety consequences follow directly: a ticket cannot be archived and still edited by the agent (`E_USE_AFTER_TAKE`), cannot be processed twice by mistake in a loop, and cannot be released by two owners, which are the use-after-free and double-free bugs of manual memory management. In scripts ARC frees the memory, but the move rules still prevent the logic-level versions of those bugs. The program moves two tickets through the workflow.
+@@@CODE
+@mode(host.scripted)
+
+class Ticket {
+    pub let id: int;
+    pub var notes: list[string] = [];
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+class Archive {
+    var closed: list[Ticket] = [];
+
+    pub modifier func file(takes t: Ticket): void {
+        this.closed.push(t);
+    }
+
+    pub func count(): int {
+        return this.closed.length();
+    }
+}
+
+safe func work(takes t: Ticket, agent: string): Ticket {
+    t.notes.push(i"{$ agent $}: resolved");
+    return t;
+}
+
+let archive = Archive();
+safe {
+    for (id in [501, 502]) {
+        let intake = Ticket(id);
+        let resolved = work(takes: intake, "dana");
+        println(i"ticket {$ resolved.id $}: {$ resolved.notes $}");
+        archive.file(takes: resolved);
+        # resolved.notes.push("late edit");   // E_USE_AFTER_TAKE: archived tickets are frozen
+    }
+}
+
+println(i"archived {$ archive.count() $} tickets");
+@@@END
+@@@ROW 1c7379e9-93c8-5092-a3fc-bbf6d6dab8b8
+@@@LOUP_TOPIC ARC, value copies and moves as complementary memory tools
+@@@CHECK run
+@@@INSTRUCTION
+For a production image-processing service, describe how ARC, value copies and move semantics relate to each other in Loup's memory-safety story, and which one to design around when memory efficiency matters.
+@@@EXPLANATION
+ARC keeps class instances alive while referenced and frees them when the last reference goes, which is what rules out use-after-free (§1-8.1.1). Value types (structs, lists, dicts) are copied on binding and storage, which rules out unintended aliasing at the cost of copies (§1-10.3). Moves (`takes`, returning locals, `unique`) remove the copy when the sender no longer needs the value, without giving up either guarantee (§3-2.4.9, §3-2.4.7). For memory efficiency, design the data flow around moves: build values once, hand them on, and copy only when two parties truly need independent versions. The program processes an image as a move pipeline and as a copy pipeline and reports how many pixel buffers existed.
+@@@CODE
+@mode(host.scripted)
+
+var buffersMade = 0;
+
+func load(): list[int] {
+    buffersMade = buffersMade + 1;
+    return [10, 20, 30, 40];
+}
+
+func brighten(takes px: list[int]): list[int] {
+    for (i in 0..px.length()) {
+        px[i] = px[i] + 5;
+    }
+    return px;
+}
+
+func brightenCopy(px: list[int]): list[int] {
+    buffersMade = buffersMade + 1;
+    var out: list[int] = [];
+    for (p in px) {
+        out.push(p + 5);
+    }
+    return out;
+}
+
+var img = load();
+let viaMove = brighten(takes: img);
+println(i"move pipeline: {$ viaMove $}, buffers so far {$ buffersMade $}");
+
+let original = load();
+let viaCopy = brightenCopy(original);
+println(i"copy pipeline: {$ viaCopy $} (original kept {$ original $}), buffers so far {$ buffersMade $}");
+@@@END
+@@@ROW 350b88ab-fa57-59b3-9b7c-628f2382772d
+@@@LOUP_TOPIC del and takes together for deterministic release
+@@@CHECK run
+@@@INSTRUCTION
+In a review of our job orchestrator, describe how `takes` and `del` relate in Loup's ownership model: who is allowed to end a resource's life, and what the compiler checks afterwards.
+@@@EXPLANATION
+Only the current owner may end a resource's life with `del`, which requires a `Finalizable` value (`E_DEL_NOT_FINALIZABLE`), calls `finalize()` and leaves the binding uninitialized; any later use is `E_USE_AFTER_DEL` (§1-6.11). `takes` is how ownership reaches the place that should do that: the orchestrator hands a workspace to `cleanup(takes ws)`, cleanup calls `del`, and the orchestrator's own binding was consumed at the hand-off (`E_USE_AFTER_TAKE`, §3-2.4.9). Together they make "released exactly once, by the right party" a compile-time property. The program sets up two workspaces and cleans them up.
+@@@CODE
+@mode(host.scripted)
+
+class Workspace implements Finalizable {
+    pub let dir: string;
+    new(dir: string) {
+        this.dir = dir;
+        println(i"mkdir {$ dir $}");
+    }
+    pub func finalize(): void {
+        println(i"rm -rf {$ this.dir $}");
+    }
+}
+
+func cleanup(takes ws: Workspace): void {
+    println(i"collecting artifacts from {$ ws.dir $}");
+    del ws;
+    # println(ws.dir);   // E_USE_AFTER_DEL
+}
+
+for (job in ["job-71", "job-72"]) {
+    let ws = Workspace(i"/srv/ci/{$ job $}");
+    println(i"{$ job $}: building in {$ ws.dir $}");
+    cleanup(takes: ws);
+    # println(ws.dir);   // E_USE_AFTER_TAKE
+}
+@@@END
+@@@ROW 3903e726-0dec-5032-ac38-564ecb5e67c7
+@@@LOUP_TOPIC unique buffers freed by their single owner (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Under strict memory constraints in `host.native` code, how does a single-owner (`unique class`) frame pool relate to memory safety? Implement a small pool where frames are checked out, filled and returned, and explain why no reference counts are needed.
+@@@EXPLANATION
+A `unique class` value has exactly one owner, and moves transfer that ownership, so the compiler always knows who will free it: in a native binary the owner frees it when it goes out of scope or is passed to `del`, with no counter involved (§1-8.11, §3-2.4.7). Use-after-free is impossible because a moved-from binding cannot be used (`E_USE_AFTER_MOVE`/`E_USE_AFTER_TAKE`), and double free is impossible because there is never a second owner. The pool is a `unique var` list: checkout moves a frame out, return moves it back. The program cycles frames through the pool.
+@@@CODE
+@mode(host.native)
+
+unique class Frame {
+    pub let slot: int;
+    var len: int = 0;
+
+    new(slot: int) {
+        this.slot = slot;
+    }
+
+    pub modifier func fill(n: int): void {
+        this.len = n;
+    }
+
+    pub func size(): int {
+        return this.len;
+    }
+}
+
+func main(): void {
+    unique var pool: list[Frame] = [Frame(0), Frame(1)];
+    for (packet in [64, 1500, 512]) {
+        unique let f = pool.pop();
+        f.fill(packet);
+        println(i"slot {$ f.slot $} holds {$ f.size() $} bytes");
+        pool.push(f);
+    }
+    println(i"pool size back to {$ pool.length() $}");
+}
+@@@END
+@@@ROW 7495dbea-5821-51b5-a16a-99a80d62fa48
+@@@LOUP_TOPIC Sendable values and moves as the thread-safety contract
+@@@CHECK run
+@@@INSTRUCTION
+Describe how move semantics, the Sendable rule and memory safety fit together in a production design where request batches are handed from an accept thread to worker threads.
+@@@EXPLANATION
+Memory safety across threads needs two things: no thread may reach another's objects, and data handed over must not be modified by the sender afterwards. The Sendable rule gives the first: thread closures capture only Sendable values, by copy, and classes are excluded unless explicitly synchronized (§2-1.8.1). Moves give the second: routing each batch through a `takes` hand-off means the accept loop's binding is consumed, so it cannot keep editing a batch a worker owns (§3-2.4.9). Results flow back by move through `join()`. The program hands three batches to workers.
+@@@CODE
+@mode(host.scripted)
+
+struct Batch {
+    seq: int;
+    requests: list[string];
+}
+
+func serve(b: Batch): string {
+    var ok = 0;
+    for (r in b.requests) {
+        if (r.startsWith("GET")) {
+            ok = ok + 1;
+        }
+    }
+    return i"batch {$ b.seq $}: {$ ok $}/{$ b.requests.length() $} GETs served";
+}
+
+func handOff(takes b: Batch): ThreadHandle[string] {
+    return Thread.spawnWith(func() => serve(b));
+}
+
+var handles: list[ThreadHandle[string]] = [];
+var seq = 0;
+for (reqs in [["GET /", "POST /a"], ["GET /b", "GET /c"], ["DELETE /d"]]) {
+    var batch = Batch(seq = seq, requests = reqs);
+    handles.push(handOff(takes: batch));
+    seq = seq + 1;
+}
+for (h in handles) {
+    println(h.join());
+}
+@@@END
+@@@ROW 75445f9f-c0f8-51a5-a8b6-b65cfa4334da
+@@@LOUP_TOPIC refactoring a CLI's shared mutable state into moved values
+@@@CHECK run
+@@@INSTRUCTION
+Briefly: how do ownership and moves make a refactored CLI safer? Our `bulkrename` tool used one global list of planned renames mutated by every step; the refactor passes the plan from step to step instead.
+@@@EXPLANATION
+With a global list, any function could change the plan at any time. Passing the plan by move (`takes`, returning the updated plan) gives it exactly one owner per step, so only the step currently holding it can modify it, and earlier steps cannot touch it again (§3-2.4.9). The program plans, filters and applies renames.
+@@@CODE
+@mode(host.scripted)
+
+func plan(files: list[string]): list[string] {
+    var p: list[string] = [];
+    for (f in files) {
+        p.push(i"{$ f $} -> {$ f.toLowerCase().replace(" ", "_") $}");
+    }
+    return p;
+}
+
+func dropUnchanged(takes p: list[string]): list[string] {
+    var out: list[string] = [];
+    for (line in p) {
+        let parts = line.split(" -> ");
+        if (parts[0] != parts[1]) {
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+func apply(takes p: list[string]): int {
+    for (line in p) {
+        println(i"rename {$ line $}");
+    }
+    return p.length();
+}
+
+var p1 = plan(["Holiday Photo.JPG", "notes.txt", "Q3 Report.pdf"]);
+var p2 = dropUnchanged(takes: p1);
+println(i"{$ apply(takes: p2) $} files renamed");
+@@@END
+@@@ROW 88356bb5-3ec8-5137-bf26-18623c8d7d63
+@@@LOUP_TOPIC refactoring to unique ownership and converting back with consume (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Describe, with a refactor of a packet-parser state object in `host.native`, how ownership and move semantics relate to memory safety and performance: the parser should be exclusively owned while it parses, then shared read-only with several consumers.
+@@@EXPLANATION
+While parsing, the state is bound with `unique let`, so it has one owner: it can be updated through `edits` with no aliasing and no reference counting, and moves are compile-time transfers (§3-2.4.7). When parsing ends, `consume` converts the unique binding into an ordinary ARC reference, which several consumers may then hold; from that point ARC guarantees it stays alive as long as anyone refers to it (§1-8.1.1). Exclusive phase for speed, shared phase for convenience, and memory safety in both. The program parses three packets and shares the result.
+@@@CODE
+@mode(host.native)
+
+class ParseState {
+    pub var packets: int = 0;
+    pub var bytes: int = 0;
+}
+
+safe func feed(edits s: ParseState, packet: list[int]): void {
+    s.packets = s.packets + 1;
+    s.bytes = s.bytes + packet.length();
+}
+
+class Consumer {
+    pub let name: string;
+    pub let state: ParseState;
+    new(name: string, state: ParseState) {
+        this.name = name;
+        this.state = state;
+    }
+}
+
+func main(): void {
+    unique let state = ParseState();
+    for (p in [[1, 2, 3], [4, 5], [6, 7, 8, 9]]) {
+        feed(edits: state, p);
+    }
+    let result: ParseState = consume state;
+    let stats = Consumer("stats", result);
+    let alerts = Consumer("alerts", result);
+    for (c in [stats, alerts]) {
+        println(i"{$ c.name $} sees {$ c.state.packets $} packets / {$ c.state.bytes $} bytes");
+    }
+}
+@@@END
+@@@ROW 90bef1da-39d3-5eda-a604-d716f29951f2
+@@@LOUP_TOPIC move-only handle structs that cannot be duplicated in a library (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+I'm designing an imperative native library that hands out file-handle wrappers. Describe how move-only structs relate to memory safety in that design: what bug becomes impossible, and what does the library code look like?
+@@@EXPLANATION
+If the wrapper struct contains a `unique var` field, the struct is move-only: assigning it moves it, `with`-copies are rejected (`E_WITH_COPY_MOVE_ONLY`), and passing it with `takes` consumes the caller's binding (§1-10.3.2). `close` ends the descriptor with `del`, which needs a `Finalizable` value, so `Fd` declares it (§1-6.11). The classic double-close bug, two copies of a handle both closing the same descriptor, cannot be written, because there is never a second copy. Read-only helpers take the struct with the default verb, which borrows it. The program opens, reads and closes two handles.
+@@@CODE
+@mode(host.native)
+
+unique class Fd implements Finalizable {
+    pub let n: int;
+
+    new(n: int) {
+        this.n = n;
+    }
+
+    pub func finalize(): void {
+        println(i"close({$ this.n $})");
+    }
+}
+
+struct FileHandle {
+    path: string;
+    var pos: int;
+    unique var fd: Fd;
+}
+
+func open(path: string, n: int): FileHandle {
+    println(i"open({$ path $}) = {$ n $}");
+    return FileHandle(path = path, pos = 0, fd = Fd(n));
+}
+
+func readBytes(edits h: FileHandle, count: int): string {
+    h.pos = h.pos + count;
+    return i"read {$ count $} bytes from fd {$ h.fd.n $} (now at {$ h.pos $})";
+}
+
+func close(takes h: FileHandle): void {
+    del h.fd;
+}
+
+func main(): void {
+    var log = open("/var/log/app.log", 3);
+    var cfg = open("/etc/app.conf", 4);
+    println(readBytes(edits: log, 128));
+    println(readBytes(edits: cfg, 64));
+    close(takes: log);
+    close(takes: cfg);
+    # close(takes: log);   // E_USE_AFTER_TAKE: no double close
+}
+@@@END
+@@@ROW cdc37b95-912d-5738-887a-247f7cbdbf37
+@@@LOUP_TOPIC value semantics plus takes in a high-level library implementation
+@@@CHECK run
+@@@INSTRUCTION
+For a high-level shopping-cart library, describe the relationship between ownership, value semantics and moves for memory safety, and implement the cart's core API so callers can't accidentally share or corrupt carts.
+@@@EXPLANATION
+The cart is a struct, so it is a value: copying a cart gives an independent cart, and one session can never see another's changes (§1-10.3). Operations that update a cart take it `edits`, which changes the caller's cart in place with an explicit `edits:` at the call (§3-2.4.9). Checkout `takes` the cart, so once an order is placed the cart cannot be modified (`E_USE_AFTER_TAKE`). Together these give memory safety without the library ever handing out shared references. The program fills two carts and checks one out.
+@@@CODE
+@mode(host.scripted)
+
+struct Cart {
+    var items: dict[string, int];
+}
+
+pub func addItem(edits c: Cart, sku: string, qty: int): void {
+    c.items[sku] = (c.items.get(sku) ?? 0) + qty;
+}
+
+pub func checkout(takes c: Cart): string {
+    var n = 0;
+    for (k in c.items.keys()) {
+        n = n + c.items[k];
+    }
+    return i"order placed with {$ n $} item(s)";
+}
+
+var mine = Cart(items = {});
+addItem(edits: mine, "tea", 2);
+var yours = mine;                 # value copy: independent cart
+addItem(edits: yours, "mug", 1);
+println(i"mine has {$ mine.items.length() $} sku(s), yours has {$ yours.items.length() $}");
+println(checkout(takes: mine));
+# addItem(edits: mine, "cake", 1);   // E_USE_AFTER_TAKE: the cart was checked out
+@@@END
+@@@ROW 024f5f9a-8ba9-5414-a563-ef098ba7a8b2
+@@@LOUP_TOPIC validate-then-consume for a form submission
+@@@CHECK run
+@@@INSTRUCTION
+Code-review example request: a signup handler validates a `SignupForm` and then creates the account. Demonstrate the idiomatic move-based version where validation consumes the raw form and yields a `ValidForm`, so account creation can only ever receive validated data.
+@@@EXPLANATION
+`validate(takes f: SignupForm): ValidForm` consumes the raw form and returns a different type, and `createAccount` only accepts `ValidForm` (§3-2.4.9). Because validation consumes its input, the raw form cannot be passed on by mistake after a failed or skipped check, and the type system shows reviewers that every account came through validation. Errors are thrown with a message. The program processes one good and one bad submission.
+@@@CODE
+@mode(host.scripted)
+
+struct SignupForm {
+    email: string;
+    password: string;
+}
+
+struct ValidForm {
+    email: string;
+    passwordLength: int;
+}
+
+func validate(takes f: SignupForm): ValidForm {
+    if (not f.email.contains("@")) {
+        throw ValueError("email is invalid");
+    }
+    if (f.password.length() < 10) {
+        throw ValueError("password must have at least 10 characters");
+    }
+    return ValidForm(email = f.email.toLowerCase(), passwordLength = f.password.length());
+}
+
+func createAccount(v: ValidForm): string {
+    return i"account created for {$ v.email $}";
+}
+
+for (raw in [
+    SignupForm(email = "Zoe@Example.com", password = "correct horse battery"),
+    SignupForm(email = "zoe", password = "short"),
+]) {
+    var form = raw;
+    try {
+        println(createAccount(validate(takes: form)));
+    } catch (ValueError as e) {
+        println(i"400: {$ e.message $}");
+    }
+}
+@@@END
+@@@ROW 0e02bf07-e129-53be-8d74-fa28a9bab522
+@@@LOUP_TOPIC handling worker failures when owned data was moved into threads
+@@@CHECK run
+@@@INSTRUCTION
+Walk me through thread-safe error handling for a multi-threaded image resizer: each worker owns its image data, some workers throw on corrupt images, and the coordinator must report every failure without losing the successful results.
+@@@EXPLANATION
+Each worker captures its own copy of the image data, so a failing worker cannot corrupt anything shared (§2-1.8.1). An exception thrown in a worker is re-raised by `join()` on the coordinator's thread, so wrapping each `join()` in its own `try` keeps one failure from discarding the other results. Successful results are moved back as owned values. The program resizes three images, one of which is corrupt.
+@@@CODE
+@mode(host.scripted)
+
+func resize(name: string, pixels: list[int]): string {
+    if (pixels.length() == 0) {
+        throw RuntimeError(i"{$ name $}: no pixel data");
+    }
+    var half: list[int] = [];
+    for (i in 0..pixels.length()) {
+        if (i % 2 == 0) {
+            half.push(pixels[i]);
+        }
+    }
+    return i"{$ name $}: {$ pixels.length() $} -> {$ half.length() $} pixels";
+}
+
+let names = ["a.png", "broken.png", "c.png"];
+let images = [[1, 2, 3, 4], [], [9, 9, 9, 9, 9, 9]];
+var handles: list[ThreadHandle[string]] = [];
+for (i in 0..names.length()) {
+    let n = names[i];
+    let px = images[i];
+    handles.push(Thread.spawnWith(func() => resize(n, px)));
+}
+var ok = 0;
+for (h in handles) {
+    try {
+        println(h.join());
+        ok = ok + 1;
+    } catch (RuntimeError as e) {
+        println(i"failed: {$ e.message $}");
+    }
+}
+println(i"{$ ok $}/{$ handles.length() $} resized");
+@@@END
+@@@ROW 0eab8f47-e765-596c-beae-412c81ba2ac7
+@@@LOUP_TOPIC rotating unique sample buffers between capture and processing (portable firmware code)
+@@@LIB_NAME pingpong
+@@@CHECK run
+@@@INSTRUCTION
+For a vibration-analysis node, demonstrate managing two unique sample buffers that rotate between the capture side and the processing side each cycle, with no copies and no chance that both sides hold the same buffer.
+@@@EXPLANATION
+Each buffer is a `unique class` value, so it has one owner at a time; the cycle moves the full buffer from capture to processing and the drained buffer back, and every hand-off is a move, never a copy (§1-8.11, §3-2.4.7). Because a moved binding cannot be used again, the capture side cannot write into the buffer that processing currently owns, which is exactly the double-buffering bug unique ownership rules out. Each buffer's storage is a fixed `buffer[int, 4]`. The device logic is a `@mode(portable)` library, compiled unchanged into the firmware image and into this host harness (§1-2.4.7); the harness only feeds it inputs and prints what it returns. The harness runs three cycles and shows the two buffers alternating.
+@@@LIB
+@mode(portable)
+
+pub const FRAME: int = 4;
+
+pub unique class SampleBuf {
+    pub let id: int;
+    var samples: buffer[int, 4];
+
+    new(id: int) {
+        this.id = id;
+    }
+
+    pub modifier func capture(base: int): void {
+        for (i in 0..FRAME) {
+            this.samples[i] = base + i * 3;
+        }
+    }
+
+    pub func peak(): int {
+        var p = 0;
+        for (i in 0..FRAME) {
+            if (this.samples[i] > p) {
+                p = this.samples[i];
+            }
+        }
+        return p;
+    }
+}
+
+## Processing owns the buffer for the call and hands it back.
+pub func process(takes b: SampleBuf): SampleBuf {
+    return b;
+}
+@@@CODE
+@mode(host.scripted)
+
+from pingpong import (SampleBuf, process);
+
+unique var capture = SampleBuf(0);
+unique var drained = SampleBuf(1);
+for (cycle in 0..3) {
+    capture.capture(cycle * 100);
+    unique let full = capture;   # move: the capture side gives the full buffer up
+    capture = drained;           # and takes the drained one
+    drained = process(takes: full);
+    println(i"cycle {$ cycle $}: processed buffer {$ drained.id $} (peak " +
+        i"{$ drained.peak() $}), capturing into {$ capture.id $}");
+}
+@@@END
+@@@ROW 12219129-7c1f-58cb-8c15-bcf9775fa95a
+@@@LOUP_TOPIC orchestrating an ordered shutdown by moving components into a teardown list
+@@@CHECK run
+@@@INSTRUCTION
+Illustrate a high-level shutdown orchestration for a systems daemon: components (metrics, cache, database pool) register in start order; on shutdown, each is moved out of the registry in reverse order and destroyed deterministically.
+@@@EXPLANATION
+Components are registered with `takes`, so the registry owns them; shutdown moves each one out with `pop()`, which takes them in reverse start order, and ends its life with `del`, which runs `finalize()` at that exact point; `del` accepts only `Finalizable` values, so the class declares it (§3-2.4.9, §1-6.11). Since the registry was the only owner, nothing else can still be using a component after it is destroyed. The explicit teardown also fixes the order in which the parts are released. The program starts and stops three components.
+@@@CODE
+@mode(host.scripted)
+
+class Component implements Finalizable {
+    pub let name: string;
+    new(name: string) {
+        this.name = name;
+        println(i"start {$ name $}");
+    }
+    pub func finalize(): void {
+        println(i"stop {$ this.name $}");
+    }
+}
+
+class Daemon {
+    var running: list[Component] = [];
+    pub modifier func register(takes c: Component): void {
+        this.running.push(c);
+    }
+    pub modifier func shutdown(): void {
+        while (this.running.length() > 0) {
+            let c = this.running.pop();
+            del c;
+        }
+    }
+}
+
+let d = Daemon();
+safe {
+    for (name in ["metrics", "cache", "db-pool"]) {
+        let c = Component(name);
+        d.register(takes: c);
+    }
+    println("-- shutting down --");
+    d.shutdown();
+}
+@@@END
+@@@ROW 16aa5776-3392-5fd3-abde-900796b0e66d
+@@@LOUP_TOPIC reservations moved to checkout or released
+@@@CHECK run
+@@@INSTRUCTION
+Here's a review comment I want to back with code: "inventory reservations must end exactly once, either by checkout or by release." Implement the imperative version in Loup where both endings consume the reservation.
+@@@EXPLANATION
+Make both `checkout` and `release` `takes` receiver methods on `Reservation`: whichever runs first consumes the object, and the other can no longer be called on that binding (`E_USE_AFTER_TAKE`, §3-2.4.9). The stock counter they update is a separate class changed through its `modifier` methods; both methods take it `edits`, which makes their bodies safe contexts, and the caller takes each reservation out of the list with `remove` (an element in place is only a borrow) inside `safe { }`. The program reserves three items, checks two out and releases one, and prints the stock.
+@@@CODE
+@mode(host.scripted)
+
+class Stock {
+    pub var available: int;
+    pub var sold: int = 0;
+
+    new(available: int) {
+        this.available = available;
+    }
+
+    pub modifier func hold(n: int): void {
+        this.available = this.available - n;
+    }
+
+    pub modifier func unhold(n: int): void {
+        this.available = this.available + n;
+    }
+
+    pub modifier func sell(n: int): void {
+        this.sold = this.sold + n;
+    }
+}
+
+class Reservation {
+    pub let qty: int;
+
+    new(qty: int) {
+        this.qty = qty;
+    }
+    pub takes func checkout(edits s: Stock): string {
+        s.sell(this.qty);
+        return i"checked out {$ this.qty $}";
+    }
+    pub takes func release(edits s: Stock): string {
+        s.unhold(this.qty);
+        return i"released {$ this.qty $}";
+    }
+}
+
+let stock = Stock(10);
+var reservations: list[Reservation] = [];
+safe {
+    for (q in [2, 3, 1]) {
+        stock.hold(q);
+        reservations.push(Reservation(q));
+    }
+}
+
+var handled = 0;
+safe {
+    while (reservations.length() > 0) {
+        let r = reservations.remove(0);
+        handled = handled + 1;
+        if (handled < 3) {
+            println(r.checkout(edits: stock));
+        } else {
+            println(r.release(edits: stock));
+        }
+    }
+}
+
+println(i"available {$ stock.available $}, sold {$ stock.sold $}");
+@@@END
+@@@ROW 35a705be-9a6d-58ec-8ccb-9b75e3945cf7
+@@@LOUP_TOPIC map-reduce with partitions moved to mappers and partials moved back
+@@@CHECK run
+@@@INSTRUCTION
+Give me a high-level map-reduce in Loup across threads: partition sales records by region, move each partition into a mapper thread, and reduce the partial totals on the main thread.
+@@@EXPLANATION
+Partitions are built once on the main thread and captured by one mapper each; the capture gives the mapper its own copy, and the main thread does not use the partition again (§2-1.8.1). Mappers return owned partial totals, moved back through `join()`, and the reduce step runs on the main thread with no shared state. The program reduces sales for three regions.
+@@@CODE
+@mode(host.scripted)
+
+struct Sale {
+    region: string;
+    cents: int;
+}
+
+func mapTotal(sales: list[Sale]): int {
+    var t = 0;
+    for (s in sales) {
+        t = t + s.cents;
+    }
+    return t;
+}
+
+let sales = [Sale(region = "eu", cents = 1200), Sale(region = "us", cents = 800), Sale(region = "eu", cents = 300),
+             Sale(region = "apac", cents = 950), Sale(region = "us", cents = 50)];
+let regions = ["eu", "us", "apac"];
+var handles: list[ThreadHandle[int]] = [];
+for (r in regions) {
+    var part: list[Sale] = [];
+    for (s in sales) {
+        if (s.region == r) {
+            part.push(s);
+        }
+    }
+    handles.push(Thread.spawnWith(func() => mapTotal(part)));
+}
+var grand = 0;
+for (i in 0..regions.length()) {
+    let t = handles[i].join();
+    println(i"{$ regions[i] $}: {$ t $}c");
+    grand = grand + t;
+}
+println(i"total: {$ grand $}c");
+@@@END
+@@@ROW 37cbb477-2b1f-58af-bdcd-00be0f0eb1f2
+@@@LOUP_TOPIC moving accepted connections from the accept loop to a worker queue
+@@@CHECK run
+@@@INSTRUCTION
+For a high-concurrency server written imperatively, demonstrate an accept loop that creates a `Conn` per client and moves it into a worker queue, with workers then taking connections off the queue, so a connection is never handled by two workers.
+@@@EXPLANATION
+The accept loop creates each `Conn` and hands it to `queue.push(takes: c)`, consuming its own binding (§3-2.4.9). Workers take connections off with `remove(0)`, which moves the connection out of the queue to exactly one worker. Since each connection has one owner at every step, double handling is impossible by construction. The program accepts four clients and lets two workers drain the queue in turns.
+@@@CODE
+@mode(host.scripted)
+
+class Conn {
+    pub let client: string;
+    pub var bytesIn: int = 0;
+
+    new(client: string) {
+        this.client = client;
+    }
+}
+
+class ConnQueue {
+    var items: list[Conn] = [];
+
+    pub modifier func push(takes c: Conn): void {
+        this.items.push(c);
+    }
+
+    pub modifier func take(): Option[Conn] {
+        if (this.items.length() == 0) {
+            return None;
+        }
+        return Some(this.items.remove(0));
+    }
+}
+
+let q = ConnQueue();
+safe {
+    for (ip in ["10.0.0.4", "10.0.0.9", "10.0.0.12", "10.0.0.20"]) {
+        let c = Conn(ip);
+        q.push(takes: c);
+    }
+    var turn = 0;
+    while (true) {
+        match q.take() {
+            Some(c) => {
+                c.bytesIn = c.client.length() * 100;
+                println(i"worker-{$ turn % 2 $} handled {$ c.client $} ({$ c.bytesIn $} bytes)");
+            },
+            None => break,
+        }
+        turn = turn + 1;
+    }
+}
+@@@END
+@@@ROW 3c8a2557-203f-5ba5-9937-26b9061c12de
+@@@LOUP_TOPIC a two-stage thread pipeline with owned hand-offs
+@@@CHECK run
+@@@INSTRUCTION
+Concise demo: stage one tokenizes lines on a worker thread, stage two counts tokens on another, and data moves between them only through owned return values.
+@@@EXPLANATION
+Stage one returns its token list through `join()`, which moves it to the coordinator; the coordinator captures it in stage two's closure (§2-1.8.1). Each stage owns its data while it runs, and nothing is shared. The program tokenizes two lines and counts six tokens.
+@@@CODE
+@mode(host.scripted)
+
+let text = ["to be or not", "to be"];
+let tokenizer = Thread.spawnWith(func(): list[string] {
+    var toks: list[string] = [];
+    for (l in text) {
+        for (w in l.split(" ")) {
+            toks.push(w);
+        }
+    }
+    return toks;
+});
+let tokens = tokenizer.join();
+let counter = Thread.spawnWith(func() => tokens.length());
+println(i"{$ counter.join() $} tokens");
+@@@END
+@@@ROW 3da84e44-ddf0-5436-b64f-10020f57b36e
+@@@LOUP_TOPIC wrapping each input file into a job moved into a batch runner
+@@@CHECK run
+@@@INSTRUCTION
+For a CLI that converts hundreds of Markdown files, demonstrate wrapping each input as a `ConvertJob` that is moved into a batch runner, so the runner can reorder and execute jobs freely and the main loop keeps nothing.
+@@@EXPLANATION
+The main loop builds one job per file and hands it over with `runner.add(takes: job)`, giving the runner sole ownership (§3-2.4.9). The runner can sort its jobs (here, largest first) and execute them without worrying that the loop will change them. Memory held by the main loop is just the current job. The program queues four files and runs them.
+@@@CODE
+@mode(host.scripted)
+
+struct ConvertJob {
+    path: string;
+    sizeKb: int;
+}
+
+class BatchRunner {
+    var jobs: list[ConvertJob] = [];
+
+    pub modifier func add(takes j: ConvertJob): void {
+        this.jobs.push(j);
+    }
+
+    pub modifier func runAll(): int {
+        this.jobs.sort(func(a: ConvertJob, b: ConvertJob) => b.sizeKb - a.sizeKb);
+        for (j in this.jobs) {
+            println(i"convert {$ j.path $} ({$ j.sizeKb $} KB) -> {$ j.path.replace(".md", ".html") $}");
+        }
+        let n = this.jobs.length();
+        this.jobs.clear();
+        return n;
+    }
+}
+
+let runner = BatchRunner();
+safe {
+    for (f in [["intro.md", "4"], ["guide.md", "120"], ["faq.md", "18"], ["changelog.md", "60"]]) {
+        var job = ConvertJob(path = f[0], sizeKb = f[1].toInt());
+        runner.add(takes: job);
+    }
+    println(i"{$ runner.runAll() $} files converted");
+}
+@@@END
+@@@ROW 430a2f61-6a78-5aad-b617-fcecbe7af31a
+@@@LOUP_TOPIC replacing clones with moves in a cache warm-up
+@@@CHECK run
+@@@INSTRUCTION
+Our production cache warm-up loads 50k product records and inserts each with `cache.put(rec.clone())`. Demonstrate the memory-optimized version that moves each record into the cache instead, and report how many copies were avoided.
+@@@EXPLANATION
+`clone()` on a record with list fields duplicates it, so the warm-up briefly holds two copies of every record. If `put` declares `takes`, the loader hands each freshly loaded record over and the cache keeps the original (§3-2.4.9, §1-10.3). The loader never uses a record after inserting it, so nothing is lost. The program warms the cache with five records and counts the avoided copies.
+@@@CODE
+@mode(host.scripted)
+
+struct Product {
+    sku: string;
+    tags: list[string];
+}
+
+class Cache {
+    var bySku: dict[string, Product] = {};
+
+    pub modifier func put(takes p: Product): void {
+        this.bySku[p.sku] = p;
+    }
+
+    pub func size(): int {
+        return this.bySku.length();
+    }
+}
+
+func load(i: int): Product {
+    return Product(sku = i"SKU-{$ 1000 + i $}", tags = ["new", i"batch-{$ i % 2 $}"]);
+}
+
+let cache = Cache();
+var avoided = 0;
+safe {
+    for (i in 0..5) {
+        var rec = load(i);
+        cache.put(takes: rec); # was: cache.put(rec.clone())
+        avoided = avoided + 1;
+    }
+}
+
+println(i"cache holds {$ cache.size() $} products; {$ avoided $} record copies avoided");
+@@@END
+@@@ROW 57279790-e2ce-523b-a79f-605e2abe2cea
+@@@LOUP_TOPIC typestate deployment plans consumed by apply
+@@@CHECK run
+@@@INSTRUCTION
+Demonstrate a safe production deployment orchestration where a `Plan` can be applied exactly once: `apply()` consumes the plan and returns a `Deployment`, and `rollback()` consumes the deployment.
+@@@EXPLANATION
+Each state transition is a method with a `takes` receiver (§3-2.4.9). After `plan.apply()`, the plan binding is consumed, so applying the same plan twice is `E_USE_AFTER_TAKE`; after `deployment.rollback()`, the deployment is consumed in turn. The compiler thereby enforces the order plan → apply → (optionally) rollback, which is the safety property of the orchestration. The program applies one plan and rolls back another deployment.
+@@@CODE
+@mode(host.scripted)
+
+class Deployment {
+    pub let service: string;
+    pub let version: string;
+    new(service: string, version: string) {
+        this.service = service;
+        this.version = version;
+    }
+    pub takes func rollback(previous: string): string {
+        return i"{$ this.service $}: rolled back {$ this.version $} -> {$ previous $}";
+    }
+}
+
+class Plan {
+    pub let service: string;
+    pub let version: string;
+    new(service: string, version: string) {
+        this.service = service;
+        this.version = version;
+    }
+    pub takes func apply(): Deployment {
+        println(i"{$ this.service $}: applying {$ this.version $}");
+        return Deployment(this.service, this.version);
+    }
+}
+
+let p1 = Plan("checkout", "v2.4.0");
+let d1 = p1.apply();
+# p1.apply();   // E_USE_AFTER_TAKE: a plan applies once
+println(i"live: {$ d1.service $} {$ d1.version $}");
+
+let p2 = Plan("search", "v9.0.0-rc1");
+let d2 = p2.apply();
+println(d2.rollback("v8.7.2"));
+@@@END
+@@@ROW 57b60514-f035-5520-8612-e740d44df8cd
+@@@LOUP_TOPIC an encoder that consumes the message it serializes
+@@@CHECK run
+@@@INSTRUCTION
+In a code review of our wire encoder, the reviewer asked that `encode(msg)` make the message unusable afterwards, because some callers mutated messages after encoding and expected the bytes to change. Demonstrate the memory-efficient move-based encoder.
+@@@EXPLANATION
+Declaring `encode(takes msg: Message): list[int]` consumes the message at the call, so code that edits it afterwards no longer compiles (`E_USE_AFTER_TAKE`, §3-2.4.9), which removes the false expectation entirely. The encoder can reuse the message's own storage while it works, and the returned bytes are a fresh owned list moved out to the caller (§1-10.3). The program encodes two messages.
+@@@CODE
+@mode(host.scripted)
+
+struct Message {
+    kind: int;
+    var fields: list[int];
+}
+
+func encode(takes msg: Message): list[int] {
+    var out = [msg.kind, msg.fields.length()];
+    for (f in msg.fields) {
+        out.push(f // 256);
+        out.push(f % 256);
+    }
+    return out;
+}
+
+var ping = Message(kind = 1, fields = [42]);
+var telemetry = Message(kind = 7, fields = [512, 1023, 7]);
+println(encode(takes: ping));
+let wire = encode(takes: telemetry);
+# telemetry.fields.push(9);   // E_USE_AFTER_TAKE: encoding consumed the message
+println(i"telemetry frame: {$ wire.length() $} bytes");
+@@@END
+@@@ROW 5feb5784-1685-518d-8ac3-3c65b9c73692
+@@@LOUP_TOPIC a move-only serializer struct with a reused unique scratch buffer (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+Performance-sensitive and RAM-limited (host.native): demonstrate a serializer that owns one unique scratch buffer for its whole life, is adjusted through `edits` for each record, and is finally moved to the flush step.
+@@@EXPLANATION
+The serializer is a struct with a `unique var scratch` field, which makes it move-only: it cannot be copied by accident, so there is exactly one scratch buffer (§1-10.3.2). Each record is serialized through `edits`, reusing the buffer without allocation, and `flush(takes s)` consumes the serializer at the end. The program serializes three records and flushes.
+@@@CODE
+@mode(host.native)
+
+unique class Scratch {
+    var bytes: list[int] = [];
+
+    pub modifier func reset(): void {
+        this.bytes.clear();
+    }
+
+    pub modifier func put(b: int): void {
+        this.bytes.push(b);
+    }
+
+    pub func size(): int {
+        return this.bytes.length();
+    }
+}
+
+struct Serializer {
+    var records: int;
+    var total: int;
+    unique var scratch: Scratch;
+}
+
+func serialize(edits s: Serializer, id: int, value: int): void {
+    s.scratch.reset();
+    s.scratch.put(id);
+    s.scratch.put(value // 256);
+    s.scratch.put(value % 256);
+    s.records = s.records + 1;
+    s.total = s.total + s.scratch.size();
+}
+
+func flush(takes s: Serializer): string {
+    return i"flushed {$ s.records $} records, {$ s.total $} bytes";
+}
+
+func main(): void {
+    var ser = Serializer(records = 0, total = 0, scratch = Scratch());
+    for (r in [[1, 300], [2, 7], [3, 65535]]) {
+        serialize(edits: ser, r[0], r[1]);
+    }
+    println(flush(takes: ser));
+}
+@@@END
+@@@ROW 6ffc20fc-1ea7-5451-9c86-622952a29270
+@@@LOUP_TOPIC native worker threads with moved inputs and an atomic progress counter (host.native)
+@@@EXT lphc
+@@@CHECK run
+@@@INSTRUCTION
+For a native CLI that checksums a directory tree on several threads, demonstrate how to manage progress safely: each worker owns its list of files, progress is reported through a shared atomic counter, and checksums come back as owned results.
+@@@EXPLANATION
+Inputs move one way: each worker's file list is captured by its closure, so the worker owns it (§2-1.8.1). Results move the other way through `join()`. The only shared state is progress, held in a class that `implements Sendable` with an `Atomic[int]` field, which threads update with `fetchAdd` without a lock. The program checksums five files on two threads.
+@@@CODE
+@mode(host.native)
+
+class Progress implements Sendable {
+    pub let done: Atomic[int] = Atomic.new(0);
+}
+
+func checksum(name: string): int {
+    var h = 7;
+    for (k in 0..name.length()) {
+        h = (h * 31 + name.byteAt(k)) % 65521;
+    }
+    return h;
+}
+
+func work(files: list[string], p: Progress): list[string] {
+    var out: list[string] = [];
+    for (f in files) {
+        out.push(i"{$ f $}={$ checksum(f) $}");
+        p.done.fetchAdd(1);
+    }
+    return out;
+}
+
+func main(): void {
+    let progress = Progress();
+    let a = ["src/main.loup", "src/lib.loup", "README.md"];
+    let b = ["docs/guide.md", "LICENSE"];
+    let ta = Thread.spawnWith(func(): list[string] { return work(a, progress); });
+    let tb = Thread.spawnWith(func(): list[string] { return work(b, progress); });
+    let results = ta.join() + tb.join();
+    println(i"{$ progress.done.load() $} files checksummed");
+    for (r in results) {
+        println(r);
+    }
+}
+@@@END

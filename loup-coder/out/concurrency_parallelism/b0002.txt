@@ -1,0 +1,1371 @@
+@@@ROW 12f5ca32-886f-53bf-86cf-ffefb8c37f6d
+@@@LOUP_TOPIC async functions replacing callback chains
+@@@CHECK run
+@@@INSTRUCTION
+Our ticketing site's request path is a chain of callbacks: authenticate, then load the session, then render the seat map, each passing a continuation to the next. Help me understand how Loup's `async`/`await` turns that into maintainable straight-line code, and show the refactored handler for a request from user "rhea" for event 77.
+@@@EXPLANATION
+In Loup each step that waits becomes an `async func` returning `Task[T]`, and the handler calls them in order with `await`, so the control flow reads top to bottom instead of being split across nested continuations (§2-1.1). Each step's result is an ordinary local, errors use normal `try`/`catch` instead of an error callback, and adding a step is one more line rather than another nesting level. There is no runtime library to set up: the event loop is part of the Loup runtime. The program refactors the three steps and handles one request, plus one unauthenticated request whose failure is caught in a single place.
+@@@CODE
+@mode(host.scripted)
+
+class AuthError : Exception {}
+
+struct Session {
+    user: string;
+    tier: string;
+}
+
+async func authenticate(token: string): Task[string] {
+    if (not token.startsWith("tok-")) {
+        throw AuthError("invalid token");
+    }
+    return token.slice(4, token.length());
+}
+
+async func loadSession(user: string): Task[Session] {
+    let tier = if (user == "rhea") { "gold" } else { "basic" };
+    return Session(user = user, tier = tier);
+}
+
+async func renderSeatMap(s: Session, eventId: int): Task[string] {
+    let rows = if (s.tier == "gold") { "A-F" } else { "K-Z" };
+    return i"event {$ eventId $} seat map for {$ s.user $}: rows {$ rows $}";
+}
+
+async func handle(token: string, eventId: int): Task[string] {
+    try {
+        let user = await authenticate(token);
+        let session = await loadSession(user);
+        return await renderSeatMap(session, eventId);
+    } catch (AuthError as e) {
+        return i"401 {$ e.message $}";
+    }
+}
+
+println(await handle("tok-rhea", 77));
+println(await handle("guest", 77));
+@@@END
+
+@@@ROW 18a0eff0-6515-5b2b-94b9-07d9924c2424
+@@@LOUP_TOPIC cooperative task scheduling and log interleaving
+@@@CHECK run
+@@@INSTRUCTION
+I added trace logging to a metrics collector that starts a CPU-stats task and a disk-stats task before awaiting either, expecting their log lines to interleave. Instead every line of one task appears before any line of the other. Explain what Loup's task model guarantees here so I can debug this correctly.
+@@@EXPLANATION
+Loup tasks are cooperative (§2-1.1): a running task gives up control only at a suspension point, which is an `await`. Neither `cpuStats` nor `diskStats` awaits anything between its log lines, so once one of them runs it runs to its end, and its lines can never be interleaved with the other task's; here each body even ran to completion as soon as it was started, before the line after the call. The trace therefore shows the order in which the tasks ran, not a bug in your code. Your structure, start both tasks and await later, is still the right one: it lets the waits overlap whenever the bodies do suspend on real I/O. When debugging, rely on returned values and exceptions, not on the interleaving of log lines, which the language does not promise.
+@@@CODE
+@mode(host.scripted)
+
+var trace: list[string] = [];
+
+func log(line: string): void {
+    trace.push(line);
+}
+
+async func cpuStats(): Task[int] {
+    log("cpu: sampling core 0");
+    log("cpu: sampling core 1");
+    return 37;
+}
+
+async func diskStats(): Task[int] {
+    log("disk: reading /dev/sda");
+    log("disk: reading /dev/sdb");
+    return 81;
+}
+
+log("start");
+let cpu = cpuStats();
+log("cpu task created");
+let disk = diskStats();
+log("disk task created");
+let cpuPct = await cpu;
+let diskPct = await disk;
+log(i"collected cpu={$ cpuPct $}% disk={$ diskPct $}%");
+
+var step = 1;
+for (line in trace) {
+    println(i"{$ step $}. {$ line $}");
+    step = step + 1;
+}
+@@@END
+
+@@@ROW 31a2d680-e6f7-5700-9a46-c82d91234472
+@@@LOUP_TOPIC deterministic result order when awaiting task lists
+@@@CHECK run
+@@@INSTRUCTION
+My dependency-audit CLI queries the advisory database for each package concurrently and writes a JSON-like report. Explain why the report comes out in the same order on every run even though the lookups are concurrent, and how to write the serialization so that stays true.
+@@@EXPLANATION
+The order of a report built from tasks depends on how you collect them, not on which task finishes first. If the CLI keeps the `Task[T]` handles in a list in input order and awaits them in that order, the results land in input order no matter when each lookup completes (§2-1.1). The serializer then walks that ordered list and hands it to `system.json`'s `stringify`; any dictionary it builds itself should be iterated through a sorted key list rather than relying on insertion order. This makes the output byte-for-byte reproducible, which is what diffing reports in CI needs. The program audits four packages and prints a stable JSON-shaped report.
+@@@CODE
+@mode(host.scripted)
+
+from system.json import (stringify);
+
+struct Advisory {
+    pkg: string;
+    severity: string;
+}
+
+async func lookup(pkg: string): Task[Advisory] {
+    let known: dict[string, string] = {"leftpad": "low", "yamlish": "high"};
+    return Advisory(pkg = pkg, severity = known.get(pkg) ?? "none");
+}
+
+func toJson(items: list[Advisory]): string {
+    var rows: list[dict[string, Any]] = [];
+    for (a in items) {
+        rows.push({"package": a.pkg, "severity": a.severity});
+    }
+    return stringify(rows);
+}
+
+async func audit(pkgs: list[string]): Task[string] {
+    var pending: list[Task[Advisory]] = [];
+    for (p in pkgs) {
+        pending.push(lookup(p));
+    }
+    var ordered: list[Advisory] = [];
+    for (t in pending) {
+        ordered.push(await t);
+    }
+    return toJson(ordered);
+}
+
+let pkgs = ["yamlish", "httpkit", "leftpad", "zlib-lite"];
+let first = await audit(pkgs);
+let second = await audit(pkgs);
+println(first);
+println(i"identical across runs: {$ first == second $}");
+@@@END
+
+@@@ROW 512cb5cf-4348-5dc3-be42-5734036442d3
+@@@LOUP_TOPIC lazy async generators for paginated data
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+During review a colleague flagged that my audit-log exporter fetches all 400 pages of results into one list before writing anything. Explain how an async generator in Loup would let the exporter hold only one page at a time, and implement a version that fetches pages of 3 entries and stops after the page containing entry 7.
+@@@EXPLANATION
+An `async gen func` yields values one at a time, and its body pauses at each `yield` until the consumer's `for await` asks for the next one (§2-1.4). A page fetcher written as a generator therefore fetches page N+1 only after the exporter has finished with page N, so memory holds one page rather than the whole result set, and if the exporter stops early the remaining pages are never fetched. The fetch trace in the output shows pages being requested on demand and the stream stopping after page 3. This laziness is what the reviewed list-based version lacks.
+@@@CODE
+@mode(host.scripted)
+
+let TOTAL_ENTRIES = 20;
+let PAGE_SIZE = 3;
+
+async gen func auditPages(): AsyncIterable[list[int]] {
+    var start = 1;
+    while (start <= TOTAL_ENTRIES) {
+        var page: list[int] = [];
+        var id = start;
+        while (id < start + PAGE_SIZE and id <= TOTAL_ENTRIES) {
+            page.push(id);
+            id = id + 1;
+        }
+        println(i"  fetched page starting at {$ start $}");
+        yield page;
+        start = start + PAGE_SIZE;
+    }
+}
+
+async func exportUntil(lastId: int): Task[int] {
+    var written = 0;
+    for await (page in auditPages()) {
+        for (entry in page) {
+            println(i"write entry {$ entry $}");
+            written = written + 1;
+        }
+        if (page.contains(lastId)) {
+            break;
+        }
+    }
+    return written;
+}
+
+println(i"exported {$ await exportUntil(7) $} entries");
+@@@END
+
+@@@ROW 5d3f27eb-4110-5a15-a974-713976406cc3
+@@@LOUP_TOPIC Mutex[int] guarding state shared with spawnBlocking
+@@@CHECK run
+@@@INSTRUCTION
+In a write-ahead-log simulator, several `spawnBlocking` jobs append records and each record needs a unique, gap-free log sequence number. Explain how a `Mutex` serialises access to the next-LSN counter across those pool threads, and show it.
+@@@EXPLANATION
+`spawnBlocking` closures may run on several pool threads at once (§2-1.9.3), so a plain `var` counter they all bump would be a data race; Loup rejects that capture anyway, because a closure sent to another thread may only capture `Sendable` values (§2-1.8.1). A `Mutex[int]` is `Sendable`, and `withLock` serialises the critical section: read the current LSN, hand it out, store the next one, all while holding the lock, and release it even if the body throws (§2-1.8.2). Each job therefore gets a distinct, consecutive number. The program appends five records from blocking jobs and prints the assigned LSNs.
+@@@CODE
+@mode(host.scripted)
+
+let nextLsn = Mutex.new(1000);
+
+func appendRecord(payload: string): int {
+    let lsn = nextLsn.withLock(func(g: MutexGuard[int]): int {
+        let mine = g.get();
+        g.set(mine + 1);
+        return mine;
+    });
+    return lsn;
+}
+
+async func writeAll(payloads: list[string]): Task[list[string]] {
+    var lines: list[string] = [];
+    for (p in payloads) {
+        let lsn = await spawnBlocking(func(): int { return appendRecord(p); });
+        lines.push(i"LSN {$ lsn $}: {$ p $}");
+    }
+    return lines;
+}
+
+let log = await writeAll(["BEGIN tx9", "UPDATE acct 4", "UPDATE acct 7", "COMMIT tx9", "CHECKPOINT"]);
+for (l in log) {
+    println(l);
+}
+println(i"next LSN: {$ nextLsn.withLock(func(g: MutexGuard[int]) => g.get()) $}");
+@@@END
+
+@@@ROW 5ff22aa5-cf0c-5d90-bcea-c2a9cba0331a
+@@@LOUP_TOPIC async generators with early exit
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+On a memory-starved Raspberry Pi Zero, a radio scanner async generator yields signal strengths for 1,000 frequencies, but the caller only needs the first three channels above -60 dBm. What happens to the rest of the generator when the caller returns early, and what's the concise way to write that caller?
+@@@EXPLANATION
+A generator's body only runs when its consumer asks for the next value, so when a `for await` loop is left with `return` (or `break`), the generator is simply never resumed and the remaining frequencies are never scanned (§2-1.4). The concise caller is a plain `for await` that pushes matches and returns as soon as it has three; no flags, no buffer of 1,000 readings. Only one reading is alive at a time. The scan trace shows the generator stopping right after the third match.
+@@@CODE
+@mode(host.scripted)
+
+async gen func scan(startMhz: int, count: int): AsyncIterable[tuple[int, int]] {
+    var i = 0;
+    while (i < count) {
+        let mhz = startMhz + i;
+        let dbm = -90 + (mhz * 7) % 45;
+        println(i"  scanned {$ mhz $} MHz");
+        yield (mhz, dbm);
+        i = i + 1;
+    }
+}
+
+async func firstStrong(limit: int): Task[list[int]] {
+    var found: list[int] = [];
+    for await (reading in scan(430, 1000)) {
+        if (reading.1 > -60) {
+            found.push(reading.0);
+            if (found.length() == limit) {
+                return found;
+            }
+        }
+    }
+    return found;
+}
+
+println(i"strong channels: {$ await firstStrong(3) $}");
+@@@END
+
+@@@ROW 61a8bf37-eeee-5cbc-839b-4cf3558f1e88
+@@@LOUP_TOPIC nested await groups
+@@@CHECK run
+@@@INSTRUCTION
+Can `await group` blocks nest? Our multi-tenant API warms caches at startup: for every tenant we warm the user cache and the billing cache, and tenants themselves warm side by side. Show me the concise nested form and explain what each level guarantees.
+@@@EXPLANATION
+Yes: a child spawned in an `await group` can itself be an async function that opens its own group, which gives a tree of tasks (§2-1.2). The inner group guarantees that a tenant counts as warmed only when both of its caches are; the outer group guarantees startup continues only when every tenant is done. A failure anywhere bubbles up through each enclosing group, so one `try` at the top handles it.
+@@@CODE
+@mode(host.scripted)
+
+async func warm(tenant: string, cache: string): Task[void] {
+    println(i"  warmed {$ tenant $}/{$ cache $}");
+}
+
+async func warmTenant(tenant: string): Task[void] {
+    await group {
+        spawn warm(tenant, "users");
+        spawn warm(tenant, "billing");
+    }
+    println(i" tenant {$ tenant $} ready");
+}
+
+async func startup(): Task[void] {
+    await group {
+        spawn warmTenant("acme");
+        spawn warmTenant("zenith");
+    }
+    println("all tenants warmed; accepting traffic");
+}
+
+await startup();
+@@@END
+
+@@@ROW 6705a304-4176-5d4a-affd-076f2489cadf
+@@@LOUP_TOPIC where await is allowed (async coloring)
+@@@CHECK run
+@@@LIB_NAME fwversion
+@@@INSTRUCTION
+I'm new to Loup and my firmware-update checker won't compile: `E_AWAIT_NOT_ASYNC` points at `let v = await fetchVersion();` inside `func needsUpdate(): bool`. Explain the rule behind the error and the idiomatic fix, keeping the version comparison itself free of async.
+@@@EXPLANATION
+`await` is only valid inside an `async func` body, at the top level of the entry script, or in the REPL (§2-1.1), because a function that waits must hand its caller a `Task[T]` instead of a plain value. The idiomatic fix is to make only the function that waits async (`async func needsUpdate(): Task[bool]`) and keep the comparison a normal `func`, which any code can call. Here the comparison is also the code the device firmware runs, so it lives in a `@mode(portable)` library, `fwversion`, with a `Version` struct and `isNewer` (§1-2.4.7); the portable subset has no async at all, so the split the error pushes you towards is the one the firmware needs anyway. The caller then awaits `needsUpdate()`. The broken form is shown as a comment; the program runs the fixed version for two installed versions.
+@@@LIB
+@mode(portable)
+
+pub struct Version {
+    pub let major: int;
+    pub let minor: int;
+    pub let patch: int;
+}
+
+pub func isNewer(candidate: Version, installed: Version): bool {
+    if (candidate.major != installed.major) {
+        return candidate.major > installed.major;
+    }
+    if (candidate.minor != installed.minor) {
+        return candidate.minor > installed.minor;
+    }
+    return candidate.patch > installed.patch;
+}
+@@@CODE
+@mode(host.scripted)
+
+from fwversion import (Version, isNewer);
+
+# Does not compile (E_AWAIT_NOT_ASYNC):
+#   func needsUpdate(installed: Version): bool {
+#       let v = await fetchVersion();
+#       return isNewer(v, installed);
+#   }
+
+async func fetchVersion(): Task[Version] {
+    return Version(major = 2, minor = 4, patch = 1);
+}
+
+async func needsUpdate(installed: Version): Task[bool] {
+    let latest = await fetchVersion();
+    return isNewer(latest, installed);
+}
+
+println(i"2.3.9 needs update: {$ await needsUpdate(Version(major = 2, minor = 3, patch = 9)) $}");
+println(i"2.4.1 needs update: {$ await needsUpdate(Version(major = 2, minor = 4, patch = 1)) $}");
+@@@END
+
+@@@ROW 76667fe8-3a0c-5af0-93ed-8c706736c445
+@@@LOUP_TOPIC Task[T] as a first-class value
+@@@CHECK run
+@@@INSTRUCTION
+Teach me what kind of value a `Task[T]` is. In a reverse proxy I'd like to start an upstream fetch when a request arrives, park the task in a table keyed by request id, and await it later when the response writer is ready. Is that legal in Loup, and what are the rules?
+@@@EXPLANATION
+A `Task[T]` is an ordinary value: you can bind it, put it in a list or a `dict[string, Task[T]]`, pass it to functions, and await it later; `await` turns it into its `T` or rethrows its exception (§2-1.1). The rules are about using it, not storing it: await each task exactly where you are ready for the result, and make sure every stored task is eventually awaited, otherwise its failure is lost. The program parks three upstream tasks by request id and drains them in the writer's order.
+@@@CODE
+@mode(host.scripted)
+
+async func upstream(path: string): Task[string] {
+    return i"200 OK ({$ path.length() * 10 $} bytes from {$ path $})";
+}
+
+var inflight: dict[string, Task[string]] = {};
+
+func onRequest(reqId: string, path: string): void {
+    inflight[reqId] = upstream(path);
+}
+
+async func writeResponse(reqId: string): Task[void] {
+    let task = inflight.get(reqId);
+    match task {
+        Some(t) => println(i"{$ reqId $} -> {$ await t $}"),
+        None => println(i"{$ reqId $} -> 404 unknown request"),
+    }
+}
+
+onRequest("r-1", "/api/users");
+onRequest("r-2", "/static/app.js");
+onRequest("r-3", "/health");
+
+for (id in ["r-3", "r-1", "r-9", "r-2"]) {
+    await writeResponse(id);
+}
+@@@END
+
+@@@ROW 7d699e1b-c02f-5075-b76b-34cee8aed3cd
+@@@LOUP_TOPIC top-level await in entry scripts
+@@@CHECK run
+@@@INSTRUCTION
+Before our payment gateway starts serving, it must validate three settings fetched asynchronously from the secrets store. Explain how a Loup entry script can await that validation at its top level, with no wrapper or runtime bootstrap code, and refuse to start if any setting is invalid.
+@@@EXPLANATION
+An entry script may use `await` directly at its top level (§2-1.1), so startup validation is simply a few awaited calls at the top of the script, before the serving code. There is no runtime object to construct or `block_on` call to make, because the event loop belongs to the Loup runtime. Each validation is an async function that throws on bad data; the script catches once and exits with a clear message instead of serving with a bad config. The program validates a good and a bad configuration.
+@@@CODE
+@mode(host.scripted)
+
+class ConfigError : Exception {}
+
+async func fetchSetting(store: dict[string, string], key: string): Task[string] {
+    match store.get(key) {
+        Some(value) => { return value; }
+        None => { throw ConfigError(i"missing setting {$ key $}"); }
+    }
+}
+
+async func validate(store: dict[string, string]): Task[int] {
+    let currency = await fetchSetting(store, "currency");
+    let port = int(await fetchSetting(store, "port"));
+    let key = await fetchSetting(store, "api_key");
+    if (currency.length() != 3) {
+        throw ConfigError(i"currency '{$ currency $}' is not ISO 4217");
+    }
+    if (not key.startsWith("sk_")) {
+        throw ConfigError("api_key must start with sk_");
+    }
+    return port;
+}
+
+let good = {"currency": "EUR", "port": "8443", "api_key": "sk_live_x1"};
+let bad = {"currency": "EURO", "port": "8443", "api_key": "sk_live_x1"};
+
+for (cfg in [good, bad]) {
+    try {
+        let port = await validate(cfg);
+        println(i"config ok: serving payments on :{$ port $}");
+    } catch (ConfigError as e) {
+        println(i"refusing to start: {$ e.message $}");
+    }
+}
+@@@END
+
+@@@ROW 88b61013-3a51-5f3c-9825-98cb82613250
+@@@LOUP_TOPIC memoizing awaited results
+@@@CHECK run
+@@@INSTRUCTION
+Our recommendation service calls the same "user profile" backend several times per request (once per widget). Explain a maintainable Loup pattern that ensures each profile is fetched once per request, and demonstrate it with five widgets that touch three distinct users.
+@@@EXPLANATION
+The pattern is a request-scoped cache object that maps a key to the already-awaited value: the first caller awaits the backend and stores the result, later callers get the stored value without a call. Putting it in a small class with one `async` method keeps the caching rule in one place; widgets just call `profiles.get(id)`. Because the cache lives for one request it never serves stale data across requests. Under the specified scheduler two widgets could ask for the same user concurrently; storing the `Task` itself instead of the value would deduplicate those too, and the class is the place to make that change. The program counts backend calls to show the deduplication.
+@@@CODE
+@mode(host.scripted)
+
+var backendCalls = 0;
+
+async func fetchProfile(userId: int): Task[string] {
+    backendCalls = backendCalls + 1;
+    return i"user{$ userId $}(likes={$ userId % 4 $})";
+}
+
+class ProfileCache {
+    var cached: dict[int, string] = {};
+
+    pub modifier async func get(userId: int): Task[string] {
+        let hit = this.cached.get(userId);
+        match hit {
+            Some(p) => return p,
+            None => {
+                let p = await fetchProfile(userId);
+                this.cached[userId] = p;
+                return p;
+            },
+        }
+    }
+}
+
+let cache = ProfileCache();
+
+async func renderWidget(widget: string, userId: int): Task[string] {
+    var profile = "";
+    safe {
+        profile = await cache.get(userId);
+    }
+    return i"{$ widget $}: {$ profile $}";
+}
+
+struct WidgetSpec {
+    name: string;
+    userId: int;
+}
+
+let widgets = [
+    WidgetSpec(name = "header", userId = 11),
+    WidgetSpec(name = "feed", userId = 42),
+    WidgetSpec(name = "sidebar", userId = 11),
+    WidgetSpec(name = "ads", userId = 7),
+    WidgetSpec(name = "footer", userId = 42),
+];
+for (w in widgets) {
+    println(await renderWidget(w.name, w.userId));
+}
+println(i"backend calls: {$ backendCalls $}");
+@@@END
+
+@@@ROW 99101fc6-d1c3-504f-8a5b-b1c93cab8a58
+@@@LOUP_TOPIC exception hierarchies across await
+@@@CHECK run
+@@@INSTRUCTION
+I'm validating uploaded genome sample manifests in an async task. Some problems should be retried (the storage was busy), others must be reported to the lab (bad barcode). Explain how Loup's exception classes and `catch` clauses let one awaiting function treat those cases differently and robustly.
+@@@EXPLANATION
+Exceptions thrown in an async function come out of the `await`, and `catch` clauses select by class, so you can model failure kinds as a small hierarchy: `ManifestError` as the base, with `StorageBusy` and `BadBarcode` deriving from it (§2-1.1 for the propagation, §1-18.2 for user-defined exceptions, §1-18.5 for catch matching). The awaiting function catches the retryable subclass first and loops, catches the reportable subclass to produce a lab message, and lets anything else propagate. Ordering the clauses from specific to general is what makes it robust when new subclasses are added. The program validates three manifests, one hitting a busy store once and one with a bad barcode.
+@@@CODE
+@mode(host.scripted)
+
+class ManifestError : Exception {}
+class StorageBusy : ManifestError {}
+class BadBarcode : ManifestError {}
+
+var busyOnce: dict[string, bool] = {"M-002": true};
+
+async func checkManifest(id: string, barcode: string): Task[int] {
+    if (busyOnce.get(id) ?? false) {
+        busyOnce[id] = false;
+        throw StorageBusy(i"{$ id $}: object store busy");
+    }
+    if (not barcode.startsWith("GX")) {
+        throw BadBarcode(i"{$ id $}: barcode '{$ barcode $}' not a GX code");
+    }
+    return barcode.length();
+}
+
+async func validateWithPolicy(id: string, barcode: string): Task[string] {
+    var tries = 0;
+    while (tries < 3) {
+        tries = tries + 1;
+        try {
+            let n = await checkManifest(id, barcode);
+            return i"{$ id $} valid ({$ n $}-char barcode, try {$ tries $})";
+        } catch (StorageBusy as e) {
+            println(i"  retrying: {$ e.message $}");
+        } catch (BadBarcode as e) {
+            return i"REPORT TO LAB: {$ e.message $}";
+        }
+    }
+    return i"{$ id $} gave up after {$ tries $} tries";
+}
+
+println(await validateWithPolicy("M-001", "GX4471"));
+println(await validateWithPolicy("M-002", "GX9001"));
+println(await validateWithPolicy("M-003", "QQ1234"));
+@@@END
+
+@@@ROW a1ad22f3-828f-5cac-b724-aaba01d48538
+@@@LOUP_TOPIC try/finally cleanup in async functions
+@@@CHECK run
+@@@INSTRUCTION
+A cron-style job in production takes a distributed lease ("only one node runs the invoice sweep"), awaits the sweep, and must always give the lease back, even when the sweep throws. Explain concisely how cleanup works across `await` in Loup, with a lease that is released on both the success and the failure path.
+@@@EXPLANATION
+`try`/`finally` works across `await` exactly as in synchronous code: when the awaited sweep throws, the exception propagates out of the `await`, the `finally` block runs, and then the exception continues to the caller (§2-1.1). So the lease release goes in `finally`, and the success path needs no separate release call. Keeping the acquire immediately before the `try` makes the pairing easy to audit. The program runs the sweep twice: once succeeding, once failing on a bad invoice, and the lease is free afterwards in both cases.
+@@@CODE
+@mode(host.scripted)
+
+var leaseHolder: Option[string] = None;
+
+func acquireLease(node: string): void {
+    match leaseHolder {
+        Some(holder) => { throw RuntimeError(i"lease held by {$ holder $}"); }
+        None => { }
+    }
+    leaseHolder = Some(node);
+    println(i"  {$ node $} acquired lease");
+}
+
+func releaseLease(node: string): void {
+    leaseHolder = None;
+    println(i"  {$ node $} released lease");
+}
+
+async func sweep(invoices: list[int]): Task[int] {
+    var total = 0;
+    for (amount in invoices) {
+        if (amount < 0) {
+            throw ValueError(i"negative invoice {$ amount $}");
+        }
+        total = total + amount;
+    }
+    return total;
+}
+
+async func runSweep(node: string, invoices: list[int]): Task[int] {
+    acquireLease(node);
+    try {
+        return await sweep(invoices);
+    } finally {
+        releaseLease(node);
+    }
+}
+
+println(await runSweep("node-a", [120, 80, 45]));
+try {
+    await runSweep("node-b", [10, -5]);
+} catch (ValueError as e) {
+    println(i"sweep failed: {$ e.message $}");
+}
+println(i"lease free: {$ leaseHolder.is_none() $}");
+@@@END
+
+@@@ROW a98dded7-0ad3-5c47-9fde-d737aa5a3375
+@@@LOUP_TOPIC generic async helper functions
+@@@CHECK run
+@@@INSTRUCTION
+I'm writing a utilities package for other teams and want a single helper, `firstMatch`, that walks any list and returns the first element an async predicate accepts, whether the elements are hostnames, port numbers or structs. Explain how generics and `Task[T]` combine in Loup so the helper is extensible, and show it with two different element types.
+@@@EXPLANATION
+An async function can be generic like any other: `async func firstMatch[T](items: list[T], accept: fn(T): Task[bool]): Task[Option[T]]` works for every element type, and the predicate is any named async function whose type matches `fn(T): Task[bool]` (§2-1.1, §1-4.8 Generics). Returning `Option[T]` handles "nothing matched" without exceptions, and the helper awaits the predicate per element so it stops at the first hit. New callers extend it by writing a new predicate, never by editing the helper. The program uses it for reachable hostnames and for free ports.
+@@@CODE
+@mode(host.scripted)
+
+async func firstMatch[T](items: list[T], accept: fn(T): Task[bool]): Task[Option[T]] {
+    for (item in items) {
+        if (await accept(item)) {
+            return Some(item);
+        }
+    }
+    return None;
+}
+
+async func isReachable(host: string): Task[bool] {
+    return host.endsWith(".internal");
+}
+
+async func isFreePort(port: int): Task[bool] {
+    let taken = [8080, 8081, 9000];
+    return not taken.contains(port);
+}
+
+let host = await firstMatch(["db.example.com", "cache.internal", "queue.internal"], isReachable);
+match host {
+    Some(h) => println(i"first reachable host: {$ h $}"),
+    None => println("no host reachable"),
+}
+
+let port = await firstMatch([8080, 8081, 8082, 9000], isFreePort);
+println(i"first free port: {$ port ?? -1 $}");
+
+let none = await firstMatch(["a.example", "b.example"], isReachable);
+println(i"nothing reachable -> None: {$ none.is_none() $}");
+@@@END
+
+@@@ROW aadd9a93-d06d-5bb3-b34f-fdc3d859b05e
+@@@LOUP_TOPIC Sendable captures in spawnBlocking
+@@@CHECK run
+@@@HOST_SIDE the gateway is an embedded-Linux box running hosted Loup that collects the seismograph's channels; the sensor firmware is separate
+@@@INSTRUCTION
+On our seismograph's embedded-Linux gateway, filtering each channel's samples is CPU-heavy, so I hand it to `spawnBlocking` from async code. The calibration settings live in a class, and the compiler rejects my closure with `E_BLOCKING_CAPTURE`. Explain what makes a capture thread-safe in Loup and show how to restructure the calibration data so the parallel filtering compiles.
+@@@EXPLANATION
+A `spawnBlocking` closure may run on another thread, so every value it captures must be `Sendable` (§2-1.8.1, §2-1.9.3). Numbers, strings, collections of them, and structs and enums made of `Sendable` fields are `Sendable` automatically; an ordinary class instance is a shared mutable reference and is not, hence `E_BLOCKING_CAPTURE`. The fix is to carry calibration as a `struct` (a value copied into the closure) or to copy the needed fields into locals. The rejected form is shown as a comment; the program filters three channels with a struct capture.
+@@@CODE
+@mode(host.scripted)
+
+# Rejected (E_BLOCKING_CAPTURE): `cal` is a class instance.
+#   class Calibration { pub var gain: int = 3; }
+#   let cal = Calibration();
+#   spawnBlocking(func(): int { return filter(samples, cal.gain); })
+
+struct Calibration {
+    gain: int;
+    offset: int;
+}
+
+func lowPass(samples: list[int], cal: Calibration): list[int] {
+    var out: list[int] = [];
+    var prev = samples[0];
+    for (s in samples) {
+        let smoothed = (prev + s) / 2;
+        out.push(smoothed * cal.gain + cal.offset);
+        prev = s;
+    }
+    return out;
+}
+
+async func filterChannels(channels: list[list[int]], cal: Calibration): Task[void] {
+    var pending: list[Task[list[int]]] = [];
+    for (ch in channels) {
+        pending.push(spawnBlocking(func(): list[int] { return lowPass(ch, cal); }));
+    }
+    var idx = 0;
+    for (t in pending) {
+        println(i"channel {$ idx $}: {$ await t $}");
+        idx = idx + 1;
+    }
+}
+
+await filterChannels([[4, 8, 6], [10, 0, 10], [1, 1, 3]], Calibration(gain = 2, offset = -1));
+@@@END
+
+@@@ROW b73d2f3a-2409-5fa0-a5e8-0097b2e63923
+@@@LOUP_TOPIC async generators holding loop state
+@@@CHECK run
+@@@LIB_NAME kiln
+@@@INSTRUCTION
+Explain with a concise example how an async generator keeps its own state between yields. Use a ceramic kiln controller that ramps 150°C per step from 20°C up to a 1000°C hold temperature and then emits two hold steps.
+@@@EXPLANATION
+An `async gen func` keeps its locals alive across `yield`: each time the consumer asks for the next value, the body continues right after the previous `yield` with the same variables (§2-1.4). That lets the ramp be written as one ordinary loop with a `temp` variable, instead of a state machine with a stored phase and index. The firing profile itself is controller data, so it is a `const` `FiringProfile` struct in a `@mode(portable)` library, `kiln`, which the controller firmware compiles in as well (§1-2.4.7); the async generator is the host-side scheduler that walks the profile, and the consumer just prints each setpoint with `for await`. The program emits the ramp, stops ramping once the next step would pass the hold temperature, and then emits the hold temperature twice.
+@@@LIB
+@mode(portable)
+
+pub struct FiringProfile {
+    pub let startC: int;
+    pub let holdC: int;
+    pub let rampC: int;
+    pub let holdSteps: int;
+
+    pub func isRamping(tempC: int): bool {
+        return tempC < this.holdC;
+    }
+}
+
+pub const BISQUE: FiringProfile = FiringProfile(startC = 20, holdC = 1000, rampC = 150, holdSteps = 2);
+@@@CODE
+@mode(host.scripted)
+
+from kiln import (FiringProfile, BISQUE);
+
+async gen func kilnProfile(p: FiringProfile): AsyncIterable[int] {
+    var temp = p.startC;
+    while (p.isRamping(temp)) {
+        yield temp;
+        temp = temp + p.rampC;
+    }
+    var held = 0;
+    while (held < p.holdSteps) {
+        yield p.holdC;
+        held = held + 1;
+    }
+}
+
+async func fire(): Task[void] {
+    var step = 0;
+    for await (setpoint in kilnProfile(BISQUE)) {
+        println(i"step {$ step $}: setpoint {$ setpoint $} C");
+        step = step + 1;
+    }
+}
+
+await fire();
+@@@END
+
+@@@ROW cd55b0c4-2815-5005-b6f7-9600fe7a2cf5
+@@@LOUP_TOPIC errors raised inside async generators
+@@@CHECK run
+@@@INSTRUCTION
+My packet-capture reader is an async generator, and it throws when it hits a truncated frame halfway through the file. Where is that exception supposed to show up for the code doing `for await`, and how do I handle it imperatively so the frames already read are kept?
+@@@EXPLANATION
+An exception that escapes an `async gen func` body propagates to the code that resumed it, the `for await` step that asked for the next value (§1-18.4), so a `try` around the loop would catch it, but only if the frames read so far were already stored outside the loop. The more robust imperative design is to make the failure a value: the generator yields a `CaptureItem` enum that is either a `Frame` or a `Truncated` marker and then stops, and the consumer matches on it, keeps the good frames and reports where it stopped. This keeps "what went wrong" explicit in the data and makes the stopping point part of the stream's type. The program reads two good frames, meets a truncated third, and keeps the two.
+@@@CODE
+@mode(host.scripted)
+
+enum CaptureItem {
+    Frame(list[int]),
+    Truncated(string),
+}
+
+let CAPTURE: list[list[int]] = [[64, 1, 2, 3], [60, 9, 9], [1500], [70, 4]];
+
+async gen func frames(capture: list[list[int]]): AsyncIterable[CaptureItem] {
+    var offset = 0;
+    for (f in capture) {
+        if (f.length() < 2) {
+            yield CaptureItem.Truncated(i"frame at offset {$ offset $} declares {$ f[0] $} bytes but has no body");
+            break;
+        }
+        yield CaptureItem.Frame(f);
+        offset = offset + f[0];
+    }
+}
+
+async func readCapture(): Task[list[list[int]]] {
+    var kept: list[list[int]] = [];
+    for await (item in frames(CAPTURE)) {
+        match item {
+            CaptureItem.Frame(f) => {
+                println(i"frame len={$ f[0] $} body={$ f.slice(1, f.length()) $}");
+                kept.push(f);
+            },
+            CaptureItem.Truncated(why) => println(i"stopped: {$ why $}"),
+        }
+    }
+    return kept;
+}
+
+let got = await readCapture();
+println(i"kept {$ got.length() $} frames");
+@@@END
+
+@@@ROW d08ac262-cb09-5ab2-99a6-5e96ee3e4314
+@@@LOUP_TOPIC atomic {} for task-safe rate limiting
+@@@CHECK run
+@@@INSTRUCTION
+Design question: our public API server needs a token-bucket rate limiter per API key that many async handlers consult. I want to be sure no two handlers can both see "1 token left" and both spend it. How does Loup let me design that safely without a lock, and what exactly does the compiler enforce?
+@@@EXPLANATION
+The spending decision (refill, check, decrement) goes in an `atomic {}` block. The compiler enforces that the block contains no suspension point: no `await` (`E_ATOMIC_AWAIT`) and no call to an async function, awaited or not (§2-1.7). Since tasks on Loup's event loop can only switch at suspension points, nothing can interleave between check and decrement, so two handlers cannot spend the same token. Anything that needs to wait, like logging the rejection, happens after the block. This protects tasks on one event loop; if OS threads also touched the bucket you would use an `Atomic` or `Mutex` instead. The program sends six requests against a three-token bucket.
+@@@CODE
+@mode(host.scripted)
+
+var tokens: dict[string, int] = {"key-alpha": 3};
+var lastRefillTick: dict[string, int] = {"key-alpha": 0};
+let REFILL_EVERY = 4;
+
+async func logRejection(key: string, tick: int): Task[void] {
+    println(i"  429 for {$ key $} at tick {$ tick $}");
+}
+
+async func handle(key: string, tick: int): Task[bool] {
+    var allowed = false;
+    atomic {
+        let last = lastRefillTick.get(key) ?? 0;
+        if (tick - last >= REFILL_EVERY) {
+            tokens[key] = 3;
+            lastRefillTick[key] = tick;
+        }
+        let left = tokens.get(key) ?? 0;
+        if (left > 0) {
+            tokens[key] = left - 1;
+            allowed = true;
+        }
+    }
+    if (not allowed) {
+        await logRejection(key, tick);
+    }
+    return allowed;
+}
+
+for (tick in [1, 1, 2, 2, 3, 5]) {
+    let ok = await handle("key-alpha", tick);
+    println(i"tick {$ tick $}: {$ if (ok) { "200" } else { "429" } $}");
+}
+@@@END
+
+@@@ROW e1c4aecf-4b02-5027-ad5e-6540aa389151
+@@@LOUP_TOPIC synchronous helpers inside async code
+@@@CHECK run
+@@@INSTRUCTION
+Is there any overhead in calling ordinary functions from async code? I'm writing an IBAN-validation package whose checksum logic is pure math, and I'd like both synchronous scripts and async web handlers to use it. Explain the calling rules between sync and async functions and show both kinds of caller.
+@@@EXPLANATION
+Calling a synchronous `func` from an `async func` is an ordinary call: no task is created and nothing is awaited, so pure validation logic costs exactly what it costs anywhere else (§2-1.1). The reverse direction is the restricted one: a synchronous function cannot `await`, so it cannot use an async function's result. That is why validation packages should keep their core synchronous and, if needed, add a thin async wrapper for callers that also fetch data. The program validates IBANs from a plain loop and from an async handler that first "loads" the IBAN.
+@@@CODE
+@mode(host.scripted)
+
+func ibanChecksumOk(iban: string): bool {
+    let compact = iban.replace(" ", "");
+    let rearranged = compact.slice(4, compact.length()) + compact.slice(0, 4);
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    var remainder = 0;
+    for (ch in rearranged.chars()) {
+        let value = alphabet.indexOf(ch);
+        if (value < 10) {
+            remainder = (remainder * 10 + value) % 97;
+        } else {
+            remainder = (remainder * 100 + value) % 97;
+        }
+    }
+    return remainder == 1;
+}
+
+# Synchronous caller: a batch script.
+for (iban in ["GB82 WEST 1234 5698 7654 32", "GB82 WEST 1234 5698 7654 33"]) {
+    println(i"batch: {$ iban $} -> {$ ibanChecksumOk(iban) $}");
+}
+
+# Async caller: a handler that waits for data, then calls the same sync function.
+async func loadIban(accountId: int): Task[string] {
+    return "DE89 3704 0044 0532 0130 00";
+}
+
+async func handlePayout(accountId: int): Task[string] {
+    let iban = await loadIban(accountId);
+    if (not ibanChecksumOk(iban)) {
+        return i"account {$ accountId $}: invalid IBAN";
+    }
+    return i"account {$ accountId $}: payout to {$ iban $} accepted";
+}
+
+println(await handlePayout(5521));
+@@@END
+
+@@@ROW e1cb683c-bd27-57a5-a6fa-1d04746cec4f
+@@@LOUP_TOPIC synchronized class shared by tasks and blocking-pool threads
+@@@CHECK run
+@@@INSTRUCTION
+A compliance requirement says every login attempt on our identity server is written to one append-only audit trail, and both async request handlers and `spawnBlocking` password-hashing jobs write to it. Teach me how a `synchronized` class makes those concurrent appends safe, and why an ordinary class wouldn't be allowed.
+@@@EXPLANATION
+A `synchronized class` takes a per-instance lock around every `modifier` method, so each append (and the read, which is also declared `modifier` so it takes the lock too) happens under the lock and appends from different threads cannot interleave halfway. Declaring it `implements Sendable` lets it be captured by `spawnBlocking` closures, which only accept `Sendable` captures (§2-1.8.1); an ordinary class with a `var` list would be rejected with `E_BLOCKING_CAPTURE`. The async handlers share the same instance directly. The program logs three login attempts, with the hash step running in blocking jobs that append their own entries.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class AuditTrail implements Sendable {
+    var entries: list[string] = [];
+    var seq: int = 0;
+
+    pub modifier func append(event: string): void {
+        this.seq = this.seq + 1;
+        this.entries.push(i"#{$ this.seq $} {$ event $}");
+    }
+
+    pub modifier func dump(): list[string] {
+        return this.entries;
+    }
+}
+
+func slowHash(password: string): int {
+    var h = 7;
+    for (i in 0..password.length()) {
+        h = (h * 131 + password.byteAt(i) * 17) % 100003;
+    }
+    return h;
+}
+
+async func login(trailRef: AuditTrail, user: string, password: string): Task[bool] {
+    trailRef.append(i"attempt user={$ user $}");
+    let hash = await spawnBlocking(func(): int {
+        let h = slowHash(password);
+        trailRef.append(i"hashed for {$ user $}");
+        return h;
+    });
+    let ok = hash % 2 == 0;
+    trailRef.append(i"result user={$ user $} ok={$ ok $}");
+    return ok;
+}
+
+let trail = AuditTrail();
+for (pair in [["ana", "s3cret!"], ["bo", "pw"], ["ana", "s3cret?"]]) {
+    await login(trail, pair[0], pair[1]);
+}
+for (e in trail.dump()) {
+    println(e);
+}
+@@@END
+
+@@@ROW eeadaaed-1bd1-5305-b53b-5754ef6e5f5b
+@@@LOUP_TOPIC Atomic[int] sequence numbers across threads
+@@@CHECK run
+@@@INSTRUCTION
+In a stock-exchange matching engine prototype, orders arrive on several threads and each must get a unique sequence number that defines its priority. Explain how an `Atomic[int]` hands out those numbers safely without a lock, and show threads submitting orders.
+@@@EXPLANATION
+`Atomic[int].fetchAdd(1)` reads the current value and increments it as one indivisible operation, returning the old value, so two threads can never receive the same number even when they call it at the same instant (§2-1.8.2). No lock is taken, which keeps the hot path cheap. The atomic is `Sendable`, so thread closures may capture it, and each thread returns its stamped orders through `join()`, which avoids sharing a list. The program has three gateway threads stamp their orders and then sorts all orders by sequence number to show the numbers are unique and gap-free.
+@@@CODE
+@mode(host.scripted)
+
+let sequence = Atomic.new(1);
+
+struct Order {
+    seq: int;
+    gateway: string;
+    side: string;
+    qty: int;
+}
+
+func stampAll(gateway: string, raw: list[list[string]]): list[Order] {
+    var out: list[Order] = [];
+    for (r in raw) {
+        let n = sequence.fetchAdd(1);
+        out.push(Order(seq = n, gateway = gateway, side = r[0], qty = int(r[1])));
+    }
+    return out;
+}
+
+let feeds: dict[string, list[list[string]]] = {
+    "FIX-1": [["BUY", "100"], ["SELL", "40"]],
+    "FIX-2": [["BUY", "5"]],
+    "WEB": [["SELL", "250"], ["BUY", "60"], ["BUY", "10"]],
+};
+
+var handles: list[ThreadHandle[list[Order]]] = [];
+for (gw in feeds.keys()) {
+    let raw = feeds[gw];
+    handles.push(Thread.spawnWith(func(): list[Order] { return stampAll(gw, raw); }));
+}
+var book: list[Order] = [];
+for (h in handles) {
+    for (o in h.join()) {
+        book.push(o);
+    }
+}
+book.sort(func(a: Order, b: Order) => a.seq - b.seq);
+for (o in book) {
+    println(i"#{$ o.seq $} {$ o.gateway $} {$ o.side $} {$ o.qty $}");
+}
+println(i"next sequence: {$ sequence.load() $}");
+@@@END
+
+@@@ROW fc721407-5e31-5c4c-86bf-910fa4cf24a7
+@@@LOUP_TOPIC await group placement rules for spawn
+@@@CHECK run
+@@@INSTRUCTION
+I'm reviewing a patch where someone calls `sendReminder(user, ch)` for each channel inside a plain `for` loop in an async function and never awaits the returned tasks, so the function returns immediately. Our team rule is that child tasks belong in an `await group`. Explain why that rule makes managing child tasks safer, and show what the patch should look like for a fixed list of three reminder channels and for a list known only at run time.
+@@@EXPLANATION
+A task that is started and never awaited has no owner: the function can return while it is still running, and if it throws, nobody receives the exception (§2-1.1). The safety reason is ownership of children: a task spawned in a group cannot outlive the block, so the function cannot return while reminders are still being sent, and a failing child surfaces as the group's exception instead of vanishing. For a fixed set of channels the patch spawns each inside one group (§2-1.2); for a list known only at run time it keeps every task in a `list[Task[void]]` and awaits each before returning. The fire-and-forget version from the patch is shown as a comment.
+@@@CODE
+@mode(host.scripted)
+
+# The patch under review: tasks started, never awaited.
+#   async func remindAll(user: string): Task[void] {
+#       for (ch in ["email", "sms", "push"]) {
+#           sendReminder(user, ch);
+#       }
+#   }
+
+async func sendReminder(user: string, channel: string): Task[void] {
+    println(i"  reminder to {$ user $} via {$ channel $}");
+}
+
+async func remindAll(user: string): Task[void] {
+    await group {
+        spawn sendReminder(user, "email");
+        spawn sendReminder(user, "sms");
+        spawn sendReminder(user, "push");
+    }
+    println(i"all reminders for {$ user $} delivered");
+}
+
+async func remindList(user: string, channels: list[string]): Task[void] {
+    var pending: list[Task[void]] = [];
+    for (ch in channels) {
+        pending.push(sendReminder(user, ch));
+    }
+    for (t in pending) {
+        await t;
+    }
+    println(i"{$ channels.length() $} dynamic reminders for {$ user $} delivered");
+}
+
+await remindAll("dr.okafor");
+await remindList("nurse.lee", ["pager", "email"]);
+@@@END
+
+@@@ROW 0c86d8ce-36b7-5f11-8dc3-62453d4bf3bc
+@@@LOUP_TOPIC structured concurrency with await group
+@@@CHECK run
+@@@INSTRUCTION
+How does Loup's `await group` help a build tool express "compile these modules in parallel, then link" declaratively instead of hand-tracking which jobs are still running? Use a small compiler driver with three independent modules per stage and a final link step.
+@@@EXPLANATION
+The group block is a declaration of the dependency structure: everything spawned inside it may run side by side, and the statement after the block depends on all of it (§2-1.2). The driver therefore needs no counters, join lists or "still running" flags; the shape of the code is the shape of the build graph, and a compile error in any module ends the stage with that error. This is the declarative benefit: correctness of ordering follows from the block structure rather than from bookkeeping. The program compiles two stages and links.
+@@@CODE
+@mode(host.scripted)
+
+synchronized class Objects implements Sendable {
+    var files: list[string] = [];
+    pub modifier func add(f: string): void {
+        this.files.push(f);
+    }
+    pub modifier func all(): list[string] {
+        return this.files;
+    }
+}
+
+async func compileModule(objs: Objects, name: string): Task[void] {
+    println(i"  cc {$ name $}.loup");
+    objs.add(i"{$ name $}.o");
+}
+
+async func build(): Task[void] {
+    let objs = Objects();
+    println("stage 1: runtime");
+    await group {
+        spawn compileModule(objs, "alloc");
+        spawn compileModule(objs, "strings");
+        spawn compileModule(objs, "io");
+    }
+    println("stage 2: app");
+    await group {
+        spawn compileModule(objs, "parser");
+        spawn compileModule(objs, "checker");
+        spawn compileModule(objs, "main");
+    }
+    println(i"link app <- {$ objs.all().join(" ") $}");
+}
+
+await build();
+@@@END
+
+@@@ROW 0f6cb8cc-c3f9-5bf0-83f3-6d9c4118fa5d
+@@@LOUP_TOPIC async wrappers over synchronous package code
+@@@CHECK run
+@@@INSTRUCTION
+Our Markdown-rendering package is synchronous and widely used. We want to add an async entry point for web servers without forking the logic. How does wrapping the existing function in Loup serve maintainability, and which primitive should the wrapper use so a large document doesn't block other requests?
+@@@EXPLANATION
+The maintainable shape is one synchronous implementation and a thin async wrapper: `async func renderAsync(md): Task[string]` that awaits `spawnBlocking(func() => render(md))`. All behaviour, fixes and tests stay in `render`; the wrapper only changes how callers wait (§2-1.9.3). `spawnBlocking` moves the CPU work to the blocking pool, so a long document does not stall the event loop, and the captured `string` is `Sendable`. Sync callers keep calling `render` directly. The program renders the same document both ways and checks that the outputs are identical.
+@@@CODE
+@mode(host.scripted)
+
+func render(md: string): string {
+    var html: list[string] = [];
+    for (line in md.split("\n")) {
+        if (line.startsWith("# ")) {
+            html.push(i"<h1>{$ line.slice(2, line.length()) $}</h1>");
+        } else if (line.startsWith("- ")) {
+            html.push(i"<li>{$ line.slice(2, line.length()) $}</li>");
+        } else if (line.length() > 0) {
+            html.push(i"<p>{$ line $}</p>");
+        }
+    }
+    return html.join("");
+}
+
+pub async func renderAsync(md: string): Task[string] {
+    return await spawnBlocking(func(): string { return render(md); });
+}
+
+let doc = "# Release notes\nFaster startup.\n- fixed crash\n- new flag";
+let direct = render(doc);
+let viaAsync = await renderAsync(doc);
+println(direct);
+println(i"async wrapper matches: {$ direct == viaAsync $}");
+@@@END
+
+@@@ROW 2b02b8b8-63ce-568c-880b-768b0c3de949
+@@@LOUP_TOPIC spawnBlocking with pluggable Sendable work functions
+@@@CHECK run
+@@@INSTRUCTION
+We're building an image-processing service where plugins contribute filters (grayscale, invert, threshold). How do Loup's `spawnBlocking` and its `Sendable` capture rule make it possible to add filters later and still run them across worker threads safely? Implement the filter chain over a 4-pixel strip.
+@@@EXPLANATION
+Each plugin contributes a plain function value of type `fn(list[int]): list[int]`, and the service runs every filter step with `spawnBlocking`, which sends the work to the blocking thread pool and returns an awaitable task (§2-1.9.3). The capture rule (§2-1.8.1) is what keeps this safe as plugins are added: a filter can only see the `Sendable` values it is handed (here the pixel list), never a shared mutable object, so a new filter cannot introduce a data race. Adding a filter is one more entry in the registry. The program applies three registered filters in order to a pixel strip.
+@@@CODE
+@mode(host.scripted)
+
+func grayscale(px: list[int]): list[int] {
+    return px.map(func(p: int) => (p / 3) * 3);
+}
+
+func invert(px: list[int]): list[int] {
+    return px.map(func(p: int) => 255 - p);
+}
+
+func threshold(px: list[int]): list[int] {
+    return px.map(func(p: int) => if (p > 128) { 255 } else { 0 });
+}
+
+async func applyChain(
+    pixels: list[int],
+    names: list[string],
+    registry: dict[string, fn(list[int]): list[int]]
+): Task[list[int]] {
+    var current = pixels;
+    for (name in names) {
+        let filter = registry[name];
+        let input = current;
+        current = await spawnBlocking(func(): list[int] { return filter(input); });
+        println(i"  after {$ name $}: {$ current $}");
+    }
+    return current;
+}
+
+let registry: dict[string, fn(list[int]): list[int]] = {};
+registry["grayscale"] = grayscale;
+registry["invert"] = invert;
+registry["threshold"] = threshold;
+
+let out = await applyChain([12, 200, 130, 77], ["grayscale", "invert", "threshold"], registry);
+println(i"final strip: {$ out $}");
+@@@END
+
+@@@ROW 2bbc1d2d-23ee-548e-b7aa-e970751d1bcc
+@@@LOUP_TOPIC atomic {} as a compile-time-only guarantee
+@@@CHECK run
+@@@INSTRUCTION
+How can an `atomic {}` block protect a concert-seat booking against double sales and still cost nothing at run time? I'd like to understand what is checked at compile time versus what happens when the booking code actually executes.
+@@@EXPLANATION
+`atomic {}` is purely a compile-time rule: the compiler rejects any `await` (`E_ATOMIC_AWAIT`) or async-function call inside it (§2-1.7). Because a Loup task can only lose control at a suspension point, a block that contains none runs start to finish without any other task observing it halfway, so the check-then-book sequence cannot be split. At run time the block is just its statements: no lock, no flag, no extra instructions. That is the zero-cost part; the price is that you must move every wait outside the block, as the confirmation email is here. The guarantee covers tasks on one event loop, not OS threads. The program sells the last two seats to three buyers.
+@@@CODE
+@mode(host.scripted)
+
+let SEATS = ["R12-5", "R12-6"];
+var owner: dict[string, string] = {};
+
+async func emailTicket(buyer: string, seat: string): Task[void] {
+    println(i"  emailed {$ buyer $} ticket for {$ seat $}");
+}
+
+async func book(buyer: string): Task[string] {
+    var assigned: Option[string] = None;
+    atomic {
+        for (seat in SEATS) {
+            if (assigned.is_none() and owner.get(seat).is_none()) {
+                owner[seat] = buyer;
+                assigned = Some(seat);
+            }
+        }
+    }
+    match assigned {
+        Some(seat) => {
+            await emailTicket(buyer, seat);
+            return i"{$ buyer $}: got {$ seat $}";
+        }
+        None => { return i"{$ buyer $}: sold out"; }
+    }
+}
+
+for (buyer in ["mira", "theo", "jun"]) {
+    println(await book(buyer));
+}
+@@@END
+
+@@@ROW 2c0667b6-0567-5249-8a50-d9f5d4301147
+@@@LOUP_TOPIC streaming aggregation with async generators
+@@@CHECK bootstrap-run
+@@@INSTRUCTION
+Our smart-meter billing job currently builds a list of every household's hourly readings before summing them, and in production it runs out of memory at month end. How do Loup async generators help refactor this into a constant-memory running aggregation? Show the refactored job computing total kWh and the peak hour.
+@@@EXPLANATION
+With an `async gen func` producing readings one at a time and the billing job consuming them with `for await`, the job only keeps its running totals (sum and peak) rather than the full list, so memory stays constant as the number of readings grows (§2-1.4). The generator resumes only when the job asks for the next reading, so each traced read is one step of the loop. The aggregation code also gets simpler: no intermediate list, no second pass.
+@@@CODE
+@mode(host.scripted)
+
+async gen func hourlyReadings(household: string, hours: int): AsyncIterable[int] {
+    var h = 0;
+    while (h < hours) {
+        let kwh = (h * 13 + household.length() * 7) % 9 + 1;
+        println(i"  read hour {$ h $}: {$ kwh $} kWh");
+        yield kwh;
+        h = h + 1;
+    }
+}
+
+async func bill(household: string): Task[void] {
+    var total = 0;
+    var peak = 0;
+    var peakHour = 0;
+    var hour = 0;
+    for await (kwh in hourlyReadings(household, 6)) {
+        total = total + kwh;
+        if (kwh > peak) {
+            peak = kwh;
+            peakHour = hour;
+        }
+        hour = hour + 1;
+    }
+    println(i"{$ household $}: {$ total $} kWh, peak {$ peak $} kWh at hour {$ peakHour $}");
+}
+
+await bill("flat-7b");
+@@@END
+
+@@@ROW 2e0ac0e0-f72a-500d-82e6-f7f504806c1f
+@@@LOUP_TOPIC declarative failure handling with await group
+@@@CHECK run
+@@@INSTRUCTION
+Explain how structured concurrency in Loup makes error handling declarative when designing an async travel-booking task that books a flight, a hotel and a car together: if any booking fails, the trip is not confirmed and the successful bookings get rolled back.
+@@@EXPLANATION
+Putting the three bookings in one `await group` declares that they succeed or fail as a unit: if any child throws, the group ends and rethrows that exception (§2-1.2), so the confirmation line after the block runs only when all three succeeded. The `catch` around the group is the one place that handles failure, and it rolls back whatever was booked, using a record the children fill in. No per-booking flags or nested callbacks are needed. The program books a trip that succeeds and one where the hotel is full.
+@@@CODE
+@mode(host.scripted)
+
+class BookingFailed : Exception {}
+
+synchronized class Booked implements Sendable {
+    var items: list[string] = [];
+    pub modifier func add(item: string): void {
+        this.items.push(item);
+    }
+    pub modifier func all(): list[string] {
+        return this.items;
+    }
+}
+
+async func bookFlight(b: Booked, city: string): Task[void] {
+    b.add(i"flight to {$ city $}");
+}
+
+async func bookHotel(b: Booked, city: string): Task[void] {
+    if (city == "Reykjavik") {
+        throw BookingFailed("no hotel rooms in Reykjavik");
+    }
+    b.add(i"hotel in {$ city $}");
+}
+
+async func bookCar(b: Booked, city: string): Task[void] {
+    b.add(i"car in {$ city $}");
+}
+
+async func bookTrip(city: string): Task[void] {
+    let booked = Booked();
+    try {
+        await group {
+            spawn bookFlight(booked, city);
+            spawn bookHotel(booked, city);
+            spawn bookCar(booked, city);
+        }
+        println(i"trip to {$ city $} confirmed: {$ booked.all() $}");
+    } catch (BookingFailed as e) {
+        println(i"trip to {$ city $} failed: {$ e.message $}");
+        for (item in booked.all()) {
+            println(i"  rolled back {$ item $}");
+        }
+    }
+}
+
+await bookTrip("Lisbon");
+await bookTrip("Reykjavik");
+@@@END
+
+@@@ROW 2f0b3137-21ac-5048-8bb6-95296f29f815
+@@@LOUP_TOPIC top-level await in CLI scripts
+@@@CHECK run
+@@@INSTRUCTION
+Writing quick CLI tools elsewhere, I always need a `main` wrapper that starts an event loop before I can call async code. How does Loup let an imperative CLI script just call and await things line by line? Show a small `ping-all` tool that checks four service health endpoints and prints a summary.
+@@@EXPLANATION
+A Loup entry script can `await` at its top level (§2-1.1): the runtime already owns the event loop, so the script reads as a plain imperative sequence of statements, with awaits where it waits. Async helpers are declared with `async func` and called like any function; there is no runtime handle to create or pass around. An `async func main` is still useful when you need `await group` or `for await`, which must be inside an async function, but a simple tool does not need it. The program pings four endpoints and prints a summary line.
+@@@CODE
+@mode(host.scripted)
+
+async func ping(endpoint: string): Task[int] {
+    if (endpoint.contains("legacy")) {
+        return 503;
+    }
+    return 200;
+}
+
+let endpoints = ["auth/health", "orders/health", "legacy-billing/health", "search/health"];
+var up = 0;
+for (e in endpoints) {
+    let status = await ping(e);
+    let mark = if (status == 200) { "UP  " } else { "DOWN" };
+    println(i"{$ mark $} {$ e $} ({$ status $})");
+    if (status == 200) {
+        up = up + 1;
+    }
+}
+println(i"{$ up $}/{$ endpoints.length() $} services healthy");
+@@@END
+
+@@@ROW 30f38d41-2728-568c-aa07-5f6c8c4be18b
+@@@LOUP_TOPIC OS threads instead of async on native targets
+@@@CHECK run
+@@@EXT lphc
+@@@LIB_NAME vibration
+@@@INSTRUCTION
+For a vibration-monitoring box built as a native binary, we want two sensor channels filtered in parallel with as little runtime overhead as possible. Does Loup's async support help here, or is there a better design for native code? Please show the design.
+@@@EXPLANATION
+Async tasks are cooperative and switch only at `await` points (§2-1.1), which suits waiting on I/O; CPU-bound filtering has nothing to wait for, so tasks add bookkeeping without adding parallelism. The performant native design is OS threads: `Thread.spawnWith` runs each channel's filter on a real OS thread in a native binary, and `join()` collects the results (§2-1.8.3). The filter arithmetic is a `@mode(portable)` library, `vibration`, whose `RmsAccumulator` struct takes one sample at a time, so the same source also builds for a freestanding sensor front end (§1-2.4.7); the native program owns the sample lists and the threads. Captures are plain `list[int]` values, which are `Sendable`, so no locks are needed; each thread returns its own result. Native files also have no top-level statements, so the work lives in `main()`.
+@@@LIB
+@mode(portable)
+
+pub struct RmsAccumulator {
+    pub let sumSq: int;
+    pub let count: int;
+
+    pub static func empty(): RmsAccumulator {
+        return RmsAccumulator(sumSq = 0, count = 0);
+    }
+
+    pub func add(sample: int): RmsAccumulator {
+        return RmsAccumulator(sumSq = this.sumSq + sample * sample, count = this.count + 1);
+    }
+
+    pub func rms(): int {
+        let mean = this.sumSq / this.count;
+        var root = 0;
+        while ((root + 1) * (root + 1) <= mean) {
+            root = root + 1;
+        }
+        return root;
+    }
+}
+@@@CODE
+@mode(host.native)
+
+from vibration import (RmsAccumulator);
+
+func rms(samples: list[int]): int {
+    var acc = RmsAccumulator.empty();
+    for (s in samples) {
+        acc = acc.add(s);
+    }
+    let result = acc.rms();
+    return result;
+}
+
+func main(): void {
+    let axisX = [3, -4, 5, -6, 2, 0, 7, -1];
+    let axisY = [10, -12, 9, -11, 8, -10, 12, -9];
+    let tx = Thread.spawnWith(func(): int { return rms(axisX); });
+    let ty = Thread.spawnWith(func(): int { return rms(axisY); });
+    let x = tx.join();
+    let y = ty.join();
+    println(i"rms x={$ x $} y={$ y $}");
+    if (y > 8) {
+        println("alarm: y-axis vibration above limit");
+    }
+}
+@@@END
