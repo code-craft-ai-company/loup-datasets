@@ -1,0 +1,1093 @@
+@@@ROW hn-own-01-v1
+@@@ITEM HN-OWN-01
+@@@CHECK run
+@@@INSTRUCTION
+Explain how class instances are shared in a native Loup program. In our web back end, two services hold the same feature-flag object; if one flips a flag, does the other see it? And how is that different from a struct?
+@@@EXPLANATION
+A class instance is a reference type: `let flags = FeatureFlags();` creates one object, and handing it to both services gives each a reference to that same object, so a flip made through one is seen through the other. In a native binary the object is reference-counted (ARC): each new reference is a retain, each dropped one a release, and the object is freed when the count reaches zero, with no garbage collector. A struct is a value, so `Limits` handed to two places is two independent copies; changing one copy changes nothing else. Changing the shared object goes through a `modifier` method inside `safe { }`, which keeps every mutation of shared state visible in the source.
+@@@FILE flags.lphc
+@mode(host.native)
+
+class FeatureFlags {
+    var enabled: set[string] = {};
+
+    pub modifier func turnOn(name: string): void {
+        this.enabled.add(name);
+    }
+
+    pub func isOn(name: string): bool {
+        return this.enabled.contains(name);
+    }
+}
+
+struct Limits {
+    var rps: int;
+}
+
+class Service {
+    pub let name: string;
+    pub let flags: FeatureFlags;
+    pub var limits: Limits;
+
+    new(name: string, flags: FeatureFlags, limits: Limits) {
+        this.name = name;
+        this.flags = flags;
+        this.limits = limits;
+    }
+}
+
+func main(): int {
+    let flags = FeatureFlags();
+    let limits = Limits(rps = 100);
+    let api = Service("api", flags, limits);
+    let billing = Service("billing", flags, limits);
+    safe {
+        api.flags.turnOn("new-checkout");
+        api.limits.rps = 500;
+    }
+    println(i"billing sees new-checkout: {$ billing.flags.isOn("new-checkout") $}");
+    println(i"api rps={$ api.limits.rps $} billing rps={$ billing.limits.rps $}");
+    println(api.flags == billing.flags);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-01-v2
+@@@ITEM HN-OWN-01
+@@@CHECK run
+@@@INSTRUCTION
+Our org-chart service models `Employee` with a `manager` field and a `reports` list. The memory of the native binary keeps growing, and I added a `finalize()` that prints, but it never prints for managers and their reports. What's wrong?
+@@@EXPLANATION
+A manager holds its reports strongly and each report holds its manager strongly, so the objects keep each other's reference counts above zero forever: under ARC a reference cycle is never freed, and `finalize()` never runs. The fix is to make the back pointer `weak`: a `weak var manager: Employee?` does not count as an owner, so when the last outside reference goes the manager is freed, and then the reports. The program builds the same two-person team both ways; only the weak version prints its `free` lines when `buildTeam` returns. Rule of thumb: ownership flows one way (parent to child), and every pointer back up is `weak`.
+@@@FILE orgchart.lphc
+@mode(host.native)
+
+class Employee {
+    pub let name: string;
+    pub var reports: list[Employee] = [];
+    pub var boss: Employee? = None;
+    pub weak var manager: Employee?;
+
+    new(name: string) {
+        this.name = name;
+        this.manager = None;
+    }
+
+    func finalize(): void {
+        println(i"free {$ this.name $}");
+    }
+}
+
+func buildTeam(useWeak: bool): void {
+    let lead = Employee(if (useWeak) { "Ines" } else { "Omar" });
+    let dev = Employee(if (useWeak) { "Kai" } else { "Lea" });
+    safe {
+        lead.reports.push(dev);
+        if (useWeak) {
+            dev.manager = Some(lead);
+        } else {
+            dev.boss = Some(lead);
+        }
+    }
+    println(i"built team of {$ lead.name $}");
+}
+
+func main(): int {
+    buildTeam(false);
+    println("-- strong back pointer done");
+    buildTeam(true);
+    println("-- weak back pointer done");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-01-v3
+@@@ITEM HN-OWN-01
+@@@CHECK run
+@@@INSTRUCTION
+Implement a small LRU cache for decoded map tiles as a doubly linked list of class nodes plus a dict for lookup. Native program. Make sure the list doesn't leak through its prev pointers.
+@@@EXPLANATION
+Each `Node` owns the next node through a strong `next` field and points back with a `weak var prev`, so the chain has a single direction of ownership and no reference cycle; dropping the cache frees every node. The `dict[string, Node]` holds a second strong reference to each node for O(1) lookup, which is fine because it points into the list, not back from it. `touch` unlinks a node and moves it to the front, and eviction drops the tail from both the list and the dict. The helpers that rewire a node declare it `edits n: Node` and are called as `unlink(edits: n)`, and node fields are assigned inside `safe { }`: Loup makes every change to a shared object visible at the declaration and at the call.
+@@@FILE lru.lphc
+@mode(host.native)
+
+class Node {
+    pub let key: string;
+    pub var next: Node? = None;
+    pub weak var prev: Node?;
+
+    new(key: string) {
+        this.key = key;
+        this.prev = None;
+    }
+}
+
+class Lru {
+    let capacity: int;
+    var head: Node? = None;
+    var tail: Node? = None;
+    var index: dict[string, Node] = {};
+
+    new(capacity: int) {
+        this.capacity = capacity;
+    }
+
+    modifier func unlink(edits n: Node): void {
+        safe {
+            match n.prev {
+                Some(p) => p.next = n.next,
+                None => this.head = n.next,
+            }
+            match n.next {
+                Some(x) => x.prev = n.prev,
+                None => this.tail = n.prev,
+            }
+            n.prev = None;
+            n.next = None;
+        }
+    }
+
+    modifier func pushFront(edits n: Node): void {
+        safe {
+            n.next = this.head;
+            match this.head {
+                Some(h) => h.prev = Some(n),
+                None => this.tail = Some(n),
+            }
+        }
+        this.head = Some(n);
+    }
+
+    pub modifier func touch(key: string): void {
+        match this.index.get(key) {
+            Some(n) => {
+                this.unlink(edits: n);
+                this.pushFront(edits: n);
+            },
+            None => {
+                let n = Node(key);
+                this.index[key] = n;
+                this.pushFront(edits: n);
+                if (this.index.len() > this.capacity) {
+                    let old = this.tail.unwrap();
+                    this.unlink(edits: old);
+                    this.index.remove(old.key);
+                    println(i"evict {$ old.key $}");
+                }
+            },
+        }
+    }
+
+    pub func order(): list[string] {
+        var out: list[string] = [];
+        var cur = this.head;
+        while (cur.is_some()) {
+            let n = cur.unwrap();
+            out.push(n.key);
+            cur = n.next;
+        }
+        return out;
+    }
+}
+
+func main(): int {
+    let cache = Lru(3);
+    safe {
+        for (tile in ["z4/1/2", "z4/1/3", "z4/2/2", "z4/1/2", "z4/3/3"]) {
+            cache.touch(tile);
+        }
+    }
+    println(cache.order());
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-01-v4
+@@@ITEM HN-OWN-01
+@@@CHECK run
+@@@INSTRUCTION
+What does ARC actually cost in a native Loup game loop? We pass `Texture` objects to a render function every frame and store some in a scene list. When are textures freed, and which calls cause reference-count traffic?
+@@@EXPLANATION
+Storing a reference (pushing a texture into `scene`) is a retain, and dropping one is a release; the object is freed, and its `finalize()` runs, the moment the last reference goes, deterministically, with no collector pause. Passing an object to a parameter declared `borrow` lends it for the call without counting, so `draw(borrow t)` in the frame loop costs no reference-count operations; a parameter that keeps the object would be declared `shares` instead. In this program the splash texture is referenced only inside `loadLevel`, so it is freed when that function returns, while the textures in the scene live until `main` ends. Freed-at-last-reference is what makes `finalize()` usable for releasing GPU or file handles.
+@@@FILE frames.lphc
+@mode(host.native)
+
+class Texture {
+    pub let name: string;
+    pub let bytes: int;
+
+    new(name: string, bytes: int) {
+        this.name = name;
+        this.bytes = bytes;
+    }
+
+    func finalize(): void {
+        println(i"free {$ this.name $}");
+    }
+}
+
+func draw(borrow t: Texture): int {
+    return t.bytes / 1024;
+}
+
+func loadLevel(edits scene: list[Texture]): void {
+    let splash = Texture("splash", 4096);
+    println(i"show {$ splash.name $}");
+    scene.push(Texture("grass", 65536));
+    scene.push(Texture("hero", 16384));
+}
+
+func main(): int {
+    var scene: list[Texture] = [];
+    loadLevel(edits: scene);
+    var kb = 0;
+    var frame = 0;
+    while (frame < 3) {
+        for (t in scene) {
+            kb = kb + draw(borrow t);
+        }
+        frame += 1;
+    }
+    println(i"uploaded {$ kb $} KiB over 3 frames");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-01-v5
+@@@ITEM HN-OWN-01
+@@@CHECK run
+@@@INSTRUCTION
+Code review for our plugin host (native). Each `Plugin` keeps a reference to the `Host` so it can call back, and the host keeps a list of plugins. Reviewer said "this is a cycle", but it seems to work. Who's right? Please show the fixed version.
+@@@EXPLANATION
+The reviewer is right: `Host.plugins` holds each plugin strongly and each `Plugin.host` held the host strongly, a cycle that ARC never frees, so a host that is unloaded keeps every plugin alive (it "works" because nothing tells you about the leak). The fixed version declares the back reference `weak var host: Host?`: the host owns its plugins and each plugin only observes its host, so `finalize()` runs for all three objects when `runSession` ends. A `weak` reference reads as an `Option`, and `?.` reaches through it (`this.host?.name ?? "?"`). Keep the strong direction for ownership and the weak direction for callbacks and parent links.
+@@@FILE plugins.lphc
+@mode(host.native)
+
+class Host {
+    pub let name: string;
+    pub var plugins: list[Plugin] = [];
+
+    new(name: string) {
+        this.name = name;
+    }
+
+    func finalize(): void {
+        println(i"unload host {$ this.name $}");
+    }
+}
+
+class Plugin {
+    pub let id: string;
+    pub weak var host: Host?;
+
+    new(id: string) {
+        this.id = id;
+        this.host = None;
+    }
+
+    pub func greet(): string {
+        return i"{$ this.id $} running in {$ this.host?.name ?? "?" $}";
+    }
+
+    func finalize(): void {
+        println(i"unload plugin {$ this.id $}");
+    }
+}
+
+func runSession(): void {
+    let host = Host("editor");
+    for (id in ["spell", "lint"]) {
+        let p = Plugin(id);
+        safe {
+            p.host = Some(host);
+            host.plugins.push(p);
+        }
+    }
+    for (p in host.plugins) {
+        println(p.greet());
+    }
+}
+
+func main(): int {
+    runSession();
+    println("session over");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-02-v1
+@@@ITEM HN-OWN-02
+@@@CHECK run
+@@@INSTRUCTION
+Write a `unique class` wrapper for an append-only audit log file in host.native: reads-only queries, a method that appends, and a `close()` that consumes the object so nobody can write after closing.
+@@@EXPLANATION
+`unique class AuditLog` has exactly one owner at a time: the compiler moves it instead of reference-counting it, so there is no shared alias that could write after close. Receiver verbs say what each method does to the object: `reads func` only looks, `modifier func` changes fields (called inside `safe { }`), and `takes func close()` consumes it, so any use of `log` after `log.close()` is a compile-time `E_USE_AFTER_MOVE`. A function that only inspects the log takes it as `borrow`, which lends it for the call and leaves the caller as owner. The entries are kept in a list here to keep the example self-contained; a real wrapper would hold a file descriptor.
+@@@FILE audit.lphc
+@mode(host.native)
+
+unique class AuditLog {
+    pub let path: string;
+    var lines: list[string] = [];
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub reads func count(): int {
+        return this.lines.len();
+    }
+
+    pub modifier func append(event: string): void {
+        this.lines.push(i"{$ this.lines.len() + 1 $}: {$ event $}");
+    }
+
+    pub takes func close(): list[string] {
+        println(i"closing {$ this.path $}");
+        return this.lines;
+    }
+}
+
+func report(borrow log: AuditLog): string {
+    return i"{$ log.path $} has {$ log.count() $} entries";
+}
+
+func main(): int {
+    unique let log = AuditLog("/var/log/audit.log");
+    safe {
+        log.append("user alice logged in");
+        log.append("role changed: alice -> admin");
+    }
+    println(report(borrow log));
+    let flushed = log.close();
+    for (l in flushed) {
+        println(l);
+    }
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-02-v2
+@@@ITEM HN-OWN-02
+@@@CHECK reject
+@@@EXPECT_CODE E_USE_AFTER_MOVE
+@@@INSTRUCTION
+Why does this fail with `E_USE_AFTER_MOVE`? I just want to keep a second variable pointing to my TCP socket in the chat server.
+
+```
+unique let sock = Socket(5222);
+let active = sock;
+println(sock.port);
+```
+@@@EXPLANATION
+`Socket` is a `unique class`, so it has one owner at a time, and `let active = sock;` is a move, not a copy of a reference: after it, `active` owns the socket and `sock` is empty. Reading `sock.port` afterwards is `E_USE_AFTER_MOVE`, caught at compile time so the program can never read through a stale handle. Use the new owner (`active.port`), or, if code only needs to look at the socket, lend it with a `borrow` parameter instead of moving it. If you really need several owners, the type should be an ordinary ARC `class` (and then it is no longer a single-owner handle).
+@@@FILE chat.lphc
+@mode(host.native)
+
+unique class Socket {
+    pub let port: int;
+
+    new(port: int) {
+        this.port = port;
+    }
+
+    pub takes func close(): int {
+        return this.port;
+    }
+}
+
+func main(): int {
+    unique let sock = Socket(5222);
+    let active = sock;
+    println(sock.port);
+    println(active.close());
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-02-v3
+@@@ITEM HN-OWN-02
+@@@CHECK reject
+@@@EXPECT_CODE E_UNIQUE_CLASS_CONSUME
+@@@INSTRUCTION
+I read that `consume x` turns a `unique let` into a normal reference-counted object. I tried it on my `DbConnection` unique class so two repositories can share it and got E_UNIQUE_CLASS_CONSUME. Isn't that what consume is for?
+@@@EXPLANATION
+`consume` downgrades a `unique let` binding of an ORDINARY class to an ARC reference; it exists for objects that start single-owner and later need to be shared. A `unique class` is single-owner by type: every instance of it is moved, never counted, so it cannot be downgraded and `consume` on it is `E_UNIQUE_CLASS_CONSUME`. If the connection must be shared by two repositories, declare `DbConnection` as an ordinary `class` (then `unique let c = DbConnection(...)` plus `consume c` works, or simply `let c = ...`). If it must stay unique, lend it to each repository call with `borrow` instead of storing it twice.
+@@@FILE repos.lphc
+@mode(host.native)
+
+unique class DbConnection {
+    pub let dsn: string;
+
+    new(dsn: string) {
+        this.dsn = dsn;
+    }
+}
+
+func main(): int {
+    unique let c = DbConnection("postgres://db/app");
+    let common = consume c;
+    println(common.dsn);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-02-v4
+@@@ITEM HN-OWN-02
+@@@CHECK run
+@@@INSTRUCTION
+How do I hand a unique object from one function to another? In our print-queue daemon a factory creates a `PrintJob`, the scheduler checks it, and a spooler must take ownership and finish it.
+@@@EXPLANATION
+A function can return a `unique class` instance: the value moves out to the caller, as `submit` does. A parameter declared `takes job: PrintJob` receives ownership, and the call writes `spool(takes: job)`, so the transfer is visible where it happens; after it the caller's `job` binding is unusable. A function that only inspects the job declares `borrow` and the call writes `canPrint(borrow job)`, which leaves ownership where it was. Inside `spool`, `job.finish()` is a `takes func` and consumes the job for good, so no code path can print it twice.
+@@@FILE printq.lphc
+@mode(host.native)
+
+unique class PrintJob {
+    pub let doc: string;
+    pub let pages: int;
+
+    new(doc: string, pages: int) {
+        this.doc = doc;
+        this.pages = pages;
+    }
+
+    pub takes func finish(): string {
+        return i"printed {$ this.doc $} ({$ this.pages $} pages)";
+    }
+}
+
+func submit(doc: string, pages: int): PrintJob {
+    let job = PrintJob(doc, pages);
+    return job;
+}
+
+func canPrint(borrow job: PrintJob, paperLeft: int): bool {
+    return job.pages <= paperLeft;
+}
+
+func spool(takes job: PrintJob): string {
+    return job.finish();
+}
+
+func main(): int {
+    let job = submit("invoice-2291.pdf", 3);
+    if (canPrint(borrow job, 50)) {
+        println(spool(takes: job));
+    } else {
+        println("out of paper");
+    }
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-02-v5
+@@@ITEM HN-OWN-02
+@@@CHECK run
+@@@INSTRUCTION
+I tried to keep idle database connections (a `unique class Conn`) in a `list[Conn]` field of an ordinary `Pool` class and got:
+
+```
+E_UNIQUE_FIELD_IN_COPYABLE: field 'idle' contains a `unique` value, so class 'Pool' must itself be declared `unique class`
+```
+
+How should a connection pool own unique connections?
+@@@EXPLANATION
+A class that holds `unique` values must be unique too: if `Pool` were an ordinary ARC class, two references to the same pool would be two paths to the same single-owner connections, which is exactly what `unique` forbids. Declaring `unique class Pool` (and binding it with `unique let`) fixes the error. Inside, a collection of unique values follows move rules: `push` consumes the connection handed in with `takes:`, and `pop` moves one out, so a connection is either in the pool or with exactly one caller. `checkout` returns `Option[Conn]` so an empty pool is an ordinary `None`, not an exception.
+@@@FILE pool.lphc
+@mode(host.native)
+
+unique class Conn {
+    pub let id: int;
+
+    new(id: int) {
+        this.id = id;
+    }
+}
+
+unique class Pool {
+    var idle: list[Conn] = [];
+
+    pub modifier func checkin(takes c: Conn): void {
+        this.idle.push(c);
+    }
+
+    pub modifier func checkout(): Option[Conn] {
+        if (this.idle.len() == 0) {
+            return None;
+        }
+        return Some(this.idle.pop());
+    }
+
+    pub reads func available(): int {
+        return this.idle.len();
+    }
+}
+
+func main(): int {
+    unique let pool = Pool();
+    safe {
+        pool.checkin(takes: Conn(1));
+        pool.checkin(takes: Conn(2));
+    }
+    println(i"available: {$ pool.available() $}");
+    safe {
+        for (n in 0..3) {
+            match pool.checkout() {
+                Some(c) => println(i"request {$ n $}: got conn {$ c.id $}"),
+                None => println(i"request {$ n $}: pool exhausted"),
+            }
+        }
+    }
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-03-v1
+@@@ITEM HN-OWN-03
+@@@CHECK run
+@@@INSTRUCTION
+Write a function for our seismic sensor pipeline that computes min, max and RMS over a large `list[float]` of samples without copying it and without being able to modify it. host.native.
+@@@EXPLANATION
+A parameter declared `borrow samples: list[float]` is a read-only loan of the caller's list for the duration of the call: no copy, no reference counting, and any attempt to change it inside is a compile-time error. The call site repeats the verb, `stats(borrow trace)`, so a reader sees that the list is only lent. Plain parameters are read-only too; writing `borrow` makes the zero-copy intent explicit and lets the compiler reject the borrow escaping the call (`E_BORROW_ESCAPE`). The result is a small struct returned by value.
+@@@FILE seismic.lphc
+@mode(host.native)
+
+from core.math import (sqrt);
+
+struct Stats {
+    lo: float;
+    hi: float;
+    rms: float;
+}
+
+func stats(borrow samples: list[float]): Stats {
+    var lo = samples[0];
+    var hi = samples[0];
+    var sumSq = 0.0;
+    for (s in samples) {
+        if (s < lo) {
+            lo = s;
+        }
+        if (s > hi) {
+            hi = s;
+        }
+        sumSq = sumSq + s * s;
+    }
+    return Stats(lo = lo, hi = hi, rms = sqrt(sumSq / (samples.len() as float)));
+}
+
+func main(): int {
+    let trace = [0.02, -0.15, 0.4, -0.38, 0.11, 0.0];
+    let s = stats(borrow trace);
+    println(i"min={$ s.lo $} max={$ s.hi $} rms={$ s.rms $}");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-03-v2
+@@@ITEM HN-OWN-03
+@@@CHECK run
+@@@INSTRUCTION
+How do I let a function update a struct in place with a guarantee that nothing else is looking at it during the call? Our ledger posts transactions into an `Account` struct.
+@@@EXPLANATION
+`excl borrow a: Account` lends the caller's struct exclusively: the function may write its fields, the writes land in the caller's variable, and the compiler checks at every call that no other borrow of the same value is active (passing the same account twice is `E_EXCL_BORROW_ALIAS`). The call site needs no annotation, `post(acct, t)`, because the declaration already carries the verb. `excl borrow` is for structs and `unique` values; a plain class instance is shared by ARC and uses `edits` instead (`E_EXCL_BORROW_NOT_STRUCT`). Rejected transactions return `false` and leave the account untouched.
+@@@FILE ledger.lphc
+@mode(host.native)
+
+struct Account {
+    id: string;
+    var balance: int;
+    var posted: int;
+}
+
+func post(excl borrow a: Account, amount: int): bool {
+    if (a.balance + amount < 0) {
+        return false;
+    }
+    a.balance = a.balance + amount;
+    a.posted = a.posted + 1;
+    return true;
+}
+
+func main(): int {
+    var acct = Account(id = "ACC-17", balance = 100, posted = 0);
+    for (t in [250, -80, -400, 30]) {
+        let ok = post(acct, t);
+        println(i"{$ t $}: {$ if (ok) { "posted" } else { "rejected" } $}");
+    }
+    println(acct);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-03-v3
+@@@ITEM HN-OWN-03
+@@@CHECK run
+@@@INSTRUCTION
+Explain `noescape fn` with an example. We have an inventory `forEachLowStock` helper that takes a callback, and I've heard noescape avoids allocations in native code.
+@@@EXPLANATION
+A parameter of type `noescape fn(...)` promises that the callee only calls the function during the call and never stores it, returns it or hands it to something that might. Because the closure cannot outlive the call, the compiler can keep it and what it captures in the caller's frame: no heap allocation for the closure and no reference counting of its captures, which matters in a hot native loop. The caller writes an ordinary lambda; here it captures `reorderList` and `threshold` from `main`. Trying to store a `noescape` callback, or to return a closure that captures it, is rejected at compile time.
+@@@FILE lowstock.lphc
+@mode(host.native)
+
+struct Sku {
+    code: string;
+    qty: int;
+}
+
+func forEachLowStock(items: list[Sku], limit: int, body: noescape fn(Sku): void): int {
+    var hits = 0;
+    for (s in items) {
+        if (s.qty < limit) {
+            body(s);
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+func main(): int {
+    let items = [Sku(code = "BOLT-M4", qty = 3), Sku(code = "NUT-M4", qty = 120), Sku(code = "WASHER", qty = 9)];
+    var reorderList: list[string] = [];
+    let threshold = 10;
+    let n = forEachLowStock(items, threshold, func(s: Sku): void {
+        reorderList.push(i"{$ s.code $} x{$ threshold * 5 - s.qty $}");
+    });
+    println(i"{$ n $} low: {$ reorderList $}");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-03-v4
+@@@ITEM HN-OWN-03
+@@@CHECK reject
+@@@EXPECT_CODE E_NOESCAPE_ESCAPE
+@@@INSTRUCTION
+Our HTTP middleware builder takes a `noescape fn(string): void` logger and returns a wrapped handler that calls it later. The compiler says E_NOESCAPE_ESCAPE. Why, and what do I change?
+@@@EXPLANATION
+The returned closure captures `log`, and the closure is called after `withLogging` has returned, so the `noescape` callback would outlive the call it was lent for; that breaks the promise the type makes, and the compiler reports `E_NOESCAPE_ESCAPE` at the escaping closure. `noescape fn` is for callbacks used only during the call (iterate, visit, sort). A callback you keep must be an ordinary `fn(string): void` parameter, which is reference-counted like any captured value: change the parameter type to `log: fn(string): void` and the program compiles and prints the logged request.
+@@@FILE middleware.lphc
+@mode(host.native)
+
+func withLogging(handler: fn(string): int, log: noescape fn(string): void): fn(string): int {
+    return func(path: string): int {
+        log(i"request {$ path $}");
+        return handler(path);
+    };
+}
+
+func main(): int {
+    let wrapped = withLogging(func(p: string): int {
+        return if (p == "/") { 200 } else { 404 };
+    }, func(line: string): void {
+        println(line);
+    });
+    println(wrapped("/"));
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-03-v5
+@@@ITEM HN-OWN-03
+@@@CHECK reject
+@@@EXPECT_CODE E_EXCL_BORROW_ALIAS
+@@@INSTRUCTION
+In a racing game I merge lap statistics with `merge(excl borrow into: LapStats, excl borrow src: LapStats)`. A teammate called `merge(best, best)` to "normalize" and the build fails with E_EXCL_BORROW_ALIAS. Explain.
+@@@EXPLANATION
+An `excl borrow` is an exclusive loan: while `merge` runs it may write through `into`, and the compiler guarantees no other borrow of that value is active. Passing `best` for both parameters lends the same struct twice in one call, so writes through `into` would change what `src` reads mid-call; the compiler rejects the call with `E_EXCL_BORROW_ALIAS`. If the intent is to combine a value with itself, pass a copy for the second argument (`let snapshot = best; merge(best, snapshot);`), or make `src` a plain read-only parameter, since it is never written.
+@@@FILE laps.lphc
+@mode(host.native)
+
+struct LapStats {
+    var laps: int;
+    var bestMs: int;
+}
+
+func merge(excl borrow into: LapStats, excl borrow src: LapStats): void {
+    into.laps = into.laps + src.laps;
+    if (src.bestMs < into.bestMs) {
+        into.bestMs = src.bestMs;
+    }
+}
+
+func main(): int {
+    var best = LapStats(laps = 12, bestMs = 81250);
+    merge(best, best);
+    println(best);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-04-v1
+@@@ITEM HN-OWN-04
+@@@CHECK run
+@@@INSTRUCTION
+How do I return a borrowed piece of an argument without copying, with the compiler checking the lifetime? I parse HTTP request lines and want `method(line)` to hand back a borrow tied to `line`.
+@@@EXPLANATION
+A lifetime parameter `[lifetime ~req]` names the region of the caller's argument, and `borrow[~req] string` says both the parameter and the result live in that region: the caller gets a borrow that may not outlive `line`. The labels use `~`, and they are checked at compile time and erased afterwards, so they cost nothing at run time (§3-2.4.2). The call site lends the argument with `borrow`. Returning something that is not tied to the region as an owned value, or storing the borrow somewhere that outlives the call, is rejected.
+@@@FILE reqline.lphc
+@mode(host.native)
+
+func method[lifetime ~req](borrow[~req] line: string): borrow[~req] string {
+    let parts = line.split(" ");
+    return parts[0];
+}
+
+func isSafe(m: string): bool {
+    return m == "GET" or m == "HEAD" or m == "OPTIONS";
+}
+
+func main(): int {
+    for (line in ["GET /index.html HTTP/1.1", "DELETE /users/9 HTTP/1.1"]) {
+        let m = method(borrow line);
+        println(i"{$ m $} safe={$ isSafe(m) $}");
+    }
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-04-v2
+@@@ITEM HN-OWN-04
+@@@CHECK run
+@@@INSTRUCTION
+In our compiler's diagnostics code I want a function that picks the wider of two source spans and returns it as a borrow, not a copy. Both inputs come from the same parse. Show the lifetime syntax for structs.
+@@@EXPLANATION
+One lifetime parameter `~ast` ties both inputs and the result together: `longer` may return either argument because both are `borrow[~ast] Span`, and the caller learns that the result lives as long as the shorter of the two. A struct is a value, so without the borrow the function would return a copy; with it, the result refers to the caller's struct. This is the same shape as the classic "longest of two strings" function, written with `~` labels. The labels are a compile-time check only and generate no code.
+@@@FILE spans.lphc
+@mode(host.native)
+
+struct Span {
+    file: string;
+    start: int;
+    len: int;
+}
+
+func longer[lifetime ~ast](borrow[~ast] a: Span, borrow[~ast] b: Span): borrow[~ast] Span {
+    if (a.len >= b.len) {
+        return a;
+    }
+    return b;
+}
+
+func main(): int {
+    let callSite = Span(file = "main.lp", start = 120, len = 14);
+    let argList = Span(file = "main.lp", start = 126, len = 22);
+    let shown = longer(borrow callSite, borrow argList);
+    println(i"{$ shown.file $}:{$ shown.start $} (+{$ shown.len $})");
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-04-v3
+@@@ITEM HN-OWN-04
+@@@CHECK run
+@@@INSTRUCTION
+Our documentation generator has `Section` objects that point back to their `Manual`. I don't want `weak` (side table, `Option` everywhere) because a section can never outlive its manual. Is there a zero-cost non-owning field in host.native?
+@@@EXPLANATION
+`unowned[~name]` is a non-owning, non-retaining field whose validity the compiler proves from scope nesting (§3-2.4.3): the class declares a lifetime parameter, `class Section[lifetime ~doc]`, and the field `unowned[~doc] var manual: Manual` may only be assigned a value that outlives that region. Reads are plain loads with no reference counting and no `Option`, unlike `weak`. Here the manual is declared in `main` before its sections, so every assignment is provably safe. Use `weak` when the relationship is not strictly nested; an `unowned` field without a label is `E_UNOWNED_NO_LIFETIME`.
+@@@FILE docgen.lphc
+@mode(host.native)
+
+class Manual {
+    pub let title: string;
+    pub let version: string;
+
+    new(title: string, version: string) {
+        this.title = title;
+        this.version = version;
+    }
+}
+
+class Section[lifetime ~doc] {
+    pub let heading: string;
+    unowned[~doc] var manual: Manual;
+
+    new(heading: string, manual: Manual) {
+        this.heading = heading;
+        this.manual = manual;
+    }
+
+    pub func breadcrumb(): string {
+        return i"{$ this.manual.title $} {$ this.manual.version $} > {$ this.heading $}";
+    }
+}
+
+func main(): int {
+    let m = Manual("Loup CLI Guide", "2.1");
+    let intro = Section("Installing", m);
+    let usage = Section("Running scripts", m);
+    println(intro.breadcrumb());
+    println(usage.breadcrumb());
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-04-v4
+@@@ITEM HN-OWN-04
+@@@CHECK reject
+@@@EXPECT_CODE E_UNOWNED_LIFETIME_MISMATCH
+@@@INSTRUCTION
+This fails with E_UNOWNED_LIFETIME_MISMATCH and I don't see the problem: I re-point a chart widget's `unowned[~ui]` data source at a temporary source built inside an `if`. Dashboard code below.
+@@@EXPLANATION
+An `unowned[~ui]` field holds no reference count, so the compiler must prove that whatever it points to lives at least as long as the widget. `preview` is declared inside the `if` block, a scope nested inside the one that declares `chart`, so it is destroyed at the end of that block while `chart` lives on; the field would then dangle, and the assignment is rejected with `E_UNOWNED_LIFETIME_MISMATCH` (§3-2.4.2 rule 7). Declare the replacement source in the same scope as the widget or an outer one, or make the field `weak` if the source really can go away first.
+@@@FILE dashboard.lphc
+@mode(host.native)
+
+class Source {
+    pub let name: string;
+
+    new(name: string) {
+        this.name = name;
+    }
+}
+
+class Chart[lifetime ~ui] {
+    pub let kind: string;
+    unowned[~ui] var source: Source;
+
+    new(kind: string, source: Source) {
+        this.kind = kind;
+        this.source = source;
+    }
+}
+
+func main(): int {
+    let live = Source("orders/min");
+    let chart = Chart("line", live);
+    if (chart.kind == "line") {
+        let preview = Source("orders/min (preview)");
+        safe {
+            chart.source = preview;
+        }
+    }
+    println(chart.source.name);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-04-v5
+@@@ITEM HN-OWN-04
+@@@CHECK reject
+@@@EXPECT_CODE E_BORROW_ESCAPE
+@@@INSTRUCTION
+Why is returning a `borrow` parameter an error? In our CAD kernel `pickLarger(borrow a: Mesh, borrow b: Mesh): Mesh` just returns one of its arguments.
+@@@EXPLANATION
+A `borrow` parameter is lent for the duration of the call; returning it as an owned `Mesh` would let the caller keep, as its own, an object it never received ownership of, so the compiler reports `E_BORROW_ESCAPE` (§3-2.4.9). There are two fixes, depending on what the function means. If the result is just a view of one of the arguments, declare it `: borrow Mesh` (or `borrow[~a] Mesh` with a lifetime parameter) and it is lent in the caller's frame. If the caller should own the result, drop `borrow` from the parameters, and the returned reference is counted normally.
+@@@FILE cad.lphc
+@mode(host.native)
+
+class Mesh {
+    pub let name: string;
+    pub let triangles: int;
+
+    new(name: string, triangles: int) {
+        this.name = name;
+        this.triangles = triangles;
+    }
+}
+
+func pickLarger(borrow a: Mesh, borrow b: Mesh): Mesh {
+    if (a.triangles >= b.triangles) {
+        return a;
+    }
+    return b;
+}
+
+func main(): int {
+    let bracket = Mesh("bracket", 1840);
+    let hinge = Mesh("hinge", 5120);
+    println(pickLarger(bracket, hinge).name);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-05-v1
+@@@ITEM HN-OWN-05
+@@@CHECK run
+@@@INSTRUCTION
+I need fixed scratch space for a digit histogram in a hot native function (log analytics, counting leading digits of response sizes for a Benford check). How do I declare a fixed-size array local instead of a growable list?
+@@@EXPLANATION
+`var counts: buffer[int, 10];` declares a fixed-size buffer of ten `int`s, zero-initialized, whose length is part of its type. Unlike a `list`, it never grows and needs no allocation for its elements; indexing works as for a list. An index the compiler can see is out of range, such as a constant `10`, is a compile-time `E_BUFFER_INDEX_RANGE`, and the leading digit here is always 1 to 9. A buffer is a value: `var copy = counts;` would copy all ten slots. In `host.native` locals already live per invocation, which is why the buffer needs no storage-class keyword.
+@@@FILE benford.lphc
+@mode(host.native)
+
+func leadingDigit(n: int): int {
+    var v = n;
+    while (v >= 10) {
+        v = v / 10;
+    }
+    return v;
+}
+
+func main(): int {
+    let sizes = [1532, 184, 2201, 1093, 97, 1450, 312, 18877, 140, 2675];
+    var counts: buffer[int, 10];
+    for (s in sizes) {
+        let d = leadingDigit(s);
+        counts[d] = counts[d] + 1;
+    }
+    var d = 1;
+    while (d <= 9) {
+        if (counts[d] > 0) {
+            println(i"{$ d $}: {$ counts[d] $}");
+        }
+        d += 1;
+    }
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-05-v2
+@@@ITEM HN-OWN-05
+@@@CHECK run
+@@@INSTRUCTION
+Write an audio level meter class for a native app that keeps the last 4 peak values in a fixed-size buffer field (no list allocation per update) and reports the average.
+@@@EXPLANATION
+A class field may be a `buffer[T, N]`: `var peaks: buffer[float, 4];` stores four floats inline in the object, zeroed at construction, so the meter allocates nothing after it is created. `push` writes the slot `count % 4`, a ring that overwrites the oldest value, and is a `modifier` method because it assigns fields; the caller wraps the calls in `safe { }`. `average` reads only the slots that have been written, so the first readings are not diluted by the zeroed storage.
+@@@FILE meter.lphc
+@mode(host.native)
+
+class LevelMeter {
+    var peaks: buffer[float, 4];
+    var count: int = 0;
+
+    pub modifier func push(peak: float): void {
+        this.peaks[this.count % 4] = peak;
+        this.count = this.count + 1;
+    }
+
+    pub func average(): float {
+        let filled = if (this.count < 4) { this.count } else { 4 };
+        var sum = 0.0;
+        var i = 0;
+        while (i < filled) {
+            sum = sum + this.peaks[i];
+            i += 1;
+        }
+        return sum / (filled as float);
+    }
+}
+
+func main(): int {
+    let meter = LevelMeter();
+    safe {
+        meter.push(0.5);
+        meter.push(0.25);
+        println(meter.average());
+        meter.push(0.75);
+        meter.push(1.0);
+        meter.push(0.5);
+    }
+    println(meter.average());
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-05-v3
+@@@ITEM HN-OWN-05
+@@@CHECK reject
+@@@EXPECT_CODE E_BUFFER_INDEX_RANGE
+@@@INSTRUCTION
+I'm decoding a 4-byte IPv4 address into a `buffer[uint8, 4]` and wanted to stash the prefix length in the fifth byte. The compiler says E_BUFFER_INDEX_RANGE. Can't buffers grow?
+@@@EXPLANATION
+No: a `buffer[T, N]` has exactly `N` elements, fixed by its type, which is what lets it live inline without allocation. Index 4 of a `buffer[uint8, 4]` is outside `0..4`, and because the index is a constant the compiler reports it at build time with `E_BUFFER_INDEX_RANGE` rather than leaving it for run time. Keep the prefix length in its own variable or field (or use a `buffer[uint8, 5]` if it really belongs to the same record). The failing program is below.
+@@@FILE cidr.lphc
+@mode(host.native)
+
+func parseCidr(text: string): buffer[uint8, 4] {
+    var addr: buffer[uint8, 4];
+    let parts = text.split("/");
+    let octets = parts[0].split(".");
+    var i = 0;
+    while (i < 4) {
+        addr[i] = int.parse(octets[i]) as uint8;
+        i += 1;
+    }
+    addr[4] = int.parse(parts[1]) as uint8;
+    return addr;
+}
+
+func main(): int {
+    let a = parseCidr("10.0.12.0/22");
+    println(a[2]);
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-05-v4
+@@@ITEM HN-OWN-05
+@@@CHECK reject
+@@@EXPECT_CODE E_ONSTACK_NOT_FREESTANDING
+@@@INSTRUCTION
+I ported a frame-decoding routine from our firmware to a native host tool. It has `onstack var frame: buffer[uint8, 64];` and now fails with E_ONSTACK_NOT_FREESTANDING. What should it be in host.native?
+@@@EXPLANATION
+`onstack` is a freestanding storage class: on bare metal it forces an aggregate into the stack frame because there may be no heap. In `host.native` a local is already per invocation and the runtime manages aggregates, so the modifier would guarantee nothing and the compiler refuses it with `E_ONSTACK_NOT_FREESTANDING` (§3-3.17c). Drop the keyword: `var frame: buffer[uint8, 64];` is still a fixed-size buffer local with the same indexing and bounds rules. The failing program is below.
+@@@FILE framedec.lphc
+@mode(host.native)
+
+func checksum(raw: list[int]): int {
+    onstack var frame: buffer[uint8, 64];
+    var i = 0;
+    while (i < raw.len() and i < 64) {
+        frame[i] = raw[i] as uint8;
+        i += 1;
+    }
+    var sum = 0;
+    var j = 0;
+    while (j < i) {
+        sum = (sum + (frame[j] as int)) % 256;
+        j += 1;
+    }
+    return sum;
+}
+
+func main(): int {
+    println(checksum([0x7E, 0x01, 0x42, 0x10]));
+    return 0;
+}
+@@@END
+
+@@@ROW hn-own-05-v5
+@@@ITEM HN-OWN-05
+@@@CHECK run
+@@@INSTRUCTION
+Our telemetry agent keeps the last 8 CPU-load samples in a struct with a `buffer[int, 8]` field. How do I declare one of these structs (the constructor complains that `slots` is missing) and pass it to a function that records a sample?
+@@@EXPLANATION
+A struct with an owned `buffer` field is declared without an initializer, `var ring: LoadRing;`, which gives every field its zero value, the buffer's eight slots included; fields with defaults take their defaults. Passing it as `edits r: LoadRing` with `record(edits: ring, v)` lets the function write the caller's buffer and counter in place. `latest` reads back through a plain read-only parameter. A buffer holds only plain numbers, `bool` or `char` in a hosted program, so a ring of records would use a `list` of structs instead.
+@@@FILE loadring.lphc
+@mode(host.native)
+
+struct LoadRing {
+    var slots: buffer[int, 8];
+    var written: int = 0;
+}
+
+func record(edits r: LoadRing, load: int): void {
+    r.slots[r.written % 8] = load;
+    r.written = r.written + 1;
+}
+
+func latest(r: LoadRing): int {
+    return r.slots[(r.written - 1) % 8];
+}
+
+func peak(r: LoadRing): int {
+    var best = 0;
+    var i = 0;
+    while (i < 8) {
+        if (r.slots[i] > best) {
+            best = r.slots[i];
+        }
+        i += 1;
+    }
+    return best;
+}
+
+func main(): int {
+    var ring: LoadRing;
+    for (load in [12, 40, 95, 33, 7, 61, 18, 25, 44, 9]) {
+        record(edits: ring, load);
+    }
+    println(i"samples={$ ring.written $} latest={$ latest(ring) $} peak={$ peak(ring) $}");
+    return 0;
+}
+@@@END
