@@ -82,3 +82,10 @@ FS-SYN-01, FS-SYN-02, FS-TYP-01..06, FS-ERR-01..03, FS-HW-01..05, FS-MEM-01..03,
 - Portable module: module-level var -> E_PORTABLE_FEATURE; buffer field struct + edits + `if const (target.os == "none")` inside portable works from fs.
 - @section(".data.persist") var / @section(".rodata.version") let end up in .data / .rodata of the kit image (kit ld merges .data.*).
 - Throwing a non-Error class gives E_THROW_NON_ERROR as well as E_FREESTANDING_EXCEPTIONS.
+
+## Corrections after the issues were filed (2026-12-29)
+- Problem 9 (buffer copies alias) is by the reference: a freestanding buffer bound from a buffer value is a view (§3-3.17b). Not a bug.
+- Problem 10 is narrower: stored elements read back right; elements never stored are not zero (loup#4884).
+- Problem 18 (stack report) did not reproduce: the repro's buffer was optimised away; a live 8 KiB buffer is charged.
+- `None!` reporting source 6 matches the §3-3.6 table. `PanicSource` is in the spec's own open list.
+- Filed: loup#4878, #4880, #4882, #4884, #4886, #4888, #4890, #4892, #4894, #4896, #4898.

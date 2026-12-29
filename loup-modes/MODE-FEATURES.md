@@ -15,7 +15,7 @@ and the toolchain itself (Loup 1.36.2, built from `code-craft-ai-company/loup` a
 
 | Column | Meaning |
 |---|---|
-| Id | `<mode>-<area>-<nn>`. Mode prefixes: `HS` host.scripted, `HD` host.dual, `HN` host.native, `WS` web.scripted, `WC` web.compiled, `FS` freestanding, `PT` portable. Areas: `SYN` syntax and control flow, `TYP` data types, `ERR` error handling, `OOP` classes/structs/interfaces, `OWN` ownership and memory, `CON` concurrency, `IO` host capabilities and the stdlib, `MOD` modules and the mode's own rules, `HW` hardware, `OPT` performance, `TPL` templates, `UI` web and UI |
+| Id | `<mode>-<area>-<nn>`. Mode prefixes: `HS` host.scripted, `HD` host.dual, `HN` host.native, `WS` web.scripted, `WC` web.compiled, `FS` freestanding, `PT` portable. Areas: `SYN` syntax and control flow, `TYP` data types, `ERR` error handling, `OOP` classes/structs/interfaces, `OWN` ownership and memory, `CON` concurrency, `IO` host capabilities and the stdlib, `MOD` modules and the mode's own rules, `HW` hardware, `OPT` performance, `TPL` templates, `UI` web and UI, `XPL` cross-platform code with seams (§8) |
 | Demonstrate | What the rows must show, including the syntax variants and data types to rotate through |
 | Error variations | The failure paths the rows cover: exceptions, `Result`/`Option`, panics, or compile-time rejections (`reject` rows) |
 | St. | Implementation state on Loup 1.36.2: **✓** runs on the toolchain; **◐** partly (the rows use only the working part, and the note says which part); **S** specified only, so the item is listed for completeness and gets no runnable rows |
@@ -376,6 +376,46 @@ it into a kernel and boot it (`fs-boot`).
 
 ---
 
+## 8. Cross-platform code with seams — every mode (`XPL`)
+
+**What a seam is.** A `seam` (Vol 1 §1-24) is the language's construct for code that differs by target: a named set
+of module-level functions whose signatures are stated once (the contract), with an optional `default` body per
+function and **arms** that supply other bodies under a build condition: `when (target.os == "windows") { … }`
+inline, or `when (target.arch == "aarch64") import uart_pl011;` for a variant in its own file. A build selects at
+most one arm (the first whose condition holds); a member the arm does not supply keeps its default; `seam.member(…)`
+inside an arm calls the default body. A caller cannot tell which body it got, and the call is a direct call with no
+run-time dispatch (§1-24.5). Seams are allowed in every mode (the §1-24 diagnostics are marked "All").
+
+**When to reach for one** (`docs/loup-cross-platform-with-seams.md`): a *set of functions* whose bodies differ per
+target, chosen at build time. One differing line stays an `if const`; a choice made while the program runs is an
+interface; a whole type composed per board is a `template foundation` / `overlay` (§1-23). Write the default first
+(it is what every other target and the interpreters run), then the arms, and keep the observable behaviour of every
+arm equal to the default's.
+
+**How the build keys reach a seam.** Arms read the §1-13.3 keys: `target.os`, `target.arch`,
+`target.pointer_width`, `build.lane_compiled`, `build.delivery`, `build.mode`, `freestanding.*`, `options.*`. `loup run` selects by
+the host's keys; an arm whose bodies contain `asm` adds `build.lane_compiled` to its condition so that interpreters
+take the default (§1-24.2 rule 7). `loup build --arch/--os` selects another target's arm.
+
+Every mode carries the same core item (`*-XPL-01`) so that a model learns seams are not a native-only feature; the
+modes with targets of their own add items for what is particular to them.
+
+| Id | Item | Demonstrate | Error variations | St. |
+|---|---|---|---|---|
+| HS-XPL-01 | Seams in a script | a `seam` with a `default` and inline arms on `target.os` (path separator, line ending, config directory, shell command) and on `target.arch`; `seam.member()` from an arm; the script calling the members as plain functions | `E_SEAM_SIGNATURE` (an arm body's signature differs) | ✓ |
+| HS-XPL-02 | Seam rules and diagnostics | helpers inside `default`/arms are private; first true arm wins; a member with no default must be supplied | `E_SEAM_NOT_MEMBER` (`pub` helper or unknown member), `E_SEAM_OUTSIDE_ARM`, `E_SEAM_NO_DEFAULT`, `E_SEAM_MEMBER_MISSING`, `E_CONST_NOT_EVALUABLE` (a run-time condition) | ✓ |
+| HS-XPL-03 | Seam vs `if const` vs interface | choosing the construct: one differing line (`if const`), a set of functions per target (seam), a choice at run time (interface); refactoring an `if const` chain repeated in several functions into one seam | — | ✓ |
+| HD-XPL-01 | One source, interpreter and binary | a `host.dual` program whose seam has a portable default and an arm for the compiled lane (`build.lane_compiled`); the same output from `loup run` and from the binary | — | ✓ |
+| HD-XPL-02 | Import arms per operating system | `when (target.os == "windows") import sys_win; when (target.os == "macos") import sys_mac;` with a module per system; required members (no `default`) so an uncovered system does not build | `E_SEAM_MEMBER_MISSING`, `E_SEAM_ARM_EMPTY` | ✓ |
+| HN-XPL-01 | Per-architecture machine code | a default in plain Loup and an `x86_64` arm using `asm` (`rdtsc`, `popcnt`, `crc32`) under `when (target.arch == "x86_64" and build.lane_compiled)`; an `aarch64` arm; the arm's result equal to the default's | `asm` in an arm without `build.lane_compiled`: the interpreter selects it and fails at run time (`unsupported instruction: InlineAsm`) | ✓ |
+| HN-XPL-02 | Seams across a library | a `pub seam` in a library module imported by an application; a variant module per target (import arm); the application never naming a platform | `E_SEAM_SIGNATURE` in an import arm's module | ✓ |
+| HN-XPL-03 | Pointer width and word size | `target.pointer_width` arms (32 / 64) for word-size constants and hashing; required members | `E_SEAM_MEMBER_MISSING` on an uncovered width | ✓ |
+| WS-XPL-01 | Seams in browser scripts | a seam whose default is the browser body and whose arm serves a host run of the same file, keyed on `target.os` (`"browser"` in a page); why `target.arch` cannot tell them apart (a Wasm delivery reads the build's arch, §1-13.3) | `E_SEAM_SIGNATURE` | ✓ |
+| WC-XPL-01 | Seams in compiled web code | a numeric kernel with a default body and a Wasm arm keyed on `build.delivery` (`"cli"` / `"browser"`); the same file run by `loup run` and built to Wasm | `E_SEAM_NOT_MEMBER` | ✓ |
+| FS-XPL-01 | Board and architecture seams in a kernel | a console seam (`putc`, `init`) with an x86_64 port-I/O arm and an aarch64/riscv64 MMIO arm; a timer seam; `freestanding.*` and `options.board` conditions; a kernel that names no architecture outside its seams | `E_SEAM_MEMBER_MISSING` for a board no arm covers | ✓ |
+| FS-XPL-02 | Seams with interrupt and asm bodies | arms whose bodies hold `asm` (`cli`/`sti`, `hlt`, `wfi`) and `Volatile` MMIO; a default that panics or polls | `E_SEAM_SIGNATURE` | ✓ |
+| PT-XPL-01 | A portable library with a seam | a `@mode(portable)` library declaring a seam whose arm is selected by the importer's target (`target.os == "none"` for a kernel, the host otherwise); imported by a script and by a kernel | `E_PORTABLE_FEATURE` in an arm body | ✓ |
+
 ## Coverage summary
 
 | Mode | Items | Of which ✓ | ◐ | S (no rows) |
@@ -387,7 +427,8 @@ it into a kernel and boot it (`fs-boot`).
 | web.compiled | 10 | 7 | 1 | 2 |
 | freestanding | 27 | 19 | 7 | 1 |
 | portable | 12 | 12 | 0 | 0 |
-| **all** | **169** | **139** | **26** | **4** |
+| seams (all modes) | 13 | 13 | 0 | 0 |
+| **all** | **182** | **152** | **26** | **4** |
 
 The states above are the ones measured while the rows were written (Loup 1.36.2, 2026-12-29): every ◐ and S item
 was tried, and an item moved when its rows showed it working or failing. A ◐ note in an item's "Demonstrate" cell says

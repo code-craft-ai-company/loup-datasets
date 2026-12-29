@@ -117,6 +117,7 @@ puzzles), good for whole-program fluency.
 | portable libraries used from more than one mode | section 7: the same library imported by a script and by a kernel |
 | compile-time diagnostics | `reject` / `fs-reject` rows that record the real diagnostic |
 | optimisation constructs | `OPTIMIZATION.md` and `rows/optimization/` |
+| cross-platform code (seams: 0 rows in loup-coder) | `MODE-FEATURES.md` §8, a seam item in every mode |
 | mode choice ("host.compiled") | rows mapping the request onto host.native / host.dual |
 
 Both existing sets remain useful as the bulk of host.scripted training data. `loup-modes` is meant to be mixed with

@@ -14,7 +14,7 @@ program.
 
 | Path | What it is |
 |---|---|
-| `MODE-FEATURES.md` | The per-mode analysis and the item catalogue: 169 items with ids (`HS-ERR-03`), what to demonstrate, error variations, and the implementation state measured on Loup 1.36.2 |
+| `MODE-FEATURES.md` | The per-mode analysis and the item catalogue: 182 items (13 of them cross-platform seam items, §8) with ids (`HS-ERR-03`), what to demonstrate, error variations, and the implementation state measured on Loup 1.36.2 |
 | `OPTIMIZATION.md` | 32 performance constructs (`OP-*`): seams, block loops and SIMD, `for concurrent`, `@vectorize`, compile-time evaluation, ownership, memory layout, concurrency, pipelines, build options. For each: why it is faster, real-world uses in different program types, and measurements |
 | `ANALYSIS-existing-datasets.md` | Analysis of `loup-coder` and `rosetta-code`: contents, verification, mode and feature coverage, gaps |
 | `data/<section>.jsonl` | The assembled rows, one file per mode plus `optimization`; `data/all.jsonl` has every row |
@@ -29,15 +29,27 @@ program.
 
 | Section | Rows | Items | Checks |
 |---|---|---|---|
-| host.scripted | 347 | 68 | 276 run, 71 reject |
-| host.dual | 85 | 17 | 66 run, 19 reject |
-| host.native | 111 | 22 | 69 run, 36 reject, 6 none (built and run natively) |
-| web.scripted | 61 | 12 | 29 run, 9 reject, 23 none (run as a page in Chrome) |
-| web.compiled | 51 | 10 | 33 run, 13 reject, 5 wasm |
-| freestanding | 130 | 26 | 88 fs-boot, 39 fs-reject, 3 fs-check |
-| portable | 64 | 12 | 37 run, 17 reject, 10 fs-boot |
+| host.scripted | 364 | 71 | 287 run, 77 reject |
+| host.dual | 95 | 19 | 74 run, 21 reject |
+| host.native | 126 | 25 | 81 run, 39 reject, 6 none (built and run natively) |
+| web.scripted | 66 | 13 | 33 run, 10 reject, 23 none (run as a page in Chrome) |
+| web.compiled | 56 | 11 | 34 run, 14 reject, 8 wasm |
+| freestanding | 140 | 28 | 94 fs-boot, 41 fs-reject, 5 fs-check |
+| portable | 69 | 13 | 39 run, 18 reject, 12 fs-boot |
 | optimization | 100 | 31 | 65 run, 29 reject, 6 fs-boot |
-| **all** | **949** | **198** | |
+| **all** | **1,016** | **211** | |
+
+**Cross-platform code with seams.** `MODE-FEATURES.md` §8 gives every mode a seam item (`*-XPL-*`, 13 items, 67
+rows, in `rows/<mode>/xpl.txt`). Each teaches the `seam` construct as the way to write code that differs by target:
+- a contract stated once, a `default`, and arms on `target.os`, `target.arch`, `target.pointer_width`,
+  `build.lane_compiled`, `build.delivery` or `options.*`;
+- inline and import arms (a module per operating system or board);
+- `seam.member()` fallback, and all the seam diagnostics.
+
+They range from a script's path conventions to a kernel's console and timer per architecture, and a portable library
+used from both a script and a kernel. Beyond the checker, the native and cross-OS builds of these rows were run, two
+AArch64 kernels were built and disassembled, and the browser rows ran in Chrome. Seams as a performance tool are in
+`OPTIMIZATION.md` (`OP-SEAM-*`).
 
 There are no duplicate programs or prompts. Prompts average 33 words, explanations 87 words and programs 31 lines.
 Three catalogue items have no rows, because their feature does not run on the toolchain: `HS-TYP-04` (`decimal` and
@@ -114,51 +126,44 @@ row against it; this was not available when the rows were written, so no row has
 
 ## Findings
 
-Writing the rows tested every item against the spec. Where the toolchain disagreed with the spec, the rows teach only
-what works and do not describe the gap. The gaps are recorded in `notes/<agent>.md`, each with a minimal repro. The
-most significant are listed here.
+Writing the rows tested every item against the reference. Where the toolchain disagreed with it, the rows teach only
+what works and say nothing about the gap. Each gap was then reproduced on 1.36.2 (main at `2b55bf2c`) on every lane
+that applies: both interpreters, both native compilers, and the QEMU kit for freestanding. Each was checked against
+the reference and against the existing issues. The new ones were filed in `code-craft-ai-company/loup` on
+2026-12-29. The working notes, with every repro, are in `notes/<agent>.md`.
 
-**Wrong results or unsafe behaviour**
-- Native builds do not clear a `weak` reference when its target is released (the interpreter does), and do not
-  bounds-check a run-time `buffer` index (`notes/hn.md`).
-- Freestanding (`notes/fs.md`):
-  - `var q = p` on a `buffer` shares storage with `p`.
-  - A buffer of `@repr(C)` structs reads garbage from index 1.
-  - A `volatile borrow` of a `@repr(packed)` struct reads the wrong bytes.
-  - String `+` builds and yields an empty string.
-  - `dict`, `bigint`, `Any` and `async` are accepted in a kernel.
-- The freestanding stack report ignores callees in the app module (an 8 KiB `onstack` buffer under a 4 KiB stack
-  reports 0% used).
-- A block loop under `bounds = "trap"` fails with an internal compiler error (`E_BOUNDS_VERDICT_MISSING`).
+**Filed (40)**
 
-**Rules the spec states that are not enforced**
-- Using a binding after `consume` is accepted, and so is using a `unique let` binding after pushing it into a list (`notes/hd.md`).
-- `E_CAPABILITY_NOT_WEB`: `readText`, `exec` and `io.fs` compile and run in `.lpweb` files on the host (`notes/web.md`).
-- A `web.scripted` file may import `host.*` modules.
-- A second `@entry` builds without `E_ENTRY_DUPLICATE`.
-- `for concurrent` with `@strategy(simd|threadPool)` is not refused in scripts and fails at run time.
-- `c[i % m]` in `for concurrent` is not reported as non-disjoint.
-- A module-level non-constant `let` is accepted in `host.dual`.
+| Area | Issues |
+|---|---|
+| Wrong values or unsafe behaviour | loup#4872 (native: `match` expression over a `weak` field keeps the object alive), loup#4874 (native: run-time `buffer` index out of range not caught), loup#4878 (freestanding: string `+` and `dict` build with wrong values), loup#4884 (freestanding: unstored elements of a `buffer` of `@repr(C)` structs not zero), loup#4888 (freestanding: packed `volatile borrow` reads 0, stores lost), loup#4887 (`map`/`map_err` results untyped: wrong assignments compile), loup#4903 (interpreters: `weak` reads a finalized object after `del`) |
+| Rules not enforced | loup#4876 (`push` of a `unique let` without `consume`), loup#4880 (freestanding: interpolation, `println`, `bigint`, `async`, `Any` not refused), loup#4892 (second `@entry` in another module), loup#4866 (`E_CAPABILITY_NOT_WEB` never raised), loup#4867 (web modules may import `host.*` modules), loup#4863 (`@strategy(simd\|threadPool)` not refused in scripted modes), loup#4879 (`__main__` guard in web.scripted silently dead), loup#4883 (`noescape` escapes reported as a type mismatch), loup#4899 (`int_var + task` without `await` accepted), loup#4881 (module-level non-constant `let` in host.dual/native: rule or toolchain) |
+| Specified but refused or missing | loup#4885 (const evaluator: `for`, `match`, `if` expressions, collections), loup#4893 (variant patterns inside a tuple pattern), loup#4897 (positional struct construction), loup#4901 (portable `Scoped[T]`), loup#4864 (`@strategy(threadPool(threads: N))`), loup#4865 (async iterator combinators), loup#4886 (`Volatile.modify` / `.addr`), loup#4890 (`Volatile.view` bound to a `let` is `Any`), loup#4894 (`MaybeUninit[T]`), loup#4896 (freestanding `del` of a `unique class` does not finalize), loup#4898 (`table[i].f` refused for `@repr(C)` element types), loup#4900 (imported module's top-level statements skipped), loup#4902 (`bool` result of a `borrow` call keeps the borrow) |
+| One toolchain only | loup#4889 (Stage0: annotated `let x: bytes` not indexable), loup#4891 (Stage0: `array` methods), loup#4895 (Stage0: union values not printable), loup#4868 (Stage0 Wasm: bit ops on `wrapping uint32` trap), loup#4875 (native: `is_empty()` on `list`/`dict`) |
+| Internal error | loup#4882 (freestanding: every block loop under `bounds = "trap"`) |
+| Browser runtime | loup#4869 (`callJs`: unknown name returns `""`, JS exceptions not catchable) |
+| Messages and docs | loup#4870 (`Uuid.parse` message), loup#4904 (five diagnostic texts and codes), loup#4871 (books, skill and core volume disagree with the toolchain) |
 
-**Specified but not available**
-- `decimal`/`bigint` literals; rest and keyword-only parameters.
-- `MaybeUninit[T]`, `SharedBuffer`, `ThreadLocal[T]`, `borrow let`, a call-site `excl borrow`.
-- The async iterator combinators.
-- `__module__`; `with` over `Scoped[T]` in portable code.
-- In `const func`: `for` over a range, `match`, and collections.
-- Positional struct construction.
-- `await group { x = spawn f(); }` with assignments.
-- Patterns such as `Some(n)` inside a tuple pattern.
-- Printing a union-typed value.
+**Already filed:** loup#4856 (`Atomic`/`Mutex` fields natively), loup#4857 (`Volatile` handle in a `let` is a copy),
+loup#4845 (web.compiled cannot import the stdlib), loup#4841 (use after `consume`), loup#4840 (non-disjoint index in
+`for concurrent`), loup#4838 (path dependencies), loup#3525 (`map`/`filter`/`reduce` natively), loup#3379
+(interpolation in Wasm), loup#3103 (web book `await group` listings).
 
-**Not lowered by native builds:** `for concurrent`, `map`/`filter`/`reduce`, `system.text.padStart` and `toBytes`,
-`Atomic`/`Mutex` methods on class fields.
-
-**Documentation that disagrees with the toolchain:**
-- The web book says `@mode(scripted)` silently runs; it gives `E_MODE_UNKNOWN`.
-- The skill says template output is raw; on the host it is escaped.
-- The book's worker example treats `receive()` as a value, but it returns an `Option`.
-- §1-6.4's block-loop status lags `tasks.md`.
+**Not filed:**
+- **Known gaps:** the reference's own status notes already list `decimal`/`bigint` literals, rest and keyword-only
+  parameters, `__module__`, `ThreadLocal[T]` (deferred), `borrow let`, `SharedBuffer[T]`, `ExceptionGroup` in a
+  `catch`, `PanicSource`, and `del` of an ARC binding with other references.
+- **By the reference:**
+  - a freestanding `var q = p` of a buffer is a view (§3-3.17b);
+  - `exit()` raises `SystemExit`, so it does not diverge;
+  - `nonlocal` takes one name;
+  - a `let`-bound list may be mutated;
+  - `x = spawn f()` in `await group` needs `x: Task[T]`;
+  - Stage0's native lane does not compile builtin bodies such as `padStart`;
+  - `__name__` guards in host.dual are `E_TOPLEVEL_CONTROL_AOT`.
+- **Did not reproduce:** the freestanding stack report (the buffer in the original repro was optimised away).
+- **The reference contradicts itself:** §1-2.6 marks `Thread` unavailable in host.scripted, while §2-1.8.5 binds the
+  full API in scripted modes. This needs a spec ruling, not a bug report.
 
 **Performance measurements** (`OPTIMIZATION.md`, "Measurements") were taken on the Stage0 native lane only. Several
 contradict the usual expectation and are reported as measured:

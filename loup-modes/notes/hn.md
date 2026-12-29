@@ -46,3 +46,7 @@ Scratch: /tmp/claude-0/s/641715959579/scratchpad/agents/hn/ ; native build helpe
 - HN-OPT-04: no PGO flag in `build --help` (only --profile release|debug, --release, --lto thin|full); PGO not covered.
 - HN-CON-01: SharedMutex[T] / core.atomic import not tested; built-in Mutex/Atomic/RwLock/ThreadPool used.
 - STATUS: complete; report handed back.
+
+## Corrections after the issues were filed (2026-12-29)
+- The native `weak` problem is a `match` expression over a `weak` field keeping the object alive (a leak, never finalized), not a stale freed object being used (loup#4872).
+- Filed: loup#4872, #4874, #4875; `map`/`filter`/`reduce` natively is loup#3525; `padStart`/`toBytes` on Stage0 native is by the reference (§3-2.3).

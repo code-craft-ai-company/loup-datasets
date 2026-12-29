@@ -53,3 +53,8 @@ Rows: rows/host.scripted/syn.txt, typ.txt. Scratch: /tmp/claude-0/s/641715959579
 - typ.txt: HS-TYP-01,02,03,05..15, 70 rows (62 run, 8 reject), checker: 0 problems.
 - HS-TYP-04 (S): no rows; confirmed `19.99d` / `1n` literals fail to parse/compile here, matching §1-4.1 implementation status.
 - No LOUP_SH was set, so no self-hosted comparison (no WARN lines).
+
+## Corrections after the issues were filed (2026-12-29)
+- Problem 6 is by the reference: `exit()` raises a catchable `SystemExit`; `exitNow` is the `noreturn` form.
+- Problems 1 and 5 are Stage0 only (loup#4889, #4895). Rest parameters are a known gap (§1-7.4 status).
+- Filed: loup#4885, #4889, #4891, #4893, #4895, #4897.
