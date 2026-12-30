@@ -71,3 +71,9 @@ Built loup-rt.wasm with packaging/web/build-rt.sh into scratch; each `none` UI r
   hw.txt 3 (S, reject), ui.txt 2 (S, reject).
 - web.scripted: mod.txt 10, syn.txt 5, typ.txt 5, err.txt 9 (ERR-01 5, ERR-02 4), tpl.txt 7, con.txt 5, ui.txt 20 (UI-01..04 x5).
 - All files: checker 0 problems.
+
+## Threads in the web modes (added 2026-12-30)
+- The Wasm runtime is built for threads (maintainer, 2026-12-30). `Thread`, `ThreadPool`, `Atomic`, `Mutex` and `Sendable` compile and run in web.scripted and web.compiled on both interpreters and in a Wasm build: WS-CON-02 and WC-CON-01, 10 rows.
+- Measured on this checkout's Wasm build: the bodies run at the spawn site (12.7 s for two threads against 12.9 s sequential; an Atomic handshake was seen after 0 spins). The rows teach fan-out-then-join only.
+- loup#4915: in a Wasm build a `spawnWith` body's throw escapes at the spawn, not at `join()`. wc-con-01-v5 is therefore a `run` row.
+- loup#4916: §1-2.6 says ✗ for threads in w.s, w.c and h.s; §2-1.8.5 says they are bound single-threaded. The spec needs a ruling.

@@ -512,7 +512,8 @@ propagation into a fixed slot chain; off in release builds, where reading it is 
 
 ### OP-CONC-03 — Threads, `Atomic`, `Mutex`, `Sendable`
 
-- **Spec:** §2-1.8. **Modes:** h.d, h.n per §1-2.6 (Stage0 `run` also runs `Thread.spawnWith` in h.s, F7).
+- **Spec:** §2-1.8. **Modes:** h.d, h.n per §1-2.6; the same API also runs in h.s, w.s and w.c (§2-1.8.5, F7; the Wasm runtime is built for threads, and which modes the reference lists is loup#4916).
+- **Wasm, measured:** two CPU-bound `Thread.spawnWith` bodies in a Wasm build took 12.7 s against 12.9 s run one after the other: the bodies did not overlap on the measured build, so use threads there for structure, and measure before counting on a speed-up.
 - **State, measured:** works. Sum of squares, 400M terms, Stage0 native release: 1 thread 307.5 ms vs
   4 threads 188.6 ms (**1.63×** on 4 vCPU, M12). `E_NON_SENDABLE_CAPTURE` verified.
 - **Why faster:** uses more cores; disjoint ranges need no locks.

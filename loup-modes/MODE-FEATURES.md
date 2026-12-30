@@ -267,6 +267,7 @@ the host, which is how its language rows are verified; DOM rows can only run in 
 | WS-UI-03 | Signals and components (`ui.web`) | `signal`, element builders, `mount`; a counter and a filtered list *(runs only in a page; rows verified in Chrome on the browser runtime)* | — | ✓ |
 | WS-UI-04 | JS interop (`web.js`) | calling a JS function with string arguments and being called back *(runs only in a page; rows verified in Chrome on the browser runtime)* | — | ✓ |
 | WS-CON-01 | Async in the page | `async` handlers, `await` on a fetch-like task | an exception surfacing at the call | ◐ |
+| WS-CON-02 | Threads in the page | `Thread.spawnWith` / `join` fan-out, `ThreadPool`, a `Sendable` class with `Atomic[T]` / `Mutex[T]` fields; results that do not depend on thread timing | `E_NON_SENDABLE_CAPTURE`, an exception raised again by `join()` | ✓ |
 | WS-MOD-02 | Modules in the browser | importing a `.lpweb` module, `pub` API, stdlib imports allowed in `web.scripted` | importing a host-only module | ✓ |
 
 ---
@@ -292,6 +293,7 @@ Wasm builds run today, with a Wasm build run under `loup-launcher --run-bare`.
 | WC-HW-01 | Build-time-only constructs | `asm { }` Wasm with `@unsafe`, `@repr` subset; why they make the file one-way (not JIT-deliverable) | `asm` in `web.scripted` | S |
 | WC-UI-01 | Exports to JavaScript | `@jsexport` functions, `extern js` imports | — | S |
 | WC-MOD-03 | Wasm build and run | `loup build --target browser` / `--target cli`, running the module | — | ✓ |
+| WC-CON-01 | Threads in compiled web code | `Thread.spawnWith` / `join`, `ThreadPool`, `Sendable` classes with `Atomic[T]` / `Mutex[T]` fields, built to Wasm and run | `E_SENDABLE_UNPROTECTED_VAR`, an exception raised again by `join()` *(in a Wasm build it escapes at the spawn: loup#4915)* | ◐ |
 
 ---
 
@@ -423,12 +425,12 @@ modes with targets of their own add items for what is particular to them.
 | host.scripted | 69 | 65 | 3 | 1 |
 | host.dual | 17 | 12 | 5 | 0 |
 | host.native | 22 | 14 | 8 | 0 |
-| web.scripted | 12 | 10 | 2 | 0 |
-| web.compiled | 10 | 7 | 1 | 2 |
+| web.scripted | 13 | 11 | 2 | 0 |
+| web.compiled | 11 | 7 | 2 | 2 |
 | freestanding | 27 | 19 | 7 | 1 |
 | portable | 12 | 12 | 0 | 0 |
 | seams (all modes) | 13 | 13 | 0 | 0 |
-| **all** | **182** | **152** | **26** | **4** |
+| **all** | **184** | **153** | **27** | **4** |
 
 The states above are the ones measured while the rows were written (Loup 1.36.2, 2026-12-29): every ◐ and S item
 was tried, and an item moved when its rows showed it working or failing. A ◐ note in an item's "Demonstrate" cell says
